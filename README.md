@@ -1,4 +1,7 @@
-# RouterWR 1.0.0
+# RouterWR
+
+**Repository:** https://github.com/biielfont/routerwr
+**Releases:** https://github.com/biielfont/routerwr/releases
 
 RouterWR es un sistema de router **propio**, con una consola y un modelo de
 configuración inspirados en RouterOS. No contiene código de MikroTik y no

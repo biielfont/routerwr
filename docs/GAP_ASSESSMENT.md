@@ -143,7 +143,7 @@ Date: 2026-12-16. Version assessed: v0.11 (real routing + multi-WAN).
 
 | Capability | MikroTik | OPNsense | OpenWrt | RouterWR status |
 |---|---|---|---|---|
-| IPv6 | Full | Full | Full | **Missing entirely** |
+| IPv6 | Full | Full | Full | **In progress (v0.11+): address config, routes, DNS AAAA, neighbor cache, web UI** |
 | HTTPS / TLS | Yes | Yes | Yes | **Missing** (HTTP only) |
 | SSH | Yes | Yes | Yes | **Missing** |
 | VPN (any) | Full (IPsec, WG, L2TP, PPTP, OVPN, SSTP) | Full (IPsec, OVPN, WG) | Full (WG, OVPN, IPsec) | **Missing entirely** |
