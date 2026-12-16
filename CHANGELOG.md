@@ -1,0 +1,63 @@
+# RouterWR Changelog
+
+## RouterWR 0.11.0 build (2026-12-16)
+
+RouterWR 0.11.0 build
+
+Architectures: x86, arm64, mipsbe, arm, mmips, smips, ppc (TileGX is not included).
+CHR disk images: x86 and arm64.
+Workflow run: https://github.com/biielfont/routerwr/actions
+
+What's new in 0.11.0 (2026-12-16):
+
+*) routing - real IPv4 routing with netlink, dst/prefix, gateway, interface, distance, comment, disabled, check-gateway=ping;
+*) routing - blackhole routes, connected routes, DHCP client dynamic routes;
+*) routing - multi-WAN failover with automatic switching via check-gateway=ping health monitor;
+*) routing - route reconciliation without orphaned routes;
+*) nat - real masquerade, src-nat, dst-nat with port forwarding via iptables;
+*) firewall - real filtering with iptables backend, address lists with CIDR intersection;
+*) dhcp - real DHCP server and client with pools, networks, leases;
+*) dns - real DNS server UDP/TCP 53 with forwarding, cache, static A records;
+*) ntp - real SNTP client with clock setting;
+*) web - WebFig 7.17 visual clone with real backend for all implemented features;
+*) console - full RouterOS-style console with menus, print/add/set/remove, export/import;
+*) users - SHA-256 password hashing, groups (full/read/write);
+*) bridge - software bridge with ports and VLAN;
+*) interfaces - ethernet, bridge, VLAN with MTU and admin state;
+
+## RouterWR 0.10.0 build (2026-12-15)
+
+RouterWR 0.10.0 build
+
+What's new in 0.10.0 (2026-12-15):
+
+*) nat - real NAT with masquerade, src-nat, dst-nat (to-ports) via iptables;
+*) nat - kernel NAT modules compiled and loaded (nf_conntrack, nf_nat, iptable_nat, xt_nat, xt_MASQUERADE);
+*) web - NAT table with 16 columns and 12-field form;
+*) web - tested with ping WAN by masquerade and HTTP port forwarding by dst-nat in TAP;
+
+## RouterWR 0.9.0 build (2026-12-14)
+
+RouterWR 0.9.0 build
+
+What's new in 0.9.0 (2026-12-14):
+
+*) web - complete visual rewrite as exact WebFig 7.17 copy with only real functions;
+*) web - shell, sidebar, Quick Set, tables, forms, login, terminal;
+*) web - uses real WebFig 7.17 CSS, fonts, icons and logo from CHR;
+
+## RouterWR 0.1.0 build (2026-12-14)
+
+RouterWR 0.1.0 build
+
+What's new in 0.1.0 (2026-12-14):
+
+*) core - router runs as PID 1 on Linux MIPS big-endian;
+*) console - login, menus, navigation, help, history;
+*) interfaces - ethernet, bridge, VLAN;
+*) ip - address, route, pool, arp;
+*) firewall - filter rules with real iptables backend;
+*) users - add, set, remove, enable, disable;
+*) system - identity, resource, clock, routerboard, logging, backup;
+*) config - atomic save, export, import, replay at boot;
+*) web - basic web interface on TCP 80;

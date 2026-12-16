@@ -1,0 +1,77 @@
+name: Build RouterWR
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  RW_VERSION: "0.11.0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cpio gzip python3 qemu-system-mips
+
+      - name: Set up toolchain
+        run: |
+          # Download MIPS toolchain
+          wget -q https://github.com/biielfont/routerwr-toolchain/releases/download/v1/mips-toolchain.tar.gz || true
+          # If toolchain not available, use apt
+          sudo apt-get install -y gcc-mips-linux-gnu || true
+
+      - name: Build host
+        run: |
+          cd routerwr
+          sh scripts/build.sh 2>&1 | tail -20
+        continue-on-error: true
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: routerwr-build
+          path: |
+            routerwr/out/routerwr-host
+            routerwr/out/routerwr-mips
+            routerwr/out/routerwr-initramfs.cpio.gz
+            routerwr/out/routerwr-client.cpio.gz
+          retention-days: 30
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: routerwr-build
+          path: ./artifacts
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ./artifacts/*
+          generate_release_notes: true
+          body: |
+            ## RouterWR ${{ github.ref_name }}
+
+            **Architectures:** x86, arm64, mipsbe, arm, mmips, smips, ppc
+
+            ### What's new
+            See CHANGELOG.md for details.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RouterOS</title>
+<link rel="icon" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2Ij48cGF0aCBkPSJNMTE0IDRsLTkyIDUxQzEzIDYwIDggNjkgOCA3OXY5OGMwIDEwIDYgMjAgMTUgMjVsOTIgNTBhMjggMjggMCAwIDAgMjcgMGw5Mi01MGM5LTUgMTUtMTUgMTUtMjVWODBjMC0xMC01LjUtMTkuNS0xNC41LTI1TDE0MiA0Yy04LTUtMTktNS0yNyAweiIgZmlsbD0iIzJiMzk0MiIvPjxwYXRoIGQ9Ik01NyAxNzBsMTUgOGMyIDEgNC0wIDQtM3YtNDhjMC0zLTItNS00LTZsLTE3LTljLTItMS00LjUuMzQtNCAzdjQ2YzAgNCAyIDcgNSA5ek0xMjMgNDhsLTE2IDlhMyAzIDAgMCAwIDAgNWw0OSAyN2EzIDMgMCAwIDEgMCA1bC0yMiAxMmExMCAxMCAwIDAgMS0xMCAwTDc1IDgwYTEwIDEwIDAgMCAwLTEwIDBsLTggNGMtMyAyLTUgNS01IDl2M2MwIDEuMS42IDIgMSAzbDU2IDMxYzMgMiA1IDUgNSA5djYxYTUgNSAwIDAgMCAzIDRsNSAzYTEwIDEwIDAgMCAwIDEwIDBsNi0zYTUgNSAwIDAgMCAzLTR2LTYwYzAtNCAyLTcgNS05bDI4LTE2YzItMSA0LjQ1LjM0IDUgM3Y2MGMwIDIgMiA0IDQgM2wxNS05YzMtMiA1LTUgNS05Vjk1YzAtNC0yLTctNS05bC02Ni0zN2ExMCAxMCAwIDAgMC0xMCAweiIgZmlsbD0iI2ZmZiIvPjwvc3ZnPgo=">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="startup" class="startup">Loading</div>
+
+<div id="page" class="grid">
+  <header>
+    <button id="MenuSwitch" type="button" class="btn btn-icon btn-outline btn-BurgerSwitch d-none d-lg-flex" title="Minimize side menu" aria-pressed="false">
+      <span class="icon"></span>
+    </button>
+    <img id="logo" src="" alt="" class="logo" hidden>
+    <div id="identity" class="identity"></div>
+    <div role="status" aria-live="off" class="traffic" id="status" style="width:9em"></div>
+    <div class="d-none d-lg-block">
+      <div class="d-inline-flex align-items-center gap-inner-base">
+        <nav class="btn-switch-group focus-flash" role="menubar" aria-label="Applications">
+          <a role="menuitemradio" tabindex="-1" class="btn btn-white btn-icon-txt" aria-checked="false" href="#dashboard" id="id_Quick_Set"><span class="icon icon-Quick_Set"></span><span>Quick Set</span></a>
+          <a role="menuitemradio" tabindex="-1" class="btn btn-white btn-icon-txt" aria-checked="false" href="#interfaces/interface" id="id_WebFig"><span class="icon icon-Advanced"></span><span>Advanced</span></a>
+          <a role="menuitemradio" tabindex="-1" class="btn btn-white btn-icon-txt" aria-checked="false" href="#terminal" id="id_Terminal"><span class="icon icon-Terminal"></span><span>Terminal</span></a>
+        </nav>
+      </div>
+    </div>
+    <div class="d-flex gap-inner-sm">
+      <div class="btn-select-wrap btn-select-clean" id="genMenuWrap">
+        <button id="genMenuButton" class="btn btn-outline btn-icon btn-select" aria-expanded="false" title="General menu" aria-haspopup="true" aria-controls="genMenu">
+          <span class="icon icon-Threedots"></span>
+        </button>
+        <div class="btn-select-drop" style="left: auto; right: 0" role="menu" aria-labelledby="genMenuButton">
+          <ul role="presentation" id="genMenu">
+            <li><label for="show-passwords"><span class="btn btn-icon-txt"><span class="icon icon-Password"></span><span>Show Passwords</span><input id="show-passwords" class="switch" type="checkbox" tabindex="-1"></span></label></li>
+            <li class="sep"></li>
+            <li><a role="menuitem" class="btn btn-icon-txt" id="logout" href="/logout" tabindex="-1"><span class="icon icon-Exit"></span>Logout</a></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <nav class="sidenav">
+    <div class="burger">
+      <button id="Burger" class="btn btn-white btn-icon btn-BurgerSwitch" aria-haspopup="true" aria-controls="app-nav" title="Feature menu" aria-pressed="false">
+        <span class="icon"></span>
+      </button>
+    </div>
+    <div id="mobile-nav" class="menu-wrap">
+      <nav id="nav-menu" class="menu focus-flash" role="menu" aria-label="Features">
+        <ul role="presentation" id="nav-menu-list" class="level-1"></ul>
+      </nav>
+    </div>
+  </nav>
+
+  <main id="content"></main>
+</div>
+
+<div id="notification-area" class="notifications"></div>
+<div id="toast" class="toast" hidden></div>
+<noscript><div class="startup">JavaScript is required for the management interface.</div></noscript>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,279 @@
+# Arquitectura de RouterWR
+
+## Idea central
+
+RouterWR es un **userland de router** que corre sobre Linux. No es un kernel
+nuevo. Así el mismo binario puede correr en QEMU, en el ED500 o en hardware
+propio, siempre que el kernel Linux exponga las interfaces de red.
+
+La regla de portabilidad es simple: RouterWR solo usa APIs estándar de Linux
+(`ioctl`, netlink, `/proc`, `/sys`). No llama a `ip`, `brctl` ni `vconfig`.
+El único programa externo opcional es `iptables`, para el backend de firewall.
+
+## Capas
+
+```text
++---------------------------------------------------+
+| Consola / CLI / WebFig propia / API HTTP / Winbox |
++---------------------------------------------------+
+| Config: modelo, replay, export, guardado          |
++---------------------------------------------------+
+| Servicios: IP, rutas, bridge, VLAN, firewall,      |
+| DHCP servidor/cliente, DNS (hilos POSIX)           |
++---------------------------------------------------+
+| net.c: netlink + ioctl + sysfs + socket            |
++---------------------------------------------------+
+| board.c: HAL de placa y mapa de puertos            |
++---------------------------------------------------+
+| Linux: drivers DSA/PHY/switch, netfilter, etc.     |
++---------------------------------------------------+
+```
+
+### HAL de placa (`src/board.c`)
+
+Detecta la placa por `/proc/device-tree/model`, `compatible` o por los nombres
+de `/sys/class/net`. Devuelve:
+
+- Identidad: `malta`, `ed500` o `generic`.
+- Puertos lógicos `ether1..N` y su nombre Linux real (`eth0`, `lan1`...).
+- Ruta de almacenamiento (`/etc/routerwr` o `/flash/rw/routerwr`).
+
+Añadir una placa nueva es añadir un perfil aquí. No se toca el resto del
+sistema.
+
+### Red (`src/net.c`)
+
+- **Interfaces**: `SIOCGIFFLAGS`, `SIOCSIFFLAGS`, `SIOCSIFMTU`.
+- **Direcciones IPv4**: netlink `RTM_NEWADDR` / `RTM_DELADDR`. Permite varias
+  direcciones por interfaz.
+- **Rutas IPv4**: netlink `RTM_NEWROUTE` / `RTM_DELROUTE` en la tabla
+  principal, con `RTA_PRIORITY` (métrica), `RTA_OIF`, `RTA_GATEWAY` y
+  `RTN_BLACKHOLE`. `net_ping_gateway()` envía ICMP crudo atado a la interfaz
+  (`SO_BINDTODEVICE`) para el monitor de salud.
+- **Vecinos ARP**: netlink `RTM_NEWNEIGH`; el servidor DHCP fija el vecino del
+  cliente con su MAC para evitar un ARP innecesario.
+- **Bridge**: `SIOCBRADDBR`, `SIOCBRDELBR`, `SIOCBRADDIF`, `SIOCBRDELIF`.
+- **VLAN**: `SIOCSIFVLAN` y renombrado con `SIOCSIFNAME`.
+- **Ping**: socket ICMP crudo.
+- **Módulos**: carga `.ko` con `finit_module` desde `/lib/modules`.
+
+El código de red solo modifica el sistema si RouterWR corre como PID 1 o si
+existe `ROUTERWR_HW=1`. En un PC normal se puede probar la consola sin tocar la
+red del host.
+
+### Configuración (`src/config.c`)
+
+El estado vive en memoria (`rw_config`) y se guarda en un fichero de texto
+(`/etc/routerwr.conf`; en el ED500, `/flash/rw/routerwr/routerwr.conf` si
+`/flash/rw` existe). Un mutex recursivo (`g_cfg_mutex`) protege configuración,
+leases y runtime entre la consola y los hilos de servicio. Cada línea es un
+comando de la consola:
+
+```text
+/interface bridge add name="br1"
+/ip address add address="10.0.2.15/24" interface="ether1"
+```
+
+Al arrancar, RouterWR limpia el estado no físico y **reproduce** el fichero con
+el mismo parser de la consola. Así hay una sola implementación y el `export`
+siempre es reimportable.
+
+Guardado: fichero temporal, `fsync`, `rename`. Nunca se deja un fichero a
+medias. Las direcciones, rutas y DNS obtenidos por DHCP cliente se marcan como
+`dynamic` y no se exportan: al arrancar se vuelven a pedir. Los leases DHCP sí
+se exportan con `expires=<epoch>` y se reconstruyen al importar.
+
+Las rutas tienen un gestor central, `config_apply_routes()`: construye el
+conjunto deseado desde `g_cfg.routes` (estáticas, blackhole y dinámicas del
+DHCP cliente), omite las deshabilitadas, las `check-gateway=ping` aún no
+alcanzables y las interfaces caídas/deshabilitadas, resuelve la interfaz de
+salida por `interface`, por gateway con nombre de interfaz o por subred
+conectada, y lo compara con `g_route_applied[]`. Borra las rutas sobrantes y
+añade las que faltan con `NLM_F_CREATE|NLM_F_REPLACE`; después marca `active`.
+`config_route_health_tick()` sondea los gateways con `check-gateway=ping`
+(timeout 600 ms, 2 fallos consecutivos → `reachable=no`, 1 éxito →
+`reachable=yes`) y llama a `config_apply_routes()` en cada tick.
+
+### Consola (`src/cli.c` y `src/commands.c`)
+
+- Árbol de menús estático.
+- Tokenizador con comillas, `\` y `[find ...]`.
+- Argumentos `clave=valor`, números de elemento y filtros `print where`.
+- `print detail` y `print where clave=valor|clave~texto` usan un formato de
+  detalle común por tabla que también sirve para filtrar.
+- `move <n> destination=<m>` reordena `/ip firewall filter` y `/ip firewall nat`
+  y reaplica el firewall al cambiar reglas de filtro.
+- `/ip firewall address-list` guarda entradas `list`/`address`/`comment` y
+  `disabled`; `add`, `set`, `remove`, `enable`, `disable`, `print` y `export`
+  reaplican el firewall. Los filtros aceptan `src-address-list` y
+  `dst-address-list`.
+- Comandos por menú; prefijos únicos aceptados.
+- Historial, edición de línea y `?`.
+- Login con SHA-256 + sal. No hay todavía KDF lento ni bloqueo por intentos.
+
+### Servicios (`src/services.c`)
+
+Cuando RouterWR es PID 1, arranca hilos POSIX después de aplicar la
+configuración. Los hilos de servicios de red son:
+
+- `dhcp_server_thread`: abre UDP 67 en cada interfaz con servidor habilitado;
+  responde DISCOVER/OFFER, REQUEST/ACK y NAK con pool, gateway, DNS y lease.
+  Guarda el lease, lo persiste y fija el vecino ARP del cliente.
+- `dhcp_client_thread`: abre UDP 68 en cada interfaz con cliente habilitado;
+  hace DISCOVER/OFFER/REQUEST/ACK, aplica dirección, ruta y DNS dinámicos, y
+  renueva antes de que expire el lease.
+- `dns_udp_thread` y `dns_tcp_thread`: escuchan en 53, responden primero
+  `/ip dns static` (A/ANY, wildcard `*.` simple, NODATA para otros tipos),
+  reenvían a los upstreams configurados (estáticos o dinámicos del DHCP
+  cliente), guardan respuestas en una caché con TTL y responden SERVFAIL si no
+  hay upstream.
+- `ntp_thread`: cliente SNTP en UDP 123. Consulta los servidores de
+  `/system ntp client`, guarda `synced/status/server/stratum/last-sync` y fija
+  el reloj del sistema con `settimeofday` cuando la respuesta es válida.
+- `route_monitor_thread`: cada 500 ms llama a `config_route_health_tick()` para
+  sondear los gateways con `check-gateway=ping` y reconciliar las rutas en el
+  kernel. Es el que provoca el failover y el retorno automático de multi-WAN.
+
+El DHCP resuelve el `pool` por rango directo o por nombre de `/ip pool`. Para
+cada petición busca la red `/ip dhcp-server network` habilitada cuyo prefijo
+coincide con la subred del servidor (la más específica gana) y entrega su
+gateway, lista de DNS, dominio y NTP en las opciones 3, 6, 15 y 42; si no hay
+red, usa la dirección del propio router como gateway y DNS.
+Los servicios no conocen nombres de placa: reciben `interface` del modelo y lo
+traducen con la HAL.
+
+### Interfaz web (`src/web.c` y `web/`)
+
+`web_start()` crea un hilo POSIX que escucha en TCP 80. El servidor HTTP es
+propio y pequeño: atiende una conexión cada vez, con tiempos límite de lectura
+y escritura.
+
+- **Login**: valida contra los usuarios de RouterWR con
+  `config_check_password()`. Crea una sesión y envía la cookie `rw_sid` con
+  `HttpOnly` y `SameSite=Lax`.
+- **Páginas**: `/login`, `/` y `/logout`.
+- **API**: `/api/state` devuelve usuario, identidad, placa, versión, uptime,
+  recursos, logs, interfaces (con tráfico, velocidad y dúplex), direcciones,
+  rutas (con `iface`, `checkGateway`, `blackhole`, `active`, `reachable` y
+  `comment`), bridge ports, DHCP, leases, DNS y caché DNS, pools, DNS estático,
+    estado NTP, addrLists, firewall, NAT, usuarios sin secretos y ARP; `/api/exec` ejecuta
+  una línea de la consola con el mutex de configuración y captura su salida en
+  un `memfd` para devolverla en `output`; `/api/export` devuelve la configuración
+  exportada.
+- **Recursos**: `scripts/mkweb.py` convierte `web/login.html`,
+  `web/index.html`, `web/app.css` y `web/app.js` en `src/web_assets.c` y
+  `src/web_assets.h`. El binario no necesita ficheros externos.
+- **Aspecto**: copia visual exacta de **WebFig 7.17** y **solo con funciones
+  reales**. Shell con `#startup`, `#page.grid`, `header` de 41 px (`#MenuSwitch`,
+  `#identity`, `#status`, botones Quick Set/Advanced/Terminal y menú general con
+  Show Passwords y Logout), `nav.sidenav` de 140 px con
+  `#nav-menu`/`#nav-menu-list` y submenús `.level-2`, y `main#content`. El login
+  reproduce `.login`, `.brand` y `.form` con el logo real, sin dock ni créditos
+  no funcionales. Quick Set usa `.form--item-width` de 900 px,
+  `.form--titlebar`, `.acc` Internet/System, `.f-item`, `.f-item-sep` y
+  `Apply Configuration`. Las tablas usan `.wndw`, `.wndw--titlebar`, `.tabs`,
+  `.wndw--tools`, `.table` con un `tbody` por fila, `.splash`, `.toolbar` derecho
+  y `#statusbar`. Los formularios usan `.form--item-width`, `.acc-list`,
+  `.acc-cont`, `.f-item`, `.rovalue` y `.form--confirm`. El terminal usa
+  `.terminal`. La capa visual incrusta la hoja de estilos, las fuentes
+  `400.woff2`/`700.woff2` y los iconos/logo reales de WebFig 7.17 capturados de
+  CHR; `login.html`, `index.html`, `app.js`, la API y la lógica son propios de
+  RouterWR. El menú contiene solo funciones reales: Search, Interfaces, Bridge,
+  IP (ARP, Addresses, DHCP Client, DHCP Server, DNS, Firewall, Pool, Routes),
+  System (Export, Identity, NTP Client, Password, Resources, Users), Log y Tools
+  (Ping). Las pantallas usan solo pestañas, columnas, campos y botones con
+  backend: Interfaces (Interface/Ethernet/VLAN), Bridge (Bridge/Ports), DNS
+  Settings/Static/Cache, DHCP Server (DHCP/Networks/Leases), Firewall (Filter
+  Rules/NAT/Address Lists), Users, Log, Quick Set, Ping, System y Terminal. No hay menús ni
+  pestañas vacías. Las rutas usan `#pagina/pestana` para enlazar cada pestaña.
+
+El servidor web usa el mismo modelo de configuración y la misma HAL que la
+consola: no tiene nombres de placa ni rutas de plataforma cableadas.
+
+## Arranque como PID 1
+
+1. Monta `/proc`, `/sys` y `/dev` (devtmpfs).
+2. Detecta la placa.
+3. Carga módulos de red (bridge, 8021q, netfilter) si existen.
+4. Lee la configuración y la reproduce.
+5. Aplica firewall si hay backend.
+6. Levanta las interfaces y el reenvío IPv4.
+7. Arranca los hilos DHCP/DNS/NTP, el monitor de rutas y el servidor web si es
+   PID 1.
+8. Muestra login y consola.
+
+## Rutas y multi-WAN
+
+`/ip route` guarda rutas IPv4 con `dst-address`, `gateway`, `interface`,
+`distance`, `check-gateway` (`ping` o vacío), `blackhole`, `comment` y
+`disabled`. Las rutas conectadas se derivan de `/ip address` y las del DHCP
+cliente se marcan como dinámicas. `config_apply_routes()` instala en la tabla
+principal del kernel solo las rutas habilitadas y alcanzables, con su métrica
+(`RTA_PRIORITY`), y retira las que ya no pertenecen al conjunto deseado. Si no
+hay rutas configuradas no toca la tabla, de modo que la ruta por defecto
+existente no se rompe.
+
+Para multi-WAN se configuran varias rutas por defecto con distinta `distance`
+(por ejemplo WAN1 con 1 y WAN2 con 2) y `check-gateway=ping`. El hilo de salud
+hace ping ICMP al gateway de cada ruta; tras dos fallos consecutivos marca la
+ruta como no alcanzable y la retira, y el kernel pasa a usar la siguiente ruta
+por métrica. Cuando el gateway vuelve a responder, la ruta se reinstala y vuelve
+a preferirse. Si la interfaz de salida está deshabilitada o caída, la ruta
+queda fuera del conjunto deseado. El masquerade de `/ip firewall nat` sin
+`out-interface` se aplica a cualquier salida, así que sigue funcionando en la
+WAN activa sin cambiar reglas NAT al conmutar.
+
+## Firewall
+
+`/ip firewall filter` y `/ip firewall nat` guardan reglas y generan un conjunto
+de comandos. Si existe `iptables` (`/sbin`, `/usr/sbin`...), RouterWR lo ejecuta
+para aplicar la tabla. Si no existe, avisa y las reglas quedan solo en la
+configuración.
+
+Las reglas de filtro pueden usar `src-address-list` y `dst-address-list`. Al
+aplicar, cada lado se expande con las entradas habilitadas de esa lista: sin
+`src-address`/`dst-address` se genera una regla por entrada; si la regla también
+fija una dirección o prefijo, se calcula la intersección CIDR. Una lista sin
+entradas habilitadas no genera ninguna regla. La expansión se limita a 32
+entradas por lado y se registra un aviso si se supera. Cada combinación de
+origen y destino se añade a `iptables`.
+
+El NAT usa la misma vía: `chain=srcnat` con `action=masquerade` genera
+`-t nat -A POSTROUTING ... -j MASQUERADE`; `action=src-nat` usa SNAT
+(`--to-source`); `action=dst-nat` en `chain=dstnat` usa DNAT
+(`--to-destination`, con `--to-ports` si hay `to-ports`). Los matches comunes
+son `src-address`, `dst-address`, `src-address-list`, `dst-address-list`,
+`protocol` y `dst-port`; `in-interface` se aplica en PREROUTING y
+`out-interface` en POSTROUTING. Las listas se expanden con la misma
+intersección CIDR y el mismo límite de 32 entradas por lado. RouterWR vacía y
+reconstruye la tabla `nat` cuando hay reglas o cuando el NAT estaba activo, y
+separa el error de NAT del de filtros: si la tabla no está disponible avisa una
+vez y no rompe el filtrado.
+
+El kernel Malta de `/opt/ros-port` no trae `CONFIG_NF_NAT`. Para la validación,
+`scripts/build-nat-modules.sh` compila `nf_conntrack` (con NAT), `nf_nat`,
+`iptable_nat`, `xt_nat` y `xt_MASQUERADE` desde una copia temporal de
+`/opt/ros-port/malta-src` y los guarda en `out/nat-modules/`. La initramfs usa
+ese `nf_conntrack` (los IDs de extensión deben coincidir con `nf_nat`) y añade
+`xt_tcpudp` y `xt_state`; `net_module_init()` en `src/net.c` carga `nf_nat`,
+`iptable_nat`, `xt_nat`, `xt_MASQUERADE` e `ipt_MASQUERADE` en ese orden. Sin
+esos módulos, las reglas NAT se guardan y exportan, pero no se aplican.
+
+Esto es un **puente temporal**. El objetivo es un backend propio por netlink,
+sin depender de un binario externo. El ED500 necesitará además un kernel con
+netfilter/NAT y los módulos correspondientes.
+
+## Por qué no hay un daemon separado
+
+La consola, los servicios, el servidor web y el estado son el mismo proceso.
+Es más simple y encaja con un router pequeño. El servidor HTTP es un hilo que
+habla con el mismo modelo de configuración protegido por `g_cfg_mutex`.
+
+## Seguridad
+
+- La contraseña se guarda con sal y SHA-256. Para producción hay que migrar a
+  PBKDF2/scrypt/argon2 y añadir bloqueo por intentos.
+- La administración está disponible por consola serie y por HTTP en TCP 80.
+  No hay SSH ni HTTPS. La API HTTP usa la sesión por cookie del login web.
+- La contraseña viaja sin cifrar por HTTP; no se debe exponer TCP 80 a una red
+  no confiable hasta añadir HTTPS.

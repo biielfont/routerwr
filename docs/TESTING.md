@@ -1,0 +1,983 @@
+# Registro de pruebas
+
+## 2026-12-16 — v0.11: enrutamiento real y multi-WAN con failover
+
+**Entorno**
+
+- Host: WSL2 Kali Linux, x86_64, ejecutado como root; `/media` tmpfs para
+  `TMPDIR` y `CLIENT_ROOT`.
+- QEMU 11.1.0: `qemu-system-mips` con kernel Malta 5.6.3, `-M malta`, CPU `24Kf`.
+- Navegador: Chromium local de la app a 1440×900 con `scripts/qemu-web-live.py`.
+
+**Comando**
+
+```bash
+export TMPDIR=/media CLIENT_ROOT=/media/routerwr-client-root PYTHONDONTWRITEBYTECODE=1
+cd routerwr
+sh scripts/build.sh   # BUILD_EXIT:0
+python3 scripts/qemu-demo.py
+```
+
+Resultado: **206 PASS, 0 FAIL** (73 PASS de consola y web, 56 PASS de red con
+TAP real, 19 PASS de multi-WAN con dos TAP, 54 PASS de red con fallback socket y
+4 PASS finales). Registro: `out/demo-v11-routes.log`. Logs auxiliares:
+`out/build.log`, `out/qemu-net-demo-tap.log`, `out/qemu-net-demo-socket.log`,
+`out/qemu-multiwan-demo.log`, `out/qemu-multiwan-router.log` y
+`out/qemu-multiwan-client.log`.
+
+**Cambios comprobados**
+
+- `src/config.h`: `rw_route` ampliado con `iface`, `check_gateway`, `blackhole`,
+  `comment` y estado runtime `reachable`, `active` y `probe_fail`.
+- `src/net.c`/`src/net.h`: `net_route_add()`/`net_route_del()` usan netlink
+  `RTM_NEWROUTE`/`RTM_DELROUTE` en la tabla principal con `RTA_PRIORITY`
+  (métrica), `RTA_OIF`, `RTA_GATEWAY` y `RTN_BLACKHOLE`; el borrado tolera
+  `ESRCH`/`ENOENT`. Añadidos `net_if_is_up()` y `net_ping_gateway()` (ICMP crudo
+  con `SO_BINDTODEVICE`, timeout 600 ms).
+- `src/config.c`: `config_apply_routes()` construye el conjunto deseado desde
+  `g_cfg.routes` (estáticas, blackhole y dinámicas DHCP), omite deshabilitadas,
+  `check-gateway=ping` no alcanzables e interfaces caídas/deshabilitadas,
+  resuelve la interfaz por `interface`, gateway con nombre de interfaz o subred
+  conectada, y reconcilia contra `g_route_applied[]` con
+  `NLM_F_CREATE|NLM_F_REPLACE`; marca `active` y no toca la tabla si no hay rutas
+  configuradas. `config_route_health_tick()` sondea cada gateway con ping ICMP
+  (2 fallos consecutivos → `reachable=no`, 1 éxito → `reachable=yes`) y llama a
+  `config_apply_routes()`. Exporta todos los campos de ruta.
+- `src/commands.c`: `/ip route` acepta `dst-address`, `gateway`, `interface`,
+  `distance` (1..255), `check-gateway=ping|none`, `blackhole`, `comment` y
+  `disabled`; valida prefijos, gateways, interfaces, distancia y combinaciones
+  de blackhole; `print` muestra 6 columnas con flags `X/A/I/C/S/D/B` y
+  `print detail` incluye todos los campos; `set` conserva el estado runtime
+  cuando corresponde y hace rollback si falla la aplicación; `remove`,
+  `enable` y `disable` reconcilian el kernel; `rename_refs` actualiza `iface`.
+- `src/services.c`: las rutas dinámicas del DHCP cliente pasan por
+  `config_apply_routes()` (sin llamadas directas a netlink); nuevo hilo
+  `route_monitor_thread` que ejecuta `config_route_health_tick()` cada 500 ms.
+- `src/main.c`: aplica rutas tras `config_bringup()`. `src/board.c`: Malta
+  registra `ether3`/`eth2` si existe la tercera NIC.
+- `src/web.c`/`web/app.js`: `state_routes()` serializa `iface`, `checkGateway`,
+  `blackhole`, `active`, `reachable` y `comment`; tabla Routes con columnas
+  Comment, Dst. Address, Gateway, Distance, Check Gateway e Interface (9 `th` y
+  9 `td`), flags `A/I/X/B/D`; formulario New Route con Dst. Address, Gateway,
+  Interface, Distance, Check Gateway, Blackhole y Comment; Quick Set elige la
+  ruta por defecto activa de menor `distance`; Search actualizado.
+- Pruebas CLI/web/import: `scripts/qemu-demo.py` añade ruta extendida con
+  `interface=ether1 distance=5 check-gateway=ping comment=testroute` (detalle,
+  `print where comment~`, export, disable/enable, remove), ruta blackhole
+  (detalle, export, remove), 11 casos inválidos rechazados, alta/baja de ruta
+  normal y blackhole por `/api/exec` y estado web; `scripts/mkinitramfs.sh`
+  incluye una ruta blackhole en `/etc/routerwr-import.conf` y
+  `scripts/qemu-net-demo.py` valida su importación y borrado.
+- Multi-WAN real (`scripts/qemu-multiwan-demo.py`, solo TAP): RouterWR con tres
+  NICs (`ether1`→`rwwan0` 10.10.1.1/24, `ether2`→`rwwan1` 10.10.2.1/24,
+  `ether3`→`rwlan0` en puente `rwbr0` con `rwlan1` y cliente BusyBox). Un
+  responder AF_PACKET en cada TAP responde por `198.51.100.1` y cuenta las
+  peticiones ICMP con su IP origen masquerade. Se configura una sola regla
+  `chain=srcnat action=masquerade src-address=192.168.88.0/24` (sin
+  `out-interface`) y dos rutas por defecto `distance=1`/`2` con
+  `check-gateway=ping`. La prueba demuestra: tráfico por WAN1 con origen
+  `10.10.1.2`; al quitar `10.10.1.1/24` de `rwwan0`, WAN1 pasa a
+  `reachable=no`/`active=no`, WAN2 a activo y el ping del cliente sale por
+  `10.10.2.2`; al restaurar la IP, WAN1 vuelve a `reachable=yes`/`active=yes` y
+  el tráfico vuelve a `10.10.1.2`; la regla masquerade no cambia. También se
+  deshabilita/habilita `ether1` y se comprueba la conmutación a WAN2 y el
+  retorno a WAN1. El cliente BusyBox usa el modo `rw_multiwan=1` y emite
+  `CLIENT_MW_PING rc=...`.
+- Navegador (Chromium 1440×900, live QEMU): IP → Routes muestra 4 rutas
+  (WAN1, Lab, Blackhole y Backup deshabilitada), 9 encabezados y 9 celdas por
+  fila (`th == td == 9`), comentarios visibles y sin desbordamiento horizontal.
+  El formulario New Route expone Dst. Address, Gateway, Interface, Distance,
+  Check Gateway, Blackhole y Comment; se dio de alta una ruta
+  `192.0.2.128/25` con `gateway=10.0.2.2`, `interface=ether1`, `distance=15`,
+  `check-gateway=ping` y `comment=GUI test`, se comprobó en estado y tabla, y se
+  eliminó con selección + Remove. Sin errores de consola. Captura:
+  `docs/screenshots/11-ip-routes.png`.
+- Limpieza: QEMU live detenido (`STOPPED`), sin procesos `qemu-system-mips`,
+  sin TAP ni `rwbr0` residuales; `/media` desmontado; logs temporales de prueba
+  eliminados; `/opt/ros-port` no se modificó.
+
+**Pendiente / límites**
+
+- `NET_TAP=0` no puede validar TCP dst-nat por la limitación de tramas cortas
+  del backend socket; no es un fallo del NAT (TAP pasa el mismo caso). La
+  prueba multi-WAN se ejecuta solo en modo TAP porque necesita dos uplinks
+  reales.
+- Rutas IPv4 en tabla principal y `check-gateway=ping`; sin IPv6, tablas
+  alternativas, VRF, policy routing, rutas recursivas, ECMP explícito ni routing
+  dinámico (OSPF/BGP/RIP).
+
+## 2026-12-16 — v0.10: NAT real (masquerade, src-nat, dst-nat y port forwarding)
+
+**Entorno**
+
+- Host: WSL2 Kali Linux, x86_64, ejecutado como root; `/media` tmpfs para
+  `TMPDIR` y `CLIENT_ROOT`.
+- QEMU 11.1.0: `qemu-system-mips` con kernel Malta 5.6.3, `-M malta`, CPU `24Kf`.
+- Navegador: Chromium local de la app a 1440×900 con `scripts/qemu-web-live.py`.
+
+**Comando**
+
+```bash
+export TMPDIR=/media CLIENT_ROOT=/media/routerwr-client-root PYTHONDONTWRITEBYTECODE=1
+cd routerwr
+sh scripts/build.sh   # BUILD_EXIT:0
+python3 scripts/qemu-demo.py
+```
+
+Resultado: **170 PASS, 0 FAIL** (61 PASS de consola y web, 55 PASS de red con
+TAP real, 53 PASS de red con fallback socket y 1 PASS final). Registro:
+`out/demo-v10-nat.log`. Logs auxiliares: `out/build.log`, `out/net-v10-tap.log`,
+`out/net-v10-socket.log`, `out/web-live-start.log`.
+
+**Cambios comprobados**
+
+- Kernel NAT: `scripts/build-nat-modules.sh` copia `/opt/ros-port/malta-src` a
+  `/tmp/routerwr-nat-build`, activa `CONFIG_NF_NAT=m`, `CONFIG_IP_NF_NAT=m` y
+  `CONFIG_NETFILTER_XT_TARGET_MASQUERADE=m`, ejecuta `make modules` y copia
+  cinco módulos a `out/nat-modules/`: `nf_conntrack.ko` (recompilado con NAT),
+  `nf_nat.ko`, `iptable_nat.ko`, `xt_nat.ko` y `xt_MASQUERADE.ko`, todos con
+  vermagic `5.6.3 mod_unload MIPS32_R2 32BIT`. `/opt/ros-port` no se modificó y
+  la copia temporal `/tmp/malta-nat` se borró.
+- Initramfs y carga: `scripts/mkinitramfs.sh` usa el `nf_conntrack.ko` de
+  `out/nat-modules/` (imprescindible para alinear los IDs de extensión con
+  `nf_nat`) y añade `nf_nat`, `iptable_nat`, `xt_nat`, `xt_MASQUERADE`,
+  `xt_tcpudp` y `xt_state`. `src/net.c` carga `nf_nat`, `iptable_nat`, `xt_nat`,
+  `xt_MASQUERADE` e `ipt_MASQUERADE` en orden. Antes de añadir `xt_tcpudp`,
+  `iptables` rechazaba las reglas con `dst-port` (`backend rejected one or more
+  NAT rules`); tras añadirlo, todas las reglas se aplican.
+- `src/config.h`: `rw_nat` ampliado con `src_list`, `dst_list`, `proto`,
+  `dst_port`, `in_if` y `to_port`.
+- `src/config.c`: `config_apply_firewall()` vacía la tabla `nat` si hay reglas
+  o si `nat_active`; aplica `masquerade` en POSTROUTING, `src-nat` con SNAT
+  `--to-source`, y `dst-nat` con DNAT `--to-destination` y `--to-ports`.
+  Matches: `src`/`dst`, `src-address-list`/`dst-address-list` expandidas con
+  `fw_side_values` e intersección CIDR (límite 32), `protocol`, `dst-port`,
+  `in-interface` en PREROUTING y `out-interface` en POSTROUTING. Exporta todos
+  los campos. Un fallo de tabla NAT se avisa una vez sin romper el filtrado.
+- CLI (`src/commands.c`): validaciones de cadena, acción, puertos e interfaces;
+  `print` con 12 columnas y `print detail` con todos los campos; `move` de NAT
+  reaplica el firewall; `export nat` e importación round-trip.
+- Web (`src/web.c`, `web/app.js`): `state_nat()` serializa `srcList`, `dstList`,
+  `proto`, `dstPort`, `inIf` y `toPort`; tabla NAT con 16 columnas y formulario
+  con Action (masquerade/src-nat/dst-nat), Chain, Src./Dst. Address, Src./Dst.
+  Address List, Protocol, Dst. Port, In./Out. Interface, To Addresses y To
+  Ports.
+- Pruebas automáticas: `scripts/qemu-demo.py` añade `nat rules`, `nat detail`,
+  `nat move`, `export nat`, `nat remove` y `web nat extended`; el cliente
+  BusyBox de `scripts/mkclient-initramfs.sh` añade `httpd`, `/www/nat.txt` con
+  `NATOK`, modo `rw_nat=1` (ping a `10.0.2.2`) y modo `rw_httpd=1` (httpd en
+  8080 con autocomprobación `CLIENT_HTTPD_SELF=NATOK`).
+- NAT real en QEMU (`scripts/qemu-net-demo.py`, modo TAP): un cliente sin NAT
+  no hace ping a la WAN (`CLIENT_NAT_PING_RC=1`); tras añadir `chain=srcnat
+  action=masquerade out-interface=ether1`, el ping a `10.0.2.2` funciona
+  (`CLIENT_NAT_PING_RC=0`); sin dst-nat, HTTP al puerto 8080 de la WAN falla;
+  tras añadir `chain=dstnat action=dst-nat in-interface=ether1 protocol=tcp
+  dst-port=8080 to-addresses=192.168.88.100 to-ports=8080`, el puerto 8080
+  reenviado devuelve `NATOK` desde el cliente. `export nat` muestra ambas reglas.
+- Fallback `NET_TAP=0`: los checks de masquerade (`ping` WAN antes/después) y
+  `nat dst-nat configured`/`export nat` pasan; se omiten las dos comprobaciones
+  TCP de dst-nat porque el SYN de 58 bytes queda por debajo del mínimo Ethernet
+  de 60 bytes y `-netdev socket` con `pcnet` lo descarta (se confirmó por la
+  captura y por el log del cliente). El modo TAP valida el port forwarding real.
+- Navegador (Chromium 1440×900, live QEMU): Firewall → NAT muestra encabezados
+  de 16 columnas y celdas de 16 (`th == td == 16`); el formulario New NAT Rule
+  expone 12 campos con nombres `chain`, `action`, `src`, `dst`, `srcList`,
+  `dstList`, `proto`, `dstPort`, `inIf`, `outIf`, `toAddr`, `toPort`. Se dio de
+  alta una regla `dstnat`/`dst-nat`/`tcp`/`8080`/`ether1`/`192.168.88.50`/`80`
+  desde el formulario, se comprobó en estado y tabla, y se eliminó con
+  Remove/checkboxes; después quedó solo la regla masquerade inicial. Sin
+  errores de consola. Captura:
+  `docs/screenshots/10-firewall-nat.png`.
+- Limpieza: QEMU live detenido (`STOPPED`), sin procesos `qemu-system`, sin TAP
+  ni `rwbr0`; `/media` desmontado; `/tmp/malta-nat` y pcaps temporales
+  borrados.
+
+**Pendiente / límites**
+
+- `NET_TAP=0` no puede validar TCP dst-nat por la limitación de tramas cortas
+  del backend socket; no es un fallo del NAT (TAP pasa el mismo caso).
+- NAT avanzado (`redirect`, `netmap`, helpers FTP/SIP) y backend netlink propio
+  quedan fuera de v0.10.
+
+## 2026-12-16 — v0.9: Firewall Address Lists reales
+
+**Entorno**
+
+- Host: WSL2 Kali Linux, x86_64, ejecutado como root.
+- QEMU 11.1.0: `qemu-system-mips` para RouterWR en `127.0.0.1:18080` con
+  `scripts/qemu-web-live.py`.
+- Navegador: Chromium local de la app a 1440×900.
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build.sh
+python3 scripts/qemu-demo.py
+```
+
+Resultado: **150 PASS, 0 FAIL** (55 PASS de consola y web, 47 PASS de red con TAP
+real, 47 PASS de red con fallback socket y 1 PASS final). Registro:
+`out/demo-v09-webfig.log`.
+
+**Cambios comprobados**
+
+- `config.h`/`config.c`: `rw_addr_list_entry` y `g_cfg.addr_list` con hasta 256
+  entradas (`list`, `address`, `comment`, `disabled`); `rw_filter` admite
+  `src_list` y `dst_list`. `export` genera `/ip firewall address-list add ...`,
+  exporta `src-address-list`/`dst-address-list` y el replay al arrancar lo
+  importa.
+- `config_apply_firewall()` expande las entradas habilitadas de cada lista a
+  reglas `iptables` (una por entrada; intersección CIDR si la regla también fija
+  `src-address`/`dst-address`; una lista vacía no coincide; límite de 32
+  entradas por lado con aviso). Corregido el tamaño de `args` para reglas con
+  todos los campos.
+- CLI: nuevo menú `/ip firewall address-list` con `print`, `add`, `set`,
+  `remove`, `enable`, `disable`, `print detail` y `export`; validación de
+  nombre y dirección IPv4/CIDR, sin duplicados por lista+dirección. Los filtros
+  aceptan `src-address-list=` y `dst-address-list=` en `add`/`set` y los
+  muestran en `print`.
+- Web: `/api/state` incluye `addrLists` y `srcList`/`dstList` en `firewall`.
+  Firewall tiene la pestaña Address Lists (Comment, List, Address) con New,
+  Enable/Disable/Remove y formulario List/Address/Comment; Filter Rules añade
+  las columnas Src. Address List y Dst. Address List y el formulario permite
+  ambas listas. Search indexa Address Lists.
+- Pruebas CLI nuevas en `scripts/qemu-demo.py`: entrada `gwlist` con
+  `10.0.2.2`, ping bloqueado con `src-address-list=gwlist` (`received=0`),
+  `disable 0` restaura (`received=1`), `enable 0` bloquea y `remove 0` limpia;
+  export valida la línea de `wanlist`.
+- Pruebas web nuevas: alta de `weblist`/`192.0.2.10` con comentario, filtro con
+  `src-address-list=weblist`, comprobación de `addrLists` y `srcList` en
+  `/api/state`, y baja de ambos.
+
+**Validación en navegador real (Chromium, 1440×900)**
+
+- Pestaña Firewall → Address Lists: `th == td == 6`, alta desde New Address
+  List Entry (`blocked`, `10.0.2.2`, comentario `gateway`), fila visible,
+  Disable deja `disabled=true` y flag `X`, Enable vuelve a `disabled=false`.
+- Filter Rules: `th == td == 14`; nuevas columnas Src. Address List y Dst.
+  Address List; formulario con los campos `srcList`/`dstList`; alta real de una
+  regla `accept tcp src-address-list=blocked` visible en estado y tabla y baja
+  con Remove.
+- Consola sin errores (solo avisos de autofocus). Captura nueva:
+  `docs/screenshots/09-firewall-address-lists.png`.
+
+## 2026-12-16 — v0.8: WebFig 7.17 exacta y solo con funciones reales
+
+**Entorno**
+
+- Host: WSL2 Kali Linux, x86_64, ejecutado como root.
+- QEMU 11.1.0: `qemu-system-mips` para RouterWR en `127.0.0.1:18080` con
+  `scripts/qemu-web-live.py`.
+- Navegador: Chromium local de la app a 1440×900.
+- Referencia visual: CSS real `style-692511ab2675.css`, fuentes
+  `400.woff2`/`700.woff2`, `mikrotik_logo.svg`, `favicon.svg` y DOM de WebFig
+  7.17 capturados de una CHR 7.17 de referencia (ya apagada y borrada).
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build.sh
+python3 scripts/qemu-demo.py
+```
+
+Resultado: **143 PASS, 0 FAIL** (48 PASS de consola y web, 47 PASS de red con TAP
+real, 47 PASS de red con fallback socket y 1 PASS final).
+
+**Cambios comprobados**
+
+- `web/app.css` es la hoja de estilos real de WebFig 7.17 con las fuentes
+  `400.woff2`/`700.woff2` incrustadas como data URI, más estilos mínimos para
+  toast y widgets propios.
+- `web/login.html`: login real con logo MikroTik y `.login`, `.brand`, `.form`;
+  se quitaron el dock (Apps/Graphs/License/Help) y los créditos, que no eran
+  funcionales. Mantiene POST a `/login` con `username`/`password` y `?error=1`.
+- `web/index.html`: `#startup`, `#page.grid`, `header` con `#MenuSwitch`,
+  `#identity`, `#status`, Quick Set/Advanced/Terminal y menú general con Show
+  Passwords y Logout. Se quitaron undo/redo, Safe Mode, Design Skin, Help
+  Center, Get Apps, About y Reboot porque no tenían función real.
+- `web/app.js`: menú lateral solo con Search, Interfaces, Bridge, IP (ARP,
+  Addresses, DHCP Client, DHCP Server, DNS, Firewall, Pool, Routes), System
+  (Export, Identity, NTP Client, Password, Resources, Users), Log y Tools
+  (Ping). Se eliminaron todos los menús y rutas `unsupported/*` (WiFi, WireGuard,
+  PPP, Mesh, IPv6, MPLS, Routing, Queues, Dot1X, Files, RADIUS, Make
+  Supout.rif), `renderUnsupported`, los botones Pin y el alta falsa de ARP.
+- Quick Set: solo `Internet` (IP Address, Netmask, Gateway, MAC Address) y
+  `System` (Router Identity editable, Board Name, Version, Uptime, Password...)
+  con `Apply Configuration`. Sin Configuration, Address Acquisition, Local
+  Network, VPN, Release/Renew, Reset/Reboot/Check For Updates ni breadcrumb
+  Ethernet.
+- Interfaces: solo pestañas Interface/Ethernet/VLAN. Interface: Name, Type,
+  Actual MTU, Tx, Rx; Ethernet: Name, MAC, Speed, Duplex, Tx, Rx (sin New ni
+  Remove); VLAN: Name, VLAN ID, Interface, MTU, MAC. Sin Comment, L2 MTU
+  duplicado, columnas packet/FP inventadas ni panel Actions/Configuration.
+- Bridge: solo pestañas Bridge (Name, L2 MTU, Tx, Rx, MAC) y Ports (Interface,
+  Bridge). Sin Type/Protocol Mode/Priority/Path Cost/Horizon ni pestañas extra.
+- Addresses (Address, Network, Interface), Routes (Dst. Address, Gateway,
+  Distance), Pool (Comment, Name, Addresses; sin pestaña Used Addresses ni Next
+  Pool), ARP (IP Address, MAC Address, Interface, Status; sin New ni columnas
+  Bridge Port/Host Name). Todos sin Comment inventado salvo donde el backend lo
+  guarda. Move solo aparece en Firewall.
+- DNS Settings: Servers, Dynamic Servers, Allow Remote Requests, Cache Size,
+  Enabled; sin Use DoH Server ni Verify DoH Certificate; panel derecho solo
+  Configuration → Static/Cache (sin Adlist/Forwarders). DNS Static sin Regexp.
+  DNS Cache sin cambios (Name, Type, Data, TTL).
+- DHCP Server: solo DHCP (Interface, Lease Time, Address Pool), Networks y
+  Leases (Address, MAC, Host Name, Status, Expires After). Sin Options/Option
+  Sets/Option Matcher/Alerts, sin Name/Relay/Add ARP For Leases. Leases solo
+  tiene New y Remove (el CLI no permite enable/disable en leases).
+- DHCP Client: sin pestaña DHCP Client Options; columnas Interface, IP Address,
+  Gateway, DNS. El alta conserva Add Default Route y Use Peer DNS porque el CLI
+  los acepta.
+- Firewall: solo Filter Rules (Record order, Action, Chain, Src/Dst Address,
+  Protocol, Dst. Port, In/Out Interface) y NAT (Record order, Action, Chain,
+  Src/Dst Address, Out. Interface, To Addresses). Toolbar con Move solo aquí.
+- Users: solo tabla Users (Name, Group); sin Groups/SSH Keys/SSH Private
+  Keys/Active Users ni Allowed Address/Last Logged In.
+- Log: columnas #/Time/Topics/Message (sin Buffer); filtro por texto y Refresh.
+  ARP mantiene Actions → Refresh.
+- Tools → Ping: solo General (Ping To, Packet Count) y Output (Result); sin VRF,
+  Interface, ARP Ping, Timeout, Src. Address, Packet Size, TTL, DSCP ni Dont
+  Fragment.
+- System → Password: solo User, New Password, Confirm Password; sin Old
+  Password. System → NTP Client: Enabled, NTP Servers, Status, Synced, Synced
+  Server, Synced Stratum, Last Sync; sin Mode, VRF, Freq. Drift ni System
+  Offset. System → Resources: Uptime, Free/Total Memory, CPU, CPU Count, CPU
+  Load, Free/Total HDD Space, Architecture Name, Board Name, Version; sin CPU
+  Frequency, Sector Writes, Bad Blocks ni Build Time.
+- Search: índice solo con las pantallas reales; tabla sin columna Comment.
+- Altas disponibles: Address, Route, Firewall Rule, NAT Rule, Pool, Static DNS
+  Entry, DHCP Server, DHCP Network, Static Lease, DHCP Client, Bridge, Bridge
+  Port, VLAN y User.
+- `scripts/qemu-demo.py` sigue pasando sin cambios: `web login page` valida
+  `RouterOS`, `MikroTik` (logo `alt`), `class="login"`, `name="username"`;
+  `web assets` valida `.wndw`, `.sidenav`, `.form--item-width`, `.login`; `web
+  login` valida `id="content"`, `class="sidenav"`, `id="nav-menu"`,
+  `id="identity"` e `id="id_Quick_Set"`.
+
+**Validación en navegador real (Chromium, 1440×900)**
+
+- Login sin dock ni créditos; Quick Set solo con Internet y System; capturados.
+- Recorrido de todas las rutas y pestañas reales; en las tablas con filas se
+  comprobó que el número de `th` coincide con el de `td` de la primera fila, y
+  la consola no mostró errores (solo avisos de autofocus).
+- Menú: 19 enlaces reales (Search, Interfaces, Bridge, 8 de IP, 6 de System, Log,
+  Ping); sin menús vacíos ni rutas `unsupported`.
+- Interfaces: Interface 8 columnas, Ethernet 9, VLAN 8; Ethernet sin New ni
+  Remove; VLAN solo New VLAN; Bridge 8/5 columnas; Addresses 6, Routes 6, Pool 6,
+  ARP 7; DNS Static 9, Cache 7; DHCP Server DHCP 6 / Networks 9 / Leases 8 y
+  Leases solo New+Remove; DHCP Client 7; Firewall Filter 12 y NAT 10 con Move;
+  Users 5; Log 7; Search 6.
+- Formularios: Ping (`General`/`Output`, campos Ping To y Packet Count), Identity,
+  Password (User/New/Confirm), NTP (7 campos), Resources (11 campos), Export
+  (textarea con 1354 bytes y Download), Search.
+- Ping real con 10.0.2.2: 2 paquetes → `sent=2 received=2 packet-loss=0%`; 4
+  paquetes → `sent=4 received=4 packet-loss=0%`; estado `FINISHED`.
+- Pool: New Pool con Name/Ranges; alta de `tmpui`
+  (`192.168.99.10-192.168.99.20`), selección de fila con Enable/Disable/Remove
+  activos y sin Move; Remove deja solo `lanpool`.
+- Terminal: `/system identity print` con salida real.
+- Capturas actualizadas en `docs/screenshots/` (1440×900): `01-login.png`,
+  `02-quickset.png`, `03-interfaces.png`, `04-ping.png`,
+  `05-dhcp-networks.png`, `06-firewall.png`, `07-password.png`,
+  `08-terminal.png`.
+
+**Límites**
+
+- La comprobación en navegador fue manual con las herramientas de preview; no
+  hay test E2E automático de UI en la suite. La suite solo valida por HTTP que
+  las páginas y assets contienen la estructura esperada.
+- La interfaz ya no muestra menús sin backend; las funciones no implementadas
+  de RouterOS no aparecen.
+- La capa visual usa CSS/fuentes/iconos/logo reales de WebFig 7.17 capturados de
+  CHR; esto es una excepción explícita a la regla de no incluir recursos de
+  MikroTik, pedida por el usuario para lograr una copia exacta.
+- La CHR de referencia y su QEMU se apagaron y se borraron los temporales al
+  terminar; no se dejó ningún QEMU, TAP ni puente propio vivo.
+
+## 2026-12-16 — v0.7: `move`, Tools/Ping, Password y validación en navegador
+
+**Entorno**
+
+- Host: WSL2 Kali Linux, x86_64, ejecutado como root.
+- QEMU 11.1.0, `qemu-system-mips`.
+- Máquina: `malta`, CPU `24Kf`, 256 MiB.
+- Kernel: Linux 5.6.3, `/opt/ros-port/malta-src/vmlinux`.
+- RouterWR: `out/routerwr-initramfs.cpio.gz`; cliente BusyBox en
+  `out/routerwr-client.cpio.gz`.
+- Navegador: Chromium local de la app a 1440x900 contra
+  `scripts/qemu-web-live.py` (TCP 80 con `hostfwd` a `127.0.0.1:18080`).
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build.sh
+python3 scripts/qemu-demo.py
+```
+
+Resultado: **143 PASS, 0 FAIL**: 48 PASS de consola y web, 47 PASS de red con
+TAP real, 47 PASS de red con fallback socket y 1 PASS final.
+
+**Cambios comprobados en QEMU**
+
+- `move`: `/ip firewall filter move 1 destination=0` pone la regla aceptada
+  delante de la de drop; `remove 0` deja la regla original. La web aplica el
+  mismo cambio con sus botones de subir/bajar (comprobado también en Chromium).
+- Web Tools → Ping ejecuta `/ping` real y devuelve la salida (`received=1`).
+- Web System → Password cambia la contraseña de un usuario y permite iniciar
+  sesión con la nueva contraseña; el test QEMU usa un usuario temporal y lo
+  borra al terminar.
+- Las interfaces muestran tasa Rx/Tx; Quick Set usa dos columnas; Log tiene
+  filtro; los errores de formulario muestran el mensaje real del router; los
+  submenús se cierran al navegar.
+- `scripts/qemu-web-live.py` arranca QEMU con configuración de demo y web en
+  `127.0.0.1:18080`; `--stop` lo termina.
+
+**Pruebas nuevas**
+
+```text
+PASS  firewall move
+PASS  firewall remove moved rule
+PASS  web firewall move
+PASS  web ping
+PASS  web password change
+```
+
+**Validación en navegador real (Chromium, 1440x900)**
+
+- Login con `admin`, Quick Set con estado real, Interfaces con tasas, menú
+  lateral y submenús.
+- IP → DHCP Server → Networks: alta de `192.168.92.0/24` mediante el
+  formulario New → Network, comprobación de la fila y baja con el botón Remove.
+- Firewall → Filter Rules: botón Move down cambia el orden de las reglas y
+  Move up lo restaura.
+- Tools → Ping: formulario con `10.0.2.2` y cuenta 2; resultado real
+  `sent=2 received=2 packet-loss=0%`.
+- System → Password: cambio de contraseña de `admin` y login posterior con la
+  nueva contraseña.
+- Log: filtro de texto `web` deja solo la línea de arranque de la interfaz.
+- Terminal web: `/system identity print` muestra `name: RouterWR-Lab`.
+- Capturas guardadas en `docs/screenshots/`: `01-login.png`, `02-quickset.png`,
+  `03-interfaces.png`, `04-ping.png`, `05-dhcp-networks.png`,
+  `06-firewall.png`, `07-password.png`, `08-terminal.png`. La validación visual
+  se hizo con el navegador local de la app; no sustituye una prueba E2E
+  automática de UI.
+
+**Límites**
+
+- La comprobación en navegador fue manual con las herramientas de preview; no
+  hay Playwright instalado en el proyecto ni un test E2E de UI en la suite.
+- Las tasas Rx/Tx se recalculan al cargar el estado (no hay refresco
+  automático); Ping solo acepta dirección y número de paquetes.
+- Solo se muestran los menús con backend real en RouterWR.
+
+## 2026-12-16 — v0.6: DHCP networks, `print detail`/`where` y web Networks
+
+**Entorno**
+
+- Host: WSL2 Kali Linux, x86_64, ejecutado como root.
+- QEMU 11.1.0, `qemu-system-mips`.
+- Máquina: `malta`, CPU `24Kf`, 256 MiB.
+- Kernel: Linux 5.6.3, `/opt/ros-port/malta-src/vmlinux`.
+- RouterWR: `out/routerwr-initramfs.cpio.gz`.
+- Cliente real: BusyBox MIPS en `out/routerwr-client.cpio.gz`.
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build.sh
+python3 scripts/qemu-demo.py
+```
+
+Resultado: **138 PASS, 0 FAIL**: 43 PASS de consola y web, 47 PASS de red con
+TAP real, 47 PASS de red con fallback socket y 1 PASS final.
+
+**Cambios comprobados**
+
+- `/ip dhcp-server network add address=192.168.88.0/24 gateway=... dns-server=...
+  domain=lan` se lista en `print`, se exporta y se reimporta; el servidor DHCP
+  usa `address-pool=lanpool lease-time=10m` y su tabla muestra INTERFACE,
+  ADDRESS-POOL, LEASE-TIME.
+- Las respuestas DHCP incluyen DNS múltiple (opción 6), dominio (15) y NTP
+  (42) tomados de la red habilitada de prefijo más específico. El cliente
+  BusyBox `udhcpc` de la prueba recibe `dns=192.168.88.1 10.0.2.3`, `domain=lan`
+  y `ntp=192.168.88.1` y lo imprime en `CLIENT_OPTIONS`.
+- `/interface print where name=ether1` filtra por igualdad;
+  `/ip dhcp-server network print detail` muestra `address="..." gateway="..."`;
+  `/ip dhcp-server network print where domain~la` filtra por subcadena.
+- La web añade la pestaña Networks en DHCP Server, el formulario New DHCP
+  Network y elimina Gateway/DNS del formulario New DHCP Server; quita las
+  columnas Gateway/DNS de la tabla de servidores DHCP.
+- `/api/state` incluye `dhcpNetworks`.
+
+**Pruebas nuevas**
+
+```text
+PASS  dhcp network
+PASS  print where equality
+PASS  print detail
+PASS  print where substring
+PASS  web dhcp network add/remove
+PASS  dhcp network configured
+PASS  export dhcp network
+PASS  import dhcp network
+PASS  client receives DHCP options
+```
+
+**Límites**
+
+- `print where` admite una sola condición; `print detail` cubre los menús con
+  tabla principales, no ARP.
+- La interfaz web se validó por API, `node --check web/app.js` y estado JSON,
+  sin revisión visual en navegador en esta tanda.
+- Solo se muestran los menús con backend real en RouterWR.
+
+## 2026-12-16 — v0.5: web con árbol RouterOS 7 y Terminal real
+
+**Entorno**
+
+- Host: WSL2 Kali Linux, x86_64, ejecutado como root.
+- QEMU 11.1.0, `qemu-system-mips`.
+- Máquina: `malta`, CPU `24Kf`, 256 MiB.
+- Kernel: Linux 5.6.3, `/opt/ros-port/malta-src/vmlinux`.
+- RouterWR: `out/routerwr-initramfs.cpio.gz`.
+- Cliente real: BusyBox MIPS en `out/routerwr-client.cpio.gz`.
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build.sh
+python3 scripts/qemu-demo.py
+```
+
+Resultado: **125 PASS, 0 FAIL**: 38 PASS de consola y web, 43 PASS de red con
+TAP real, 43 PASS de red con fallback socket y 1 PASS final.
+
+**Cambios comprobados**
+
+- Menú web con la agrupación de RouterOS 7 WebFig: Interfaces (Interface,
+  Ethernet, VLAN), Bridge (Bridge, Ports), IP (Addresses, Routes, Pool, ARP,
+  DNS, DHCP Server, DHCP Client, Firewall), System (Identity, NTP Client,
+  Resources, Users, Export), Log. Las rutas usan `#pagina/pestana`.
+- Firewall integra las pestañas Filter Rules y NAT.
+- Routes tiene las pestañas All Routes y Routes (solo estáticas).
+- Pool es la entrada del menú IP y la página se titula Pool.
+- El Terminal web ejecuta el comando, muestra la salida y guarda historial.
+
+**Pruebas nuevas de la API web**
+
+```text
+PASS  web terminal output
+PASS  web terminal error output
+```
+
+- `POST /api/exec` con `/system identity print` devuelve `ok: true` y
+  `output` con `name: WebFigTest`.
+- Un comando inválido devuelve `ok: false` y `output` con `failure:`.
+- `node --check web/app.js` pasa sin errores de sintaxis.
+- Las 43 pruebas de red de cada modo (TAP y socket) siguen pasando sin cambios.
+
+**Límites**
+
+- La interfaz se validó por API y por sintaxis de JavaScript, sin revisión
+  visual en navegador en esta tanda.
+- Solo se muestran los menús con backend real en RouterWR; los menús de
+  RouterOS sin implementar (IPv6, Routing, Queues, etc.) no aparecen.
+
+## 2026-12-16 — v0.4: pools, DNS estático y cliente NTP
+
+**Entorno**
+
+- Host: WSL2 Kali Linux, x86_64, ejecutado como root.
+- QEMU 11.1.0, `qemu-system-mips`.
+- Máquina: `malta`, CPU `24Kf`, 256 MiB.
+- Kernel: Linux 5.6.3, `/opt/ros-port/malta-src/vmlinux`.
+- RouterWR: `out/routerwr-initramfs.cpio.gz`.
+- Cliente real: BusyBox MIPS en `out/routerwr-client.cpio.gz` (dos usos:
+  cliente DHCP/DNS y servidor NTP con `rw_ntpd=1`).
+- Web: servidor HTTP propio en TCP 80, `hostfwd` a un puerto libre del host.
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build.sh
+python3 scripts/qemu-demo.py
+```
+
+Resultado: **123 PASS, 0 FAIL**: 36 PASS de consola y web, 43 PASS de red con
+TAP real, 43 PASS de red con fallback socket y 1 PASS final.
+
+**Funciones nuevas comprobadas por consola**
+
+- `/ip pool add name=lanpool ranges=192.168.88.100-192.168.88.150` se lista en
+  `/ip pool print`; `/ip dhcp-server add ... pool=lanpool` acepta el nombre y
+  el pool se exporta.
+- `/ip dns static add name=router.lan address=192.168.88.1 ttl=60` se lista en
+  `/ip dns static print` y se exporta.
+- `/system ntp client set enabled=yes servers=...` muestra `enabled: yes`,
+  `servers:` y `mode: unicast` en `/system ntp client print`.
+
+**Funciones nuevas comprobadas por web**
+
+```text
+PASS  web state extended
+PASS  web pool add/remove
+PASS  web dns static add/remove
+PASS  web ntp set
+```
+
+`/api/state` incluye las claves `pools`, `dnsStatic` y `ntp`. Los formularios
+web crean y borran un pool, crean y borran un registro DNS estático y activan y
+desactivan el cliente NTP mediante `/api/exec`; el estado siguiente refleja los
+cambios.
+
+**Pruebas de red nuevas (idénticas en TAP y socket: 43 PASS cada modo)**
+
+```text
+PASS  ip pool configured
+PASS  dhcp server configured
+PASS  dns static configured
+PASS  client resolves static DNS
+PASS  dns TCP static query works
+PASS  export ip pool
+PASS  export dns static
+PASS  ntp server guest ready
+PASS  ntp client syncs
+PASS  ntp client sets clock
+PASS  export ntp client
+PASS  ntp client disables
+PASS  import dhcp server
+PASS  import dhcp lease
+PASS  import dhcp client
+PASS  import dns
+PASS  import pool
+PASS  import dns static
+PASS  import ntp
+```
+
+Qué demuestra:
+
+- El servidor DHCP de RouterWR entrega un lease desde el pool nombrado
+  `lanpool` y el cliente BusyBox lo obtiene (`192.168.88.100`).
+- El cliente resuelve `router.lan` contra el router (`CLIENT_DNS_STATIC=1`) y
+  el DNS TCP del host responde el registro estático.
+- `/system clock` se fuerza a `2020-01-01` y el cliente NTP de RouterWR se
+  sincroniza contra un tercer QEMU BusyBox que ejecuta `ntpd -n -l` en modo
+  servidor stratum 1; el estado pasa a `synced: yes`, `stratum: 1` y la fecha
+  del router deja de ser 2020. Después se deshabilita y vuelve a `synced: no`.
+- `/export` incluye pool, DNS estático y NTP; `/import` de la fixture
+  reconstruye servidor DHCP, lease, cliente DHCP deshabilitado, DNS, pool,
+  registro estático y NTP.
+- Al terminar no quedan QEMU de prueba, ni el puente `rwbr0` ni las TAP.
+
+**Límites**
+
+- El DNS estático solo responde registros A (y ANY/NODATA); no hay AAAA, MX,
+  CNAME ni DNSSEC. El wildcard es solo prefijo `*.`.
+- NTP es solo cliente unicast (SNTP); no hay servidor NTP ni autenticación.
+- La prueba de NTP usa BusyBox `ntpd` porque el puerto UDP 123 del host WSL no
+  se puede abrir. Es un servidor NTP real dentro de QEMU.
+- Sigue sin haber persistencia en disco/NAND (initramfs en RAM).
+
+## 2026-12-16 — v0.3: interfaz web propia y suite TAP + fallback
+
+**Entorno**
+
+- Host: WSL2 Kali Linux, x86_64, ejecutado como root.
+- QEMU 11.1.0, `qemu-system-mips`.
+- Máquina: `malta`, CPU `24Kf`, 256 MiB.
+- Kernel: Linux 5.6.3, `/opt/ros-port/malta-src/vmlinux`.
+- RouterWR: `out/routerwr-initramfs.cpio.gz`.
+- Cliente real: BusyBox MIPS en `out/routerwr-client.cpio.gz`.
+- Web: servidor HTTP propio en TCP 80, `hostfwd` a un puerto libre del host.
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build.sh
+python3 scripts/qemu-demo.py
+```
+
+Resultado: **89 PASS, 0 FAIL**: 30 PASS de consola y web, 29 PASS de red con
+TAP real, 29 PASS de red con fallback socket y 1 PASS final.
+
+**Pruebas web**
+
+```text
+PASS  web login page
+PASS  web assets
+PASS  web login
+PASS  web state
+PASS  web exec
+PASS  web state updated
+PASS  web state extended
+PASS  web nat add/remove
+PASS  web user add/remove
+PASS  web toggle
+PASS  web export
+PASS  web identity reset
+PASS  web logout
+```
+
+Qué demuestra:
+
+- `/login` sirve la página de acceso y `/app.css` los recursos propios.
+- El login con `admin` y contraseña vacía crea la cookie de sesión `rw_sid`.
+- `/api/state` devuelve la identidad `RouterWR` y al menos dos interfaces.
+- `/api/state` incluye `user`, `resources`, `logs`, `arp`, `users`, `nat`,
+  `bridgePorts` y `dnsCache`; las interfaces traen `rxBytes`, `txBytes` y
+  `speed`; el bridge port `br1/ether2` y la VLAN `vlan10` (padre `ether1`,
+  VLAN 10) aparecen; los usuarios no exponen hash, sal ni contraseña; los
+  recursos traen CPU, memoria y disco reales.
+- `/api/exec` ejecuta `/system identity set name=WebFigTest`; el siguiente
+  `/api/state` ya muestra `WebFigTest`.
+- El alta y baja de una regla NAT se refleja en `state.nat`.
+- El alta y baja de un usuario `read` se refleja en `state.users` y la
+  contraseña nunca aparece en el JSON.
+- Deshabilitar y habilitar la VLAN cambia `disabled` en el estado.
+- `/api/export` incluye el cambio de identidad.
+- El comando de restauración devuelve la identidad a `RouterWR`.
+- `/logout` invalida la sesión: `/api/state` responde 401.
+
+**Revisión visual de la interfaz**
+
+Se abrió RouterWR en Chromium local contra QEMU y se revisaron las pantallas de
+login, Quick Set, Interfaces, Bridge y su pestaña Ports, VLAN, NAT, Users, ARP,
+Log, DHCP Server con el formulario de lease estático, DNS Cache, System con la
+pestaña Resources y Terminal. La consola del navegador no mostró errores de
+JavaScript. Se probaron formularios y acciones reales contra QEMU: alta/baja de
+NAT, alta/baja de usuario sin exponer secretos, alta/baja de lease estático,
+bridge port y VLAN, deshabilitar/habilitar VLAN y apertura de los formularios de
+bridge y bridge port. En una revisión anterior el formulario New Bridge creó un
+bridge real (`uibr1`) y la tabla de interfaces se actualizó.
+
+**Revisión visual del rediseño WebFig (7.17+)**
+
+Se revisaron en Chromium el login, Quick Set sin sidebar, Interfaces, Bridge con
+el desplegable de New y el formulario New Bridge visible sin scroll, DHCP Server
+con desplegable, System, Search con sus 16 resultados y Terminal blanco sin
+sidebar. La búsqueda filtra al escribir y las pestañas cambian de panel. A 1280,
+1024 y 800 px no hay desbordamiento horizontal; en 800 px la sidebar se abre
+desde el botón de menú. La consola del navegador no mostró errores de JavaScript
+en las pantallas revisadas. Safe Mode muestra un aviso de no disponible. Esta
+revisión es manual; no es una prueba E2E de todos los botones.
+
+**Pruebas de red**
+
+Cada modo ejecuta 29 PASS. La suite completa ejecuta los dos modos:
+
+- **TAP real**: puente temporal `rwbr0` con dos TAP, ARP dinámico real y
+  `CLIENT_ARP_MODE=dynamic`. El cliente BusyBox recibe lease del pool
+  `192.168.88.100-150`, gateway `192.168.88.1`, DNS `192.168.88.1`, hace ping al
+  gateway y resuelve `example.com` con respuesta DNS real.
+- **Fallback socket**: sin TAP, `CLIENT_ARP_MODE=static`; el cliente fija la MAC
+  del gateway por la limitación de `pcnet` con `-netdev socket`. DHCP, DNS UDP,
+  DNS TCP, caché, export e import se validan igual.
+
+Al terminar, la suite cierra sus dos QEMU y borra el puente y las TAP. No mata
+procesos QEMU ajenos.
+
+**Límites**
+
+- La web usa HTTP sin TLS; la contraseña y la cookie viajan sin cifrar.
+- La interfaz web cubre los menús propios actuales; no es la WebFig completa
+  de RouterOS.
+- La revisión visual no sustituye una prueba automática de navegador para cada
+  formulario.
+
+## 2026-12-14 — v0.2: DHCP servidor, DHCP cliente y DNS en QEMU
+
+**Entorno**
+
+- Host: WSL2 Kali Linux, x86_64, ejecutado como root.
+- QEMU 11.1.0, `qemu-system-mips`.
+- Máquina: `malta`, CPU `24Kf`, 256 MiB.
+- Kernel: Linux 5.6.3, `/opt/ros-port/malta-src/vmlinux`.
+- RouterWR: `out/routerwr-initramfs.cpio.gz`.
+- Cliente real: BusyBox MIPS en `out/routerwr-client.cpio.gz`.
+- Dos NIC `pcnet` por invitado.
+
+**Topología**
+
+```text
+             host WSL
+  10.0.2.0/24 (QEMU user)          puente temporal (TAP)
+ +----------------+          +---------------------------+
+ | RouterWR       |          | rwbr0                     |
+ | ether1 (WAN)   |          |                           |
+ | ether2 (LAN) --+----------+-- TAP rwlan0               |
+ +----------------+          |                           |
+                             |   TAP rwlan1              |
+                             +------------+--------------+
+                                          |
+                                  +----------------+
+                                  | Cliente BusyBox|
+                                  | udhcpc/ping/   |
+                                  | nslookup       |
+                                  +----------------+
+```
+
+La WAN usa `-netdev user` con `hostfwd` TCP 53 para probar DNS sobre TCP. La LAN
+usa un puente Linux temporal con dos TAP. Esto conserva ARP real entre los dos
+invitados. Al terminar, el script borra el puente, las TAP y los dos QEMU.
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build.sh
+python3 scripts/qemu-demo.py
+```
+
+Resultado de esta versión (v0.2): **46 PASS**. La suite clásica de 17 PASS se
+ejecuta primero y después `qemu-net-demo.py` añade 28 PASS de red y el PASS
+final.
+
+Si no se puede crear el puente TAP, la prueba cae al backend `-netdev socket`.
+En ese fallback el cliente fija la MAC del gateway porque el backend
+`-netdev socket` con `pcnet` no entrega tramas ARP de 42 bytes en este kernel;
+las tramas DHCP/DNS, más largas, sí pasan. Es una limitación del entorno de
+validación, no del hardware real.
+
+```bash
+NET_TAP=0 python3 scripts/qemu-demo.py   # fuerza el fallback
+```
+
+**Salida de red**
+
+```text
+PASS  dhcp server configured
+PASS  dns configured
+PASS  client receives DHCP lease
+PASS  client lease is in pool
+PASS  client gateway is router
+PASS  client DNS is router
+PASS  client pings gateway
+PASS  client resolves via router DNS
+PASS  client sees DNS answer
+PASS  lease table shows client
+PASS  dns cache shows query
+PASS  dns TCP query works
+PASS  export dhcp server
+PASS  export dhcp lease
+PASS  export dns
+PASS  import dhcp server
+PASS  import dhcp lease
+PASS  import dhcp client
+PASS  import dns
+PASS  dhcp client binds
+PASS  dhcp client applies address
+PASS  dhcp client applies route
+PASS  dhcp client applies DNS
+PASS  dhcp client gateway ping
+PASS  dhcp client DNS forwarding
+PASS  dhcp client DNS cache
+PASS  export dhcp client
+PASS  all network checks
+```
+
+**Qué demuestra**
+
+- El cliente BusyBox ejecuta `udhcpc` real contra RouterWR y recibe
+  `192.168.88.100/24`, gateway `192.168.88.1`, DNS `192.168.88.1` y lease de
+  600 s.
+- `ping` del cliente al gateway funciona con ARP real en el modo TAP.
+- `nslookup example.com 192.168.88.1` resuelve a través del reenviador DNS de
+  RouterWR; la respuesta se ve en `/ip dns cache print`.
+- El lease aparece en `/ip dhcp-server lease print` como `bound`.
+- `/export` incluye servidor DHCP, lease y DNS.
+- `/import` de un fichero con los menús nuevos reconstruye servidor, lease,
+  cliente deshabilitado y DNS.
+- En el segundo QEMU, `/ip dhcp-client add interface=ether1` obtiene
+  `10.0.2.15/24`, gateway `10.0.2.2` y DNS `10.0.2.3` de QEMU slirp; aplica
+  dirección, ruta y DNS; el ping al gateway y el DNS a través del router
+  funcionan; la caché se llena; `/export` incluye el cliente.
+- Al terminar no queda ningún `qemu-system-mips` ni el puente `rwbr0`.
+
+**Límites**
+
+- El initramfs es RAM: no se probó persistencia tras reinicio. La configuración
+  y los leases se guardan en `/etc/routerwr.conf`, pero ese fichero desaparece
+  al apagar QEMU. La persistencia real se probará con disco o NAND.
+- No se probó el ED500 físico ni la NAND.
+- NAT sigue sin backend; el firewall usa el `iptables` externo de la imagen.
+- El fallback `NET_TAP=0` necesita la MAC fija del gateway por el `pcnet`; el
+  modo por defecto (TAP) no la necesita.
+
+## 2026-12-14 — v0.1 en QEMU Malta (MIPS big-endian)
+
+**Entorno**
+
+- Host: WSL2 Kali Linux, x86_64.
+- QEMU 11.1.0, `qemu-system-mips`.
+- Máquina: `malta`, CPU `24Kf`, 256 MiB.
+- Kernel: Linux 5.6.3, `/opt/ros-port/malta-src/vmlinux`.
+- Initramfs: `out/routerwr-initramfs.cpio.gz`.
+- Dos NIC `pcnet`: `eth0` y `eth1`.
+- Red de usuario QEMU: 10.0.2.0/24, gateway 10.0.2.2.
+
+**Por qué CPU 24Kf**
+
+Con `-cpu P5600` el kernel arranca, pero cualquier binario de usuario falla con
+`Failed to execute /init (error -8)`. El mismo kernel y el mismo initramfs
+funcionan con `24Kf` y `34Kf`. Es una limitación de la combinación
+P5600/EVA de este kernel de validación, no de RouterWR. La prueba usa `24Kf`.
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build.sh
+python3 scripts/qemu-demo.py
+```
+
+**Resultado clásico**
+
+```text
+PASS  login admin with empty password
+PASS  resource board
+PASS  resource version
+PASS  interface ether1
+PASS  interface ether2
+PASS  ip address
+PASS  default route
+PASS  ping gateway
+PASS  firewall drop blocks ping
+PASS  firewall remove restores ping
+PASS  bridge br1
+PASS  vlan10
+PASS  firewall rule
+PASS  export address
+PASS  export bridge
+PASS  login with new password
+PASS  config still loaded
+PASS  all QEMU checks
+```
+
+Qué demuestra cada bloque:
+
+- El binario MIPS BE estático arranca como PID 1.
+- Login, consola, parser, menús y `print` funcionan.
+- Netlink añade IPv4 y rutas; `ping` real recibe respuestas de 10.0.2.2.
+- `SIOCBRADDBR`/`SIOCBRADDIF` crean el bridge y añaden `ether2`.
+- `SIOCSIFVLAN` crea `vlan10` sobre `ether1`.
+- La regla de firewall se guarda, se imprime, se exporta y **filtra**: con la
+  regla `drop` el ping deja de recibir respuestas; al quitarla vuelve.
+- `export` genera líneas reimportables.
+- Cambiar la contraseña y volver a entrar funciona.
+- La configuración permanece en memoria y se puede listar tras el login.
+
+## Próximas pruebas obligatorias
+
+1. Reiniciar QEMU con un disco persistente y verificar configuración y leases.
+2. Probar el perfil `ed500` en QEMU con nombres `lan1..lan4`.
+3. Probar en el ED500 solo por TFTP/RAM, sin escribir NAND.
+4. Probar DHCP relay, reservas por MAC y varios servidores DHCP con pools
+   nombrados.
+5. Añadir HTTPS y probar expiración, cierre y fuerza bruta de sesiones web.

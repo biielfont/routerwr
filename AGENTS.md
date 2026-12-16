@@ -1,0 +1,118 @@
+# RouterWR — estado vivo
+
+> Lee este archivo al empezar. El proyecto RouterOS del ED500 vive en
+> `../routeros-port` y **no se toca desde aquí**.
+
+## Estado
+
+- **v0.11 — Enrutamiento real y multi-WAN**: `/ip route` guarda y aplica rutas
+  IPv4 reales en la tabla principal del kernel con `dst-address`, `gateway`,
+  `interface`, `distance` (métrica), `check-gateway=ping`, `blackhole`,
+  `comment` y `disabled`; `add/set/remove/enable/disable/print/print detail`,
+  `print where` y `export`/`import`. `config_apply_routes()` reconcilia las
+  rutas deseadas (estáticas, blackhole y dinámicas del DHCP cliente) contra las
+  aplicadas, sin dejar rutas huérfanas. Un hilo de salud hace ping ICMP al
+  gateway cada 500 ms (2 fallos → `reachable=no`, 1 éxito → `reachable=yes`) y
+  reaplica: con dos rutas por defecto de distinta `distance`, el tráfico sale
+  por WAN1, conmuta a WAN2 si el gateway primario deja de responder o cae su
+  interfaz, y vuelve a WAN1 al recuperarse; el masquerade existente funciona en
+  la salida activa sin tocar reglas NAT. CLI y web (tabla de 9 columnas y
+  formulario de 7 campos) completos; probado en QEMU con dos uplinks TAP reales
+  y en Chromium real a 1440×900.
+- **v0.10 — NAT real** (anterior): `/ip firewall nat` aplica de verdad `masquerade`,
+  `src-nat` y `dst-nat` (con `to-ports`) mediante `iptables`; acepta direcciones,
+  address lists, protocolo, `dst-port` e interfaces de entrada/salida. Se
+  compilaron los módulos NAT del kernel Malta en `out/nat-modules/`
+  (`nf_conntrack` con NAT, `nf_nat`, `iptable_nat`, `xt_nat`,
+  `xt_MASQUERADE`), se cargan al arrancar y se añadieron `xt_tcpudp`/`xt_state`
+  a la initramfs. CLI y web (tabla de 16 columnas y formulario de 12 campos)
+  completos; probado en QEMU con ping WAN por masquerade y port forwarding HTTP
+  por dst-nat en TAP, y en Chromium real a 1440×900.
+- **v0.9** interfaz web rehecha como **copia visual exacta de WebFig 7.17** y **solo con funciones reales**: shell `#page.grid`, header real sin Safe Mode/undo/redo ni botones no funcionales, sidebar `#nav-menu` de 140 px con Search, Interfaces, Bridge, IP, System, Log y Tools; Quick Set de una columna y 900 px; tablas `.wndw`/`.table`; formularios `.form--item-width`/`.acc`/`.f-item`; login real y terminal blanco. Usa la hoja de estilos, fuentes e iconos/logo reales de WebFig 7.17 capturados de CHR como capa visual; HTML, JS, API y lógica son propios de RouterWR. Validada en Chromium real a 1440×900, 2026-12-16.
+- Probado en **QEMU Malta MIPS big-endian** con kernel 5.6.3:
+  login, interfaces, IPv4, rutas reales con métrica/blackhole/check-gateway,
+  multi-WAN con failover y retorno, ping, bridge, VLAN, firewall (filtrado real),
+  address lists de firewall con `src-address-list`/`dst-address-list`,
+  NAT real con masquerade y dst-nat/port forwarding HTTP,
+  export/import, usuarios, DHCP servidor, DHCP cliente, DNS UDP/TCP con caché,
+  pools nombrados, registros DNS estáticos, cliente NTP/SNTP, redes DHCP con
+  gateway/DNS/dominio/NTP por subred e interfaz web en TCP 80 copia visual exacta de WebFig 7.17.
+- Prueba automática: `python3 scripts/qemu-demo.py` → 206 PASS (73 consola/web,
+  56 TAP, 19 multi-WAN con dos TAP, 54 fallback socket y 4 finales; el fallback
+  omite 2 checks TCP de dst-nat por tramas cortas de `-netdev socket` con
+  `pcnet`, el modo TAP los valida). Registro: `out/demo-v11-routes.log`.
+- La web cubre todo el estado actual y **solo lo que RouterWR permite**: Search,
+  Interfaces (Interface/Ethernet/VLAN), Bridge (Bridge/Ports), IP (ARP,
+  Addresses, DHCP Client, DHCP Server con DHCP/Networks/Leases, DNS con
+  Settings/Static/Cache, Firewall con Filter Rules/NAT/Address Lists, Pool, Routes con
+  Comment/Dst. Address/Gateway/Distance/Check Gateway/Interface y formulario con
+  Blackhole), System
+  (Export, Identity, NTP Client, Password, Resources, Users), Log, Tools →
+  Ping, Quick Set y Terminal real. Se quitaron los menús, pestañas, columnas,
+  campos y botones sin backend (WiFi, WireGuard, IPv6, Routing, Queues, Files,
+  RADIUS, Supout, etc.), los campos DNS DoH, el antiguo Password, las columnas
+  inventadas y las acciones no soportadas; Move solo aparece en Firewall y los
+  leases solo tienen Remove. `/api/exec` devuelve `output`.
+- La web se validó en Chromium real a 1440×900 contra `scripts/qemu-web-live.py`
+  y comparada visualmente con capturas de CHR 7.17; capturas actualizadas en
+  `docs/screenshots/` (01-login a 11-ip-routes). También se
+  probaron en navegador: alta/baja de un Pool con selección y toolbar,
+  formulario New Pool, Ping real (2 y 4 paquetes), Terminal con
+  `/system identity print`, alta/baja y Enable/Disable en Address Lists,
+  filtro con `src-address-list` desde el formulario, alta/baja de una regla
+  NAT dst-nat con todos los campos en Firewall → NAT, alta/baja de una ruta con
+  Check Gateway/Interface/Distance/Comment en IP → Routes (9 columnas, `th == td`)
+  y revisión de menú, pestañas, columnas y campos en todas las pantallas.
+- La prueba de red arranca un cliente BusyBox real en un segundo QEMU y
+  demuestra lease, gateway, DNS con registro estático, caché, export/import,
+  modo DHCP cliente y sincronización NTP usando un tercer QEMU BusyBox con
+  `ntpd -n -l` como servidor stratum 1.
+- La prueba multi-WAN (`scripts/qemu-multiwan-demo.py`, solo TAP) usa tres NICs
+  y dos uplinks TAP reales (`10.10.1.1/24` y `10.10.2.1/24`); un responder
+  AF_PACKET por `198.51.100.1` cuenta el tráfico masquerade. Demuestra WAN1,
+  conmutación a WAN2 al matar el gateway primario, retorno a WAN1 al
+  recuperarlo, y caída/recuperación de la interfaz `ether1`.
+- El ED500 físico y la NAND **no se han tocado**.
+
+## Comandos
+
+```bash
+cd routerwr
+sh scripts/build.sh          # host + MIPS + initramfs router y cliente
+sh scripts/qemu-run.sh       # consola interactiva
+python3 scripts/qemu-demo.py # 206 PASS, incluye web, TAP, multi-WAN y fallback
+python3 scripts/qemu-web-live.py # QEMU con web en 127.0.0.1:18080 para navegador
+python3 scripts/qemu-web-live.py --stop
+```
+
+- Kernel QEMU: `/opt/ros-port/malta-src/vmlinux`; los módulos NAT se compilan
+  con `sh scripts/build-nat-modules.sh` y quedan en `out/nat-modules/`.
+- Toolchain: `/opt/toolchain/bin/mips-buildroot-linux-gnu-gcc`.
+- CPU obligatoria en QEMU: `24Kf` (P5600 rompe el userland de este kernel).
+- Login inicial: `admin` + contraseña vacía.
+
+## Siguiente
+
+1. Persistencia real de configuración y leases con disco o NAND.
+2. Logging a fichero y backups programados.
+3. Backend de firewall propio por netlink (quitar el `iptables` externo).
+4. HTTPS y API REST más completa; ampliar la web solo cuando exista backend real para más funciones.
+5. Perfil `ed500` probado en QEMU con `lan1..lan4`.
+
+## Reglas
+
+- No escribir NAND ni tocar el ED500 desde este proyecto.
+- No incluir código de MikroTik. Excepción autorizada por el usuario para la
+  capa visual: se usa la hoja de estilos, fuentes e iconos/logo reales de WebFig
+  7.17 capturados de CHR para que la interfaz sea copia exacta; la lógica, el HTML
+  y el JavaScript de RouterWR son propios.
+- No declarar una función terminada sin prueba reproducible.
+- Mantener el binario sin dependencias externas salvo el backend opcional de
+  firewall.
+- Actualizar `docs/TESTING.md` con cada prueba real.
+- La prueba de red usa un puente TAP temporal; si no hay permiso, cae a
+  `-netdev socket`. El modo TAP valida ARP real y es el predeterminado. El
+  fallback socket descarta tramas Ethernet cortas (<60 bytes), así que omite el
+  SYN/TCP de port forwarding; no debilitar la prueba TCP de TAP por eso.
+- No dejar procesos QEMU, TAP ni puentes vivos al terminar una prueba.
+- No matar procesos QEMU ajenos: otro chat trabaja en `routeros-port`.

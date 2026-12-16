@@ -1,0 +1,18 @@
+#ifndef RW_SERVICES_H
+#define RW_SERVICES_H
+
+void services_start(void);
+void services_dns_cache_print(void);
+#define RW_DNS_CACHE_MAX 128
+typedef struct {
+    char name[256];
+    char type[8];
+    char data[128];
+    int ttl;
+} rw_dns_cache_entry;
+
+int services_dns_cache_count(void);
+int services_dns_cache_snapshot(rw_dns_cache_entry *out, int max);
+void services_dhcp_client_stop(const char *iface);
+
+#endif
