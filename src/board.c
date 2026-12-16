@@ -2,6 +2,7 @@
 #include "board.h"
 #include "util.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -142,6 +143,29 @@ static void board_scan_generic(void)
     }
 }
 
+static void board_read_serial(char *out, size_t n)
+{
+    char buf[64];
+    int got, i;
+
+    got = rw_read_file("/proc/device-tree/serial-number", buf, sizeof(buf));
+    if (got <= 0)
+        got = rw_read_file("/sys/firmware/devicetree/base/serial-number", buf,
+                           sizeof(buf));
+    if (got <= 0)
+        return;
+    for (i = 0; i < got && buf[i] != '\0'; i++)
+        ;
+    while (i > 0 && isspace((unsigned char)buf[i - 1]))
+        i--;
+    if (i <= 0)
+        return;
+    if ((size_t)i >= n)
+        i = (int)n - 1;
+    memcpy(out, buf, (size_t)i);
+    out[i] = '\0';
+}
+
 void board_detect(void)
 {
     char model[256] = "";
@@ -159,6 +183,7 @@ void board_detect(void)
     if (model[0] == '\0')
         rw_read_file("/sys/firmware/devicetree/base/model", model, sizeof(model));
     rw_read_file("/proc/device-tree/compatible", compat, sizeof(compat));
+    board_read_serial(g_board.serial, sizeof(g_board.serial));
 
     if (uname(&u) == 0) {
         rw_strlcpy(g_board.arch, u.machine, sizeof(g_board.arch));

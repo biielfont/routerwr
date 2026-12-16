@@ -8,8 +8,8 @@ on:
     branches: [main]
   workflow_dispatch:
 
-env:
-  RW_VERSION: "0.11.0"
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -21,30 +21,49 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cpio gzip python3 qemu-system-mips
+          sudo apt-get install -y build-essential cpio gzip python3 gcc-mips-linux-gnu
 
-      - name: Set up toolchain
+      - name: Determine version
+        id: version
         run: |
-          # Download MIPS toolchain
-          wget -q https://github.com/biielfont/routerwr-toolchain/releases/download/v1/mips-toolchain.tar.gz || true
-          # If toolchain not available, use apt
-          sudo apt-get install -y gcc-mips-linux-gnu || true
+          ver=$(sed -n 's/^#define RW_VERSION "\(.*\)"/\1/p' src/util.h)
+          if [ "${GITHUB_REF#refs/tags/v}" != "$GITHUB_REF" ]; then
+            ver="${GITHUB_REF_NAME#v}"
+            echo "tag build: $ver"
+          else
+            echo "branch build: $ver"
+          fi
+          sed -i "s/^#define RW_VERSION .*/#define RW_VERSION \"$ver\"/" src/util.h
+          sed -i "s/^#define RW_BUILD_DATE .*/#define RW_BUILD_DATE \"$(date -u +%F)\"/" src/util.h
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
 
-      - name: Build host
+      - name: Host tests (test signing key)
         run: |
-          cd routerwr
-          sh scripts/build.sh 2>&1 | tail -20
-        continue-on-error: true
+          mkdir -p out
+          python3 scripts/mkweb.py
+          make clean >/dev/null
+          make CC=cc RW_CFLAGS=-DRW_LICENSE_TEST_KEY TARGET=out/routerwr-host
+          python3 tests/test_host.py
+
+      - name: Release build (production key only)
+        env:
+          RW_RELEASE: "1"
+          RW_NO_INITRAMFS: "1"
+          CROSS: mips-linux-gnu-gcc
+        run: |
+          rm -f out/routerwr-host out/routerwr-mips
+          sh scripts/build.sh
+          mkdir -p dist
+          cp out/routerwr-mips dist/routerwr-mips
+          cp out/routerwr-host dist/routerwr-x86_64
+          (cd dist && sha256sum routerwr-mips routerwr-x86_64 > SHA256SUMS)
+          cat dist/SHA256SUMS
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: routerwr-build
-          path: |
-            routerwr/out/routerwr-host
-            routerwr/out/routerwr-mips
-            routerwr/out/routerwr-initramfs.cpio.gz
-            routerwr/out/routerwr-client.cpio.gz
+          path: dist/*
           retention-days: 30
 
   release:
@@ -54,24 +73,26 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
           name: routerwr-build
-          path: ./artifacts
+          path: dist
+
+      - name: Generate release notes
+        run: |
+          python3 scripts/release_notes.py "${GITHUB_REF_NAME#v}" > release-notes.md
+          cat release-notes.md
 
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            ./artifacts/*
-          generate_release_notes: true
-          body: |
-            ## RouterWR ${{ github.ref_name }}
-
-            **Architectures:** x86, arm64, mipsbe, arm, mmips, smips, ppc
-
-            ### What's new
-            See CHANGELOG.md for details.
+          tag_name: ${{ github.ref_name }}
+          name: RouterWR ${{ github.ref_name }}
+          body_path: release-notes.md
+          files: dist/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

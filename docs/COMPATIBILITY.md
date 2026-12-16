@@ -10,6 +10,8 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 |---|---|---|
 | Consola | navegación, `?`, `help`, historial, login | Funciona |
 | Sistema | `/system identity`, `resource`, `clock`, `routerboard`, `logging` | Funciona |
+| Licencia | `/system license print`, `import key=...|file=...|<posición>`, `remove` | Funciona: clave `RW1.<payload>.<firma>` RSA-2048 SHA-256 ligada al hardware-id, caducidad y features (`update`, `multiwan`); persiste en `routerwr.lic` |
+| Actualizaciones | `/system package update print`, `check-for-updates`, `install` | Funciona: release de GitHub, asset por arquitectura, verificación SHA-256 contra `SHA256SUMS`, staging y aplicación en el arranque; `install` exige licencia con feature `update` |
 | Sistema | `reboot`, `shutdown`, `reset-configuration` | Funciona como PID 1 |
 | Copias | `/system backup save` | Funciona |
 | Config | `export`, `import`, guardado atómico | Funciona |
@@ -35,7 +37,7 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 | DNS estático | `/ip dns static add/set/remove/enable/disable/print` | Funciona en UDP/TCP; tipos A/ANY y wildcard `*.` simple |
 | NTP | `/system ntp client set/print`, `/system clock` | Funciona (SNTP UDP 123 real, fija el reloj) |
 | ARP | `/ip arp print` | Funciona (tabla del kernel, solo lectura) |
-| Gestión web | login, menú, tablas, formularios y terminal en TCP 80 | Funciona; **copia visual exacta de WebFig 7.17** y solo con funciones reales (shell, sidebar reducida a Search/Interfaces/Bridge/IP/System/Log/Tools, login real, Quick Set 900 px, tablas `.wndw`/`.table`, formularios y panel derecho). Backend real en Interfaces (Interface/Ethernet/VLAN), Bridge (Bridge/Ports), Addresses, Route List (Comment, Dst. Address, Gateway, Distance, Check Gateway, Interface; alta con Blackhole), IP Pool, ARP, DHCP Server (DHCP/Networks/Leases), DHCP Client, DNS (Settings/Static/Cache), Firewall (Filter   Rules/NAT/Address Lists), Users, Log, Tools → Ping, System (Export, Identity, NTP Client, Password, Resources) y Terminal. Sin menús ni pestañas vacías |
+| Gestión web | login, menú, tablas, formularios y terminal en TCP 80 | Funciona; **copia visual exacta de WebFig 7.17** y solo con funciones reales (shell, sidebar reducida a Search/Interfaces/Bridge/IP/System/Log/Tools, login real, Quick Set 900 px, tablas `.wndw`/`.table`, formularios y panel derecho). Backend real en Interfaces (Interface/Ethernet/VLAN), Bridge (Bridge/Ports), Addresses, Route List (Comment, Dst. Address, Gateway, Distance, Check Gateway, Interface; alta con Blackhole), IP Pool, ARP, DHCP Server (DHCP/Networks/Leases), DHCP Client, DNS (Settings/Static/Cache), Firewall (Filter   Rules/NAT/Address Lists), Users, Log, Tools → Ping, System (Export, Identity, License, NTP Client, Password, Resources, Update) y Terminal. Sin menús ni pestañas vacías |
 | API HTTP | `/api/state`, `/api/exec`, `/api/export` | Funciona con sesión por cookie; `/api/exec` devuelve `output`; estado completo sin secretos |
 
 ## Parcial o limitado

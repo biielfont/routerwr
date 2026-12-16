@@ -14,7 +14,15 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "out")
 QEMU = os.environ.get("QEMU", "qemu-system-mips")
-KERNEL = os.environ.get("KERNEL", "/opt/ros-port/malta-src/vmlinux")
+def default_kernel():
+    for p in ("/opt/routerwr/malta-validation/vmlinux",
+              "/opt/ros-port/malta-src/vmlinux"):
+        if os.path.exists(p):
+            return p
+    return "/opt/ros-port/malta-src/vmlinux"
+
+
+KERNEL = os.environ.get("KERNEL", default_kernel())
 INITRD = os.path.join(OUT, "routerwr-initramfs.cpio.gz")
 PIDFILE = os.path.join(OUT, "web-live.pid")
 LOG = os.path.join(OUT, "web-live-console.log")

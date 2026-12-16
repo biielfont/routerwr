@@ -1,5 +1,74 @@
 # Registro de pruebas
 
+## 2026-12-16 — v0.12: licencias RSA-2048 y actualizaciones firmadas
+
+**Entorno**
+
+- Host: WSL2 Kali Linux, x86_64, ejecutado como root.
+- QEMU 11.1.0: `qemu-system-mips`, kernel Malta 5.6.3 #8 (`vmlinux`
+  `/opt/routerwr/malta-validation/vmlinux`, snapshot con sus `.ko` para que el
+  resultado no cambie cuando se recompila `/opt/ros-port/malta-src`), CPU `24Kf`.
+- El kernel compartido `/opt/ros-port/malta-src` pasó durante la sesión a tener
+  netfilter/NAT integrados y `br_init` anulado (el otro proyecto carga su
+  `bridge2.ko`), de modo que la initramfs anterior fallaba al cargar módulos o
+  al crear un bridge. Se fijó el snapshot y `scripts/mkinitramfs.sh` y los
+  scripts QEMU lo prefieren si existe; además omiten módulos integrados
+  (`modules.builtin`) o más antiguos que `vmlinux`.
+
+**Compilación**
+
+```bash
+sh scripts/build.sh            # host + MIPS + initramfs router y cliente
+python3 tests/test_host.py     # 70 PASS
+```
+
+`scripts/build.sh` sin `RW_RELEASE` compila host y MIPS con
+`-DRW_LICENSE_TEST_KEY` (confía en `prod-1` y `test-1`). Build de release
+(prueba manual en `/tmp/rw-relbuild` sin `RW_CFLAGS`):
+
+- licencia firmada con `tests/keys/test-key.json` → `failure: invalid license signature` (rechazada);
+- licencia firmada con `keys/signing-key.json` → importada (`RW-PROD-CHECK`, `pro`, `update,multiwan`).
+
+**Pruebas host (`tests/test_host.py`) — 70 PASS**
+
+- `tools/license.py selftest`, clave de test y generación de cabeceras.
+- `/system license print` ausente; import de claves manipuladas (firma,
+  hardware ajeno, expirada, formato inválido, payload corrupto); licencia válida
+  con persistencia en `routerwr.lic` entre sesiones; `hw=any`; feature
+  `multiwan` y `update`; `remove`; archivo inválido conservado sin features.
+- `/system package update print/check-for-updates/install` contra un release de
+  prueba servido por HTTP local: selección de asset, `SHA256SUMS`, staging en
+  `<storage>/upgrade/routerwr-<ver>`, `state`, aplicación en el siguiente
+  arranque (`ROUTERWR_UPGRADE_TARGET`), checksum incorrecto rechazado, feed
+  ausente reportado y `print` conservando el último check bueno.
+
+**Pruebas QEMU (`scripts/qemu-demo.py`) — 233 PASS, 0 FAIL**
+
+```bash
+python3 scripts/qemu-demo.py   # registro: out/demo-v12-license.log
+```
+
+- Consola y web (96 PASS): incluye licencia (`/system license print` inicial
+  `missing`, rechazo de hardware ajeno, expirada, manipulada y malformada,
+  import de licencia de test, persistencia, `print detail`, `/system resource`
+  con `license: valid`/`license-level: pro`, no exportada en `/export`) y
+  actualizaciones (`print`, `check-for-updates` contra un release HTTP de
+  prueba en `10.0.2.2`, `print detail`, `install` bloqueado sin licencia,
+  `install` con licencia, staging y SHA-256, checksum incorrecto rechazado,
+  `up to date`, feed caído y recuperación). Web: estado `license`/`update` en
+  `/api/state`, pantallas `system/license` y `system/update`, `/system license
+  print` y `/system package update check-for-updates` vía Terminal.
+- Red TAP real (56 PASS), multi-WAN con dos TAP (19 PASS), fallback socket
+  (54 PASS) y cierres (4 PASS): sin regresiones.
+- `wget` HTTPS de BusyBox usa su TLS interno (avisa de que no valida el
+  certificado); las pruebas QEMU usan HTTP local para el feed. La integridad se
+  valida con SHA-256 contra `SHA256SUMS`.
+- La demo lee la salida serie de QEMU en un hilo mientras corre la sección web:
+  si nadie drena la tubería, se llena (64 KB), QEMU se bloquea y aparecían
+  timeouts/cierres de conexión intermitentes en las peticiones web. Con el
+  drenaje se ejecutaron 3 pasadas completas seguidas (233 PASS cada una) más la
+  pasada final registrada arriba.
+
 ## 2026-12-16 — v0.11: enrutamiento real y multi-WAN con failover
 
 **Entorno**

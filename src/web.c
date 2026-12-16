@@ -3,8 +3,10 @@
 #include "board.h"
 #include "config.h"
 #include "cli.h"
+#include "license.h"
 #include "net.h"
 #include "services.h"
+#include "update.h"
 #include "util.h"
 #include "web_assets.h"
 
@@ -881,6 +883,95 @@ static void state_resources(jbuf *b)
     jlit(b, "},");
 }
 
+static void state_license(jbuf *b)
+{
+    char issued[32] = "-", expires[32] = "never";
+    time_t t;
+    struct tm tmv;
+    char feats[128];
+    char *save = NULL;
+    char *tok;
+    int first = 1;
+
+    if (g_license.issued > 0) {
+        t = (time_t)g_license.issued;
+        if (localtime_r(&t, &tmv) != NULL)
+            strftime(issued, sizeof(issued), "%Y-%m-%d", &tmv);
+    }
+    if (g_license.expires > 0) {
+        t = (time_t)g_license.expires;
+        if (localtime_r(&t, &tmv) != NULL)
+            strftime(expires, sizeof(expires), "%Y-%m-%d", &tmv);
+    }
+    jlit(b, "\"license\":{");
+    json_key(b, "status"); json_str(b, g_license.status); jbuf_add(b, ",", 1);
+    json_key(b, "valid");
+    jbuf_add(b, g_license.valid ? "true" : "false", g_license.valid ? 4 : 5);
+    jbuf_add(b, ",", 1);
+    json_key(b, "id"); json_str(b, g_license.id); jbuf_add(b, ",", 1);
+    json_key(b, "holder"); json_str(b, g_license.holder); jbuf_add(b, ",", 1);
+    json_key(b, "level"); json_str(b, g_license.level); jbuf_add(b, ",", 1);
+    json_key(b, "licensedHw"); json_str(b, g_license.hw); jbuf_add(b, ",", 1);
+    json_key(b, "hwid"); json_str(b, g_hwid); jbuf_add(b, ",", 1);
+    json_key(b, "issued"); json_str(b, issued); jbuf_add(b, ",", 1);
+    json_key(b, "expires"); json_str(b, expires); jbuf_add(b, ",", 1);
+    json_key(b, "error"); json_str(b, g_license.error); jbuf_add(b, ",", 1);
+    json_key(b, "key"); json_str(b, g_license.key); jbuf_add(b, ",", 1);
+    json_key(b, "features");
+    jbuf_add(b, "[", 1);
+    rw_strlcpy(feats, g_license.features, sizeof(feats));
+    for (tok = strtok_r(feats, ",", &save); tok != NULL;
+         tok = strtok_r(NULL, ",", &save)) {
+        if (!first)
+            jbuf_add(b, ",", 1);
+        first = 0;
+        json_str(b, tok);
+    }
+    jbuf_add(b, "]", 1);
+    jlit(b, "},");
+}
+
+static void state_update(jbuf *b)
+{
+    char status[64];
+
+    update_status_text(status, sizeof(status));
+    jlit(b, "\"update\":{");
+    json_key(b, "current"); json_str(b, RW_VERSION); jbuf_add(b, ",", 1);
+    json_key(b, "latest"); json_str(b, g_update.latest); jbuf_add(b, ",", 1);
+    json_key(b, "name"); json_str(b, g_update.name); jbuf_add(b, ",", 1);
+    json_key(b, "available");
+    jbuf_add(b, g_update.available ? "true" : "false",
+             g_update.available ? 4 : 5);
+    jbuf_add(b, ",", 1);
+    json_key(b, "checked");
+    jbuf_add(b, g_update.checked ? "true" : "false", g_update.checked ? 4 : 5);
+    jbuf_add(b, ",", 1);
+    json_key(b, "status"); json_str(b, status); jbuf_add(b, ",", 1);
+    json_key(b, "lastCheck"); json_str(b, g_update.last_check_str); jbuf_add(b, ",", 1);
+    json_key(b, "releaseUrl"); json_str(b, g_update.release_url); jbuf_add(b, ",", 1);
+    json_key(b, "notes"); json_str(b, g_update.notes); jbuf_add(b, ",", 1);
+    json_key(b, "asset"); json_str(b, g_update.binary_name); jbuf_add(b, ",", 1);
+    json_key(b, "downloadUrl"); json_str(b, g_update.binary_url); jbuf_add(b, ",", 1);
+    json_key(b, "sha256Url"); json_str(b, g_update.sha256_url); jbuf_add(b, ",", 1);
+    json_key(b, "error"); json_str(b, g_update.error); jbuf_add(b, ",", 1);
+    json_key(b, "staged");
+    jbuf_add(b, g_update.staged ? "true" : "false", g_update.staged ? 4 : 5);
+    jbuf_add(b, ",", 1);
+    json_key(b, "stagedVersion"); json_str(b, g_update.staged_version); jbuf_add(b, ",", 1);
+    json_key(b, "stagedSha256"); json_str(b, g_update.staged_sha256); jbuf_add(b, ",", 1);
+    json_key(b, "stagedFile"); json_str(b, g_update.staged_file); jbuf_add(b, ",", 1);
+    json_key(b, "stagedStatus"); json_str(b, g_update.staged_status); jbuf_add(b, ",", 1);
+    json_key(b, "canInstall");
+    jbuf_add(b, (g_update.available && license_update_allowed()) ? "true" : "false",
+             (g_update.available && license_update_allowed()) ? 4 : 5);
+    jbuf_add(b, ",", 1);
+    json_key(b, "licenseOk");
+    jbuf_add(b, license_update_allowed() ? "true" : "false",
+             license_update_allowed() ? 4 : 5);
+    jlit(b, "},");
+}
+
 static int state_json(jbuf *b, const char *user)
 {
     config_lock();
@@ -908,6 +999,8 @@ static int state_json(jbuf *b, const char *user)
     state_users(b);
     state_logs(b);
     state_resources(b);
+    state_license(b);
+    state_update(b);
     jbuf_add(b, "\"ok\":true}", 10);
     config_unlock();
     return 0;

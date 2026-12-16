@@ -2,3 +2,6 @@ out/
 *.o
 routerwr
 routerwr-data/
+__pycache__/
+/keys/
+dist/

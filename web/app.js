@@ -195,9 +195,11 @@ const MENU = [
   { label: "System", icon: "System", children: [
     { label: "Export", route: "system/export" },
     { label: "Identity", route: "system/identity" },
+    { label: "License", route: "system/license" },
     { label: "NTP Client", route: "system/ntp" },
     { label: "Password", route: "system/password" },
     { label: "Resources", route: "system/resources" },
+    { label: "Update", route: "system/update" },
     { label: "Users", route: "users" }
   ]},
   { label: "Log", icon: "Log", route: "logs" },
@@ -240,6 +242,8 @@ const ALIASES = {
   "Bridge": "bridges/bridge", "System:Identity": "system/identity",
   "System:Password": "system/password", "System:NTP_Client": "system/ntp",
   "System:Resources": "system/resources", "System:Users": "users", "Log": "logs",
+  "System:License": "system/license", "System:Update": "system/update",
+  "System:Package_Update": "system/update",
   "Tools:Ping": "ping", "nat": "firewall/nat", "routes/all": "routes/list"
 };
 
@@ -1055,6 +1059,47 @@ function renderSystem(tab) {
       confirmHtml: '<div class="form--confirm"><div></div><div><button type="submit" class="btn btn-dark-green">Refresh</button></div></div>'
     });
   }
+  if (activeTab === "license") {
+    const l = S.license || {};
+    const feats = (l.features || []).join(", ");
+    const sections = accBody(
+      roItem("Status", l.status) + sep() +
+      roItem("Software ID", l.hwid) + sep() +
+      roItem("License ID", l.id) + sep() +
+      roItem("Holder", l.holder) + sep() +
+      roItem("Level", l.level) + sep() +
+      roItem("Features", feats) + sep() +
+      roItem("Licensed Hardware", l.licensedHw) + sep() +
+      roItem("Issued", l.issued) + sep() +
+      roItem("Expires", l.expires) +
+      (l.error ? sep() + roItem("Error", l.error) : "") + sep() +
+      fItem("License Key", '<textarea name="key" rows="4" spellcheck="false" autocomplete="off" placeholder="Paste a license key (RW1....)" style="width:100%;font-family:monospace"></textarea>'));
+    return formPage({
+      title: "License", icon: "System", action: "license-import", sectionsHtml: sections,
+      status: l.status || "",
+      confirmHtml: '<div class="form--confirm"><div><button type="button" class="btn btn-red" data-cmd="/system license remove">Remove</button></div><div><button type="submit" class="btn btn-dark-green">Import</button></div></div>'
+    });
+  }
+  if (activeTab === "update") {
+    const u = S.update || {};
+    const notes = u.notes || "";
+    const sections = accBody(
+      roItem("Channel", "stable") + sep() +
+      roItem("Installed Version", u.current) + sep() +
+      roItem("Latest Version", u.latest) + sep() +
+      roItem("Status", u.status) + sep() +
+      roItem("Last Check", u.lastCheck) + sep() +
+      roItem("Update License", u.licenseOk ? "update feature available" : "not available") + sep() +
+      roItem("Staged Update", u.staged ? (u.stagedVersion + " (" + u.stagedStatus + ")") : "no") +
+      (u.error ? sep() + roItem("Error", u.error) : "") +
+      (u.releaseUrl ? sep() + fItem("Release", '<span class="rovalue"><a href="' + esc(u.releaseUrl) + '" target="_blank" rel="noopener">' + esc(u.releaseUrl) + "</a></span>") : "") +
+      (notes ? sep() + fItem("Release Notes", '<pre style="white-space:pre-wrap;margin:0;font-family:inherit">' + esc(notes) + "</pre>") : ""));
+    return formPage({
+      title: "Update", icon: "System", action: "update-check", sectionsHtml: sections,
+      status: u.status || "",
+      confirmHtml: '<div class="form--confirm"><div><button type="button" class="btn btn-red" data-cmd="/system package update install"' + (u.canInstall ? "" : " disabled") + '>Install</button></div><div><button type="submit" class="btn btn-dark-green">Check For Updates</button></div></div>'
+    });
+  }
   if (activeTab === "export") {
     if (exportText === null && !exportLoading) {
       exportLoading = true;
@@ -1137,6 +1182,8 @@ const SEARCH_INDEX = [
   { title: "NTP Client", route: "system/ntp", menu: "System", desc: "NTP client: enabled, servers, sync status and last sync", keywords: "ntp client time clock sync server" },
   { title: "Resources", route: "system/resources", menu: "System", desc: "CPU, memory, disk, uptime and version", keywords: "system resource resources cpu memory disk clock" },
   { title: "Export", route: "system/export", menu: "System", desc: "Export the running configuration", keywords: "system export configuration backup" },
+  { title: "License", route: "system/license", menu: "System", desc: "Router license status, software id, features and key import", keywords: "system license key software-id hwid upgrade update" },
+  { title: "Update", route: "system/update", menu: "System", desc: "Check for RouterWR updates and install the latest release", keywords: "system update upgrade package version release check-for-updates" },
   { title: "Terminal", route: "terminal", menu: "Terminal", desc: "RouterWR command line interface", keywords: "terminal cli console command" }
 ];
 let searchQuery = "";
@@ -1543,6 +1590,12 @@ async function handleForm(form) {
       " servers=" + q(d.servers || "");
   } else if (action === "identity-set" || action === "quickset-set") {
     cmd = "/system identity set name=" + q(d.name);
+  } else if (action === "license-import") {
+    const key = String(d.key || "").replace(/\s+/g, "");
+    if (!key) throw new Error("Paste a license key first.");
+    cmd = "/system license import key=" + key;
+  } else if (action === "update-check") {
+    cmd = "/system package update check-for-updates";
   } else if (action === "bridge-add") {
     cmd = "/interface bridge add name=" + q(d.name);
   } else if (action === "bridge-port-add") {
@@ -1595,6 +1648,7 @@ async function handleForm(form) {
     await exec(cmd);
     if (addMode) { addMode = null; render(); }
     if (action === "password-set") showToast("Password changed for " + (S.user || "admin") + ".");
+    if (action === "license-import") showToast("License imported.");
   }
 }
 

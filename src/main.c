@@ -2,8 +2,10 @@
 #include "board.h"
 #include "cli.h"
 #include "config.h"
+#include "license.h"
 #include "net.h"
 #include "services.h"
+#include "update.h"
 #include "util.h"
 #include "web.h"
 
@@ -116,6 +118,8 @@ int main(int argc, char **argv)
     board_detect();
     rw_path("var/log/routerwr.log", logpath, sizeof(logpath));
     rw_log_init(logpath);
+    license_init();
+    update_init();
     config_init_defaults();
     if (is_pid1)
         net_module_init();
@@ -135,6 +139,7 @@ int main(int argc, char **argv)
         services_start();
         web_start();
     }
+    update_boot_apply();
 
     if (g_cfg.identity[0] != '\0')
         sethostname(g_cfg.identity, strlen(g_cfg.identity));

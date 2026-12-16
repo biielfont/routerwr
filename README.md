@@ -7,15 +7,17 @@ RouterWR es un sistema de router **propio**, con una consola y un modelo de
 configuración inspirados en RouterOS. No contiene código de MikroTik y no
 necesita licencia de MikroTik.
 
-> **Estado real:** es una **base funcional v0.11**, no un clon completo de
+> **Estado real:** es una **base funcional v0.12**, no un clon completo de
 > RouterOS. La consola, la configuración, las interfaces, las direcciones IPv4,
 > el enrutamiento IPv4 real con multi-WAN y failover automático
 > (`check-gateway=ping`), los puentes, las VLAN, los usuarios, el firewall con
 > filtrado real, el NAT real (masquerade, src-nat y dst-nat con port
 > forwarding), el servidor y el cliente DHCP, los pools nombrados, el DNS con
-> caché y registros estáticos, el cliente NTP y una **interfaz web de gestión en
-> TCP 80 que es una copia visual exacta de WebFig 7.17** ya funcionan. Winbox y
-> una API REST completa son los siguientes bloques. La tabla exacta está en
+> caché y registros estáticos, el cliente NTP, las **licencias firmadas con
+> RSA-2048 ligadas al hardware**, las **actualizaciones desde los releases de
+> GitHub con verificación SHA-256** y una **interfaz web de gestión en TCP 80
+> que es una copia visual exacta de WebFig 7.17** ya funcionan. Winbox y una API
+> REST completa son los siguientes bloques. La tabla exacta está en
 > [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 Probado en **QEMU Malta, MIPS big-endian**, con el kernel Linux 5.6.3 que ya
@@ -98,8 +100,9 @@ usa el proyecto del ED500. El ED500 físico no se toca en esta fase.
   Quick Set, Search, Interfaces (Interface/Ethernet/VLAN), Bridge
   (Bridge/Ports), IP (ARP, Addresses, DHCP Client, DHCP Server con
   DHCP/Networks/Leases, DNS con Settings/Static/Cache, Firewall con Filter
-  Rules/NAT/Address Lists, Pool, Routes), System (Export, Identity, NTP Client,
-  Password, Resources, Users), Log, Tools → Ping y Terminal.
+  Rules/NAT/Address Lists, Pool, Routes), System (Export, Identity, License,
+  NTP Client, Password, Resources, Update, Users), Log, Tools → Ping y
+  Terminal.
 - **API HTTP mínima**: `/api/state`, `/api/exec`, `/api/export`, `/login` y
   `/logout`. La misma sesión web protege la API. `/api/state` incluye user,
   resources, logs, arp, users, nat, addrLists, bridgePorts, dnsCache, pools,
@@ -109,6 +112,16 @@ usa el proyecto del ED500. El ED500 físico no se toca en esta fase.
 - **Terminal web real**: ejecuta comandos de RouterWR y muestra la salida en la
   propia página, con historial con flechas; los errores salen en rojo.
 - `/ip arp`: tabla ARP real del kernel, en modo lectura.
+- `/system license`: `print` (estado, id, titular, nivel, features, hardware
+  licenciado, `software-id` y caducidad), `import key=...|file=...|<posición>` y
+  `remove`. La clave se guarda en `routerwr.lic` junto a la configuración; una
+  clave inválida conserva el archivo pero no concede ninguna feature.
+- `/system package update`: `print`, `print detail`, `check-for-updates` e
+  `install`. Consulta el último release de GitHub, descarga el binario de la
+  arquitectura y `SHA256SUMS` con `wget`, verifica el SHA-256, deja el binario
+  en staging (`staged-status: installed`) y en el siguiente arranque lo aplica
+  al destino (`staged-status: active`). `install` exige una licencia válida con
+  la feature `update`.
 - `/system identity`, `resource`, `clock`, `routerboard`, `logging`, `backup`.
 - `/user`: alta, cambio de contraseña, grupos, habilitar/deshabilitar.
 - Configuración de texto en `/etc/routerwr.conf` (en el ED500, si existe
@@ -122,7 +135,8 @@ Requisitos en WSL/Linux:
 
 - `gcc`, `make`, `cpio`, `gzip`, `qemu-system-mips`.
 - Toolchain MIPS big-endian: `/opt/toolchain/bin/mips-buildroot-linux-gnu-gcc`.
-- Kernel Malta 5.6.3 del proyecto: `/opt/ros-port/malta-src/vmlinux`.
+- Kernel Malta 5.6.3: `/opt/routerwr/malta-validation/vmlinux` (snapshot fijado
+  con sus módulos `.ko`, preferido si existe; si no, `/opt/ros-port/malta-src/vmlinux`).
 - BusyBox estático MIPS: `/opt/ros-port/busybox-1.36.1/busybox`.
 
 El backend de firewall es opcional. Si no existe
@@ -253,9 +267,12 @@ reflejan el estado real del router:
 - **Log**: Time, Topics, Message, filtro por texto y Refresh.
 - **Tools → Ping**: solo Ping To y Packet Count; envía ICMP real y muestra la
   salida.
-- **System**: Export (descarga), Identity, NTP Client (Enabled, Servers, Status,
-  Synced, Synced Server, Synced Stratum, Last Sync), Password (New/Confirm) y
-  Resources (uptime, memoria, CPU, disco, arquitectura, placa, versión).
+- **System**: Export (descarga), Identity, License (estado, id, titular, nivel,
+  features, hardware, caducidad; importar clave y quitar), NTP Client (Enabled,
+  Servers, Status, Synced, Synced Server, Synced Stratum, Last Sync), Password
+  (New/Confirm), Resources (uptime, memoria, CPU, disco, arquitectura, placa,
+  versión) y Update (versión instalada, última disponible, estado, staged y
+  check-for-updates / install).
 - **Terminal**: consola web con salida real de comandos e historial.
 
 ### Capturas de la interfaz
@@ -343,6 +360,52 @@ DNS, DNS estático, pools y cliente NTP;
 `/import file=...` los vuelve a aplicar con el mismo parser de la consola. Las direcciones, rutas y DNS
 obtenidos por DHCP cliente son dinámicos y no se exportan.
 
+## Licencias y actualizaciones
+
+La clave de licencia tiene la forma `RW1.<payload>.<firma>`: payload ASCII en
+base64url (`v=1;id=...;holder=...;hw=<16 hex|any>;level=<basic|pro>;features=update,multiwan;issued=<unix>;expires=<unix|0>`)
+y firma RSA-2048 PKCS#1 v1.5 SHA-256 en base64url. RouterWR verifica la firma en
+C puro (big-int propio y `src/sha256.c`), comprueba `hw` contra su hardware-id
+(`software-id`, SHA-256 de placa/modelo/serie/MAC/arquitectura) y la caducidad.
+El nivel `pro` incluye `update` y `multiwan`; una licencia sin feature `update`
+puede usar el router pero no instalar actualizaciones.
+
+```bash
+# Firmar una licencia con la clave de test (solo builds locales/QEMU)
+python3 tools/license.py sign --key tests/keys/test-key.json \
+    --id RW-TEST-0001 --holder "Test" --hw any --level pro --expires 0
+```
+
+La clave privada de producción (`keys/signing-key.json`) es offline y no se
+versiona; en el repo solo está su clave pública (`src/license_prod_key.h`). Los
+builds con `RW_RELEASE=1` confían únicamente en la clave de producción; los
+builds locales y de test también aceptan la clave de test
+(`tests/keys/test-key.json`, `kid` `test-1`).
+
+```text
+/system license print
+/system license import key=RW1....
+/system license remove
+/system package update print
+/system package update check-for-updates
+/system package update install
+```
+
+El feed por defecto es
+`https://api.github.com/repos/biielfont/routerwr/releases/latest`
+(sobrescribible con `ROUTERWR_UPDATE_URL` o `rw.update_url=` en `/proc/cmdline`).
+El asset se elige por arquitectura (`routerwr-mips`, `routerwr-x86_64`,
+`routerwr-arm64`). En la imagen de validación, `wget` de BusyBox usa
+`openssl s_client` si existe o su TLS interno (BusyBox avisa de que no valida el
+certificado TLS del servidor); la integridad del binario se garantiza con
+SHA-256 contra `SHA256SUMS` del release.
+
+El repositorio incluye un workflow de GitHub Actions
+(`.github/workflows/build.yml`) que ejecuta las pruebas host, compila host y
+`mipsbe` con `RW_RELEASE=1`, publica `routerwr-mips`, `routerwr-x86_64` y
+`SHA256SUMS`, y al empujar un tag `vX.Y.Z` crea el release con las notas
+generadas desde `CHANGELOG.md` (`scripts/release_notes.py`).
+
 ## ED500
 
 RouterWR no escribe NAND ni toca el trabajo de RouterOS del otro chat. Para el
@@ -360,7 +423,9 @@ Detalle: [docs/PORTING.md](docs/PORTING.md).
 
 | Ruta | Qué es |
 |---|---|
-| `src/board.c` | Detección de placa y mapa de puertos (HAL). |
+| `src/board.c` | Detección de placa, serie y mapa de puertos (HAL). |
+| `src/license.c` | Verificación RSA-2048 de licencias, hardware-id y persistencia. |
+| `src/update.c` | Check/install/apply de actualizaciones y verificación SHA-256. |
 | `src/net.c` | Interfaces, bridge, VLAN, IP, rutas, vecinos, ping y módulos. |
 | `src/config.c` | Modelo, replay, guardado, export y backend de firewall. |
 | `src/services.c` | Hilos DHCP servidor, DHCP cliente, DNS UDP/TCP y caché. |
@@ -375,6 +440,9 @@ Detalle: [docs/PORTING.md](docs/PORTING.md).
 | `scripts/qemu-net-demo.py` | DHCP/DNS/NAT de extremo a extremo con dos QEMU. |
 | `scripts/qemu-multiwan-demo.py` | Multi-WAN real con dos TAP, failover y retorno. |
 | `scripts/mkclient-initramfs.sh` | Cliente BusyBox real para la prueba de red. |
+| `scripts/release_notes.py` | Notas de release tipo RouterOS desde `CHANGELOG.md`. |
+| `tools/license.py` | Generar claves, firmar/verificar/inspeccionar licencias y `mkhdr`. |
+| `tests/test_host.py` | Pruebas host de licencias y actualizaciones. |
 | `docs/` | Arquitectura, portabilidad, compatibilidad y pruebas. |
 
 ## Aviso

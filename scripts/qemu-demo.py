@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
+import hashlib
 import http.cookiejar
+import http.server
+import importlib.util
 import json
 import os
 import re
 import select
 import socket
+import socketserver
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -15,13 +20,102 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 QEMU = os.environ.get("QEMU", "qemu-system-mips")
-KERNEL = os.environ.get("KERNEL", "/opt/ros-port/malta-src/vmlinux")
+
+
+def default_kernel():
+    for p in ("/opt/routerwr/malta-validation/vmlinux",
+              "/opt/ros-port/malta-src/vmlinux"):
+        if os.path.exists(p):
+            return p
+    return "/opt/ros-port/malta-src/vmlinux"
+
+
+KERNEL = os.environ.get("KERNEL", default_kernel())
 INITRD = os.environ.get("INITRD", os.path.join(ROOT, "out", "routerwr-initramfs.cpio.gz"))
 LOG = os.environ.get("DEMO_LOG", os.path.join(ROOT, "out", "qemu-demo.log"))
+LICENSE_TOOL = os.path.join(ROOT, "tools", "license.py")
+TEST_KEY = os.path.join(ROOT, "tests", "keys", "test-key.json")
 
 PROMPT = rb"\[admin@RouterWR\][^\r\n]*> "
 LOGIN = rb"RouterWR Login: "
 PASSWORD = rb"Password: "
+
+
+def router_version():
+    with open(os.path.join(ROOT, "src", "util.h"), encoding="utf-8") as f:
+        m = re.search(r'#define RW_VERSION "([^"]+)"', f.read())
+    if not m:
+        raise RuntimeError("RW_VERSION not found in src/util.h")
+    return m.group(1)
+
+
+def next_version(v):
+    parts = [int(x) for x in re.findall(r"\d+", v)[:3]]
+    while len(parts) < 3:
+        parts.append(0)
+    return "%d.%d.0" % (parts[0], parts[1] + 1)
+
+
+def load_license_tool():
+    spec = importlib.util.spec_from_file_location("rw_license_tool", LICENSE_TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class ReleaseHandler(http.server.BaseHTTPRequestHandler):
+    server_version = "RouterWRTest/1.0"
+    payloads = {}
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        body = self.payloads.get(self.path)
+        if body is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class ReleaseServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def serve_release(version, binary, base, sums_override=None):
+    digest = hashlib.sha256(binary).hexdigest()
+    sums = sums_override if sums_override is not None else "%s  routerwr-mips\n" % digest
+    notes = "What's new in %s (2026-12-16):\n\n*) update - fixture release;\n" % version
+    doc = {
+        "tag_name": "v" + version,
+        "name": "RouterWR %s" % version,
+        "body": notes,
+        "html_url": "https://github.com/biielfont/routerwr/releases/tag/v%s" % version,
+        "assets": [
+            {
+                "name": "routerwr-mips",
+                "content_type": "application/octet-stream",
+                "size": len(binary),
+                "browser_download_url": base + "/download/routerwr-mips",
+            },
+            {
+                "name": "SHA256SUMS",
+                "content_type": "text/plain",
+                "size": len(sums),
+                "browser_download_url": base + "/download/SHA256SUMS",
+            },
+        ],
+    }
+    ReleaseHandler.payloads = {
+        "/latest.json": json.dumps(doc).encode(),
+        "/download/routerwr-mips": binary,
+        "/download/SHA256SUMS": sums.encode(),
+    }
 
 def free_port():
     s = socket.socket()
@@ -32,14 +126,17 @@ def free_port():
 
 
 class Serial:
-    def __init__(self, web_port=None):
+    def __init__(self, web_port=None, extra_append=""):
         n0 = "user,id=n0"
         if web_port:
             n0 += ",hostfwd=tcp:127.0.0.1:%d-:80" % web_port
+        append = "console=ttyS0 panic=1"
+        if extra_append:
+            append += " " + extra_append
         cmd = [
             QEMU, "-M", "malta", "-cpu", "24Kf", "-m", "256M",
             "-kernel", KERNEL, "-initrd", INITRD,
-            "-append", "console=ttyS0 panic=1",
+            "-append", append,
             "-netdev", n0, "-device", "pcnet,netdev=n0",
             "-netdev", "user,id=n1", "-device", "pcnet,netdev=n1",
             "-nographic", "-monitor", "none",
@@ -83,8 +180,17 @@ class Serial:
         raise RuntimeError("timeout waiting for %r\n--- tail ---\n%s" % (pattern, tail))
 
     def send(self, text):
-        self.proc.stdin.write(text.encode("latin-1"))
-        self.proc.stdin.flush()
+        data = text.encode("latin-1")
+        if len(data) <= 96:
+            self.proc.stdin.write(data)
+            self.proc.stdin.flush()
+            return
+        # Long license keys are easier for the emulated serial line to swallow
+        # when paced in small chunks.
+        for i in range(0, len(data), 64):
+            self.proc.stdin.write(data[i:i + 64])
+            self.proc.stdin.flush()
+            time.sleep(0.01)
 
     def login(self, password=""):
         self.read_until(LOGIN, timeout=60)
@@ -131,7 +237,7 @@ def check(name, condition, detail=""):
         raise AssertionError(name)
 
 
-def run_web_tests(port):
+def run_web_tests(port, version, newer):
     base = "http://127.0.0.1:%d" % port
     jar = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(
@@ -160,10 +266,25 @@ def run_web_tests(port):
           'id="nav-menu"' in page and 'id="identity"' in page and
           'id="id_Quick_Set"' in page, page)
 
+    js = opener.open(base + "/app.js", timeout=5).read().decode("utf-8", "replace")
+    check("web license/update screens",
+          '"system/license"' in js and '"system/update"' in js and
+          'license-import' in js and 'update-check' in js, js[:200])
+
     state = json.loads(opener.open(base + "/api/state", timeout=5).read())
     check("web state",
           state.get("identity") == "RouterWR" and len(state.get("interfaces", [])) >= 2,
           str(state))
+    lic = state.get("license", {})
+    upd = state.get("update", {})
+    check("web state license/update",
+          lic.get("status") == "valid" and lic.get("valid") is True and
+          lic.get("level") == "pro" and
+          "update" in (lic.get("features") or []) and
+          "multiwan" in (lic.get("features") or []) and
+          upd.get("current") == version and upd.get("latest") == newer and
+          upd.get("available") is True and upd.get("canInstall") is True and
+          upd.get("licenseOk") is True, str(state)[:2000])
 
     cmd = urllib.parse.urlencode({"cmd": "/system identity set name=WebFigTest"}).encode()
     req = urllib.request.Request(base + "/api/exec", data=cmd, method="POST")
@@ -198,6 +319,17 @@ def run_web_tests(port):
         data = urllib.parse.urlencode({"cmd": command}).encode()
         req = urllib.request.Request(base + "/api/exec", data=data, method="POST")
         return json.loads(opener.open(req, timeout=5).read())
+
+    r = exec_cmd("/system license print")
+    check("web license print", r.get("ok") is True and
+          "status: valid" in (r.get("output") or "") and
+          "level: pro" in (r.get("output") or ""), str(r)[:2000])
+    r = exec_cmd("/system package update check-for-updates")
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    check("web update check", r.get("ok") is True and
+          ("latest-version: %s" % newer) in (r.get("output") or "") and
+          state.get("update", {}).get("latest") == newer and
+          state.get("update", {}).get("available") is True, str(r)[:2000])
 
     r = exec_cmd("/system identity print")
     check("web terminal output", r.get("ok") is True and
@@ -463,15 +595,27 @@ def run_multiwan_test():
 
 
 def main():
+    version = router_version()
+    newer = next_version(version)
+    fixture_binary = b"RouterWR test binary " + newer.encode() + b"\n"
+    srv = ReleaseServer(("0.0.0.0", 0), ReleaseHandler)
+    feed_port = srv.server_address[1]
+    feed_base = "http://10.0.2.2:%d" % feed_port
+    serve_release(newer, fixture_binary, feed_base)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
     web_port = free_port()
-    s = Serial(web_port)
+    s = Serial(web_port, "rw.update_url=%s/latest.json" % feed_base)
     try:
         s.login("")
         pass_msg("login admin with empty password")
 
         out = s.command("/system resource print")
         check("resource board", "board-name: MIPS Malta" in out, out)
-        check("resource version", "version: 1.0.0" in out, out)
+        check("resource version", "version: %s" % version in out, out)
+        check("resource license state",
+              "license: missing" in out and "license-level: -" in out and
+              re.search(r"software-id: [0-9a-f]{16}", out), out)
 
         out = s.command("/interface print")
         check("interface ether1", "ether1" in out, out)
@@ -570,6 +714,112 @@ def main():
 
         out = s.command("/ping address=10.0.2.2 count=2", timeout=25)
         check("ping gateway", "received=2" in out, out)
+
+        # --- licensing ---------------------------------------------------
+        out = s.command("/system license print")
+        m = re.search(r"software-id: ([0-9a-f]{16})", out)
+        check("license print missing",
+              "status: missing" in out and "licensed-hardware: -" in out, out)
+        hwid = m.group(1) if m else ""
+
+        L = load_license_tool()
+        key = L.load_key(TEST_KEY)
+        wrong = L.make_license(key, "RW-QEMU-WRONG", "Other Board",
+                               "ffffffffffffffff", "pro", None, 1700000000, 0)
+        txt = s.command_expect_fail("/system license import key=" + wrong)
+        check("license wrong hardware rejected",
+              "failure:" in txt and "hardware" in txt, txt)
+        expired = L.make_license(key, "RW-QEMU-OLD", "Expired", hwid, "basic",
+                                 None, 1700000000, 1700000100)
+        txt = s.command_expect_fail("/system license import key=" + expired)
+        check("license expired rejected", "failure:" in txt and "expired" in txt, txt)
+        valid = L.make_license(key, "RW-QEMU-0001", "QEMU Board", hwid, "pro",
+                               None, 1700000000, 0)
+        tampered = valid[:-4] + ("BBBB" if valid.endswith("AAAA") else "AAAA")
+        txt = s.command_expect_fail("/system license import key=" + tampered)
+        check("license tampered rejected",
+              "failure:" in txt and "signature" in txt, txt)
+        txt = s.command_expect_fail("/system license import key=RW1.bad.key")
+        check("license malformed rejected",
+              "failure:" in txt and ("format" in txt or "encoding" in txt), txt)
+        out = s.command("/system license print")
+        check("license still missing after rejects", "status: missing" in out, out)
+
+        out = s.command("/system license import key=" + valid)
+        check("license import",
+              "imported license: id=RW-QEMU-0001" in out and "level=pro" in out and
+              "update,multiwan" in out, out)
+        out = s.command("/system license print")
+        check("license valid",
+              all(x in out for x in ("status: valid", "license-id: RW-QEMU-0001",
+                                     "holder: QEMU Board", "level: pro",
+                                     "features: update,multiwan",
+                                     "licensed-hardware: " + hwid,
+                                     "software-id: " + hwid, "expires: never")), out)
+        out = s.command("/system license print detail")
+        check("license print detail", "key: " + valid in out, out)
+        out = s.command("/system resource print")
+        check("resource license valid",
+              "license: valid" in out and "license-level: pro" in out, out)
+        out = s.command("/export")
+        check("license not exported with config", valid not in out, out)
+
+        # --- package update ----------------------------------------------
+        out = s.command("/system package update print")
+        check("update print initial",
+              "installed-version: %s" % version in out and
+              "status: not checked" in out and "upgradable: no" in out and
+              "staged-update: no" in out, out)
+        out = s.command("/system package update check-for-updates", timeout=45)
+        check("update check",
+              "latest-version: %s" % newer in out and
+              "status: new version available" in out and "upgradable: yes" in out, out)
+        out = s.command("/system package update print detail")
+        check("update detail",
+              ("download-url: %s/download/routerwr-mips" % feed_base) in out and
+              ("sha256-url: %s/download/SHA256SUMS" % feed_base) in out and
+              "update-feature: yes" in out and
+              ("What's new in %s" % newer) in out, out)
+
+        s.command("/system license remove")
+        out = s.command("/system license print")
+        check("license removed", "status: missing" in out, out)
+        txt = s.command_expect_fail("/system package update install", timeout=45)
+        check("update install requires license",
+              "failure:" in txt and "license" in txt, txt)
+        s.command("/system license import key=" + valid)
+        out = s.command("/system package update install", timeout=60)
+        check("update install",
+              "staged-update: yes" in out and
+              "staged-version: %s" % newer in out, out)
+        digest = hashlib.sha256(fixture_binary).hexdigest()
+        out = s.command("/system package update print detail")
+        check("update staged details",
+              "staged-status: installed" in out and
+              ("staged-sha256: " + digest) in out and "staged-file:" in out, out)
+
+        serve_release(newer, fixture_binary, feed_base,
+                      sums_override="%s  routerwr-mips\n" % ("0" * 64))
+        txt = s.command_expect_fail("/system package update install", timeout=60)
+        check("update checksum mismatch rejected",
+              "failure:" in txt and "checksum mismatch" in txt, txt)
+
+        serve_release(version, fixture_binary, feed_base)
+        out = s.command("/system package update check-for-updates", timeout=45)
+        check("update check up to date",
+              "latest-version: %s" % version in out and
+              "status: up to date" in out and "upgradable: no" in out, out)
+
+        ReleaseHandler.payloads = {}
+        txt = s.command_expect_fail("/system package update check-for-updates",
+                                    timeout=45)
+        check("update feed failure reported",
+              "failure:" in txt and "download failed" in txt, txt)
+
+        serve_release(newer, fixture_binary, feed_base)
+        out = s.command("/system package update check-for-updates", timeout=45)
+        check("update check recovered",
+              "latest-version: %s" % newer in out and "upgradable: yes" in out, out)
 
         s.command("/ip firewall filter add chain=input action=drop protocol=icmp")
         out = s.command("/ping address=10.0.2.2 count=1", timeout=20)
@@ -671,7 +921,30 @@ def main():
         check("export bridge", "/interface bridge add name=\"br1\"" in out, out)
         check("export address list", '/ip firewall address-list add list="wanlist" address="192.0.2.0/24"' in out, out)
 
-        run_web_tests(web_port)
+        # Keep draining the serial pipe while the web section runs: if nobody
+        # reads QEMU's stdout the 64KB pipe fills, QEMU blocks and the guest
+        # stalls (intermittent web timeouts).
+        stop_drain = threading.Event()
+
+        def drain_serial():
+            while not stop_drain.is_set():
+                try:
+                    r, _, _ = select.select([s.proc.stdout], [], [], 0.1)
+                    if r:
+                        chunk = os.read(s.proc.stdout.fileno(), 65536)
+                        if not chunk:
+                            break
+                        s.all.extend(chunk)
+                except Exception:
+                    break
+
+        drainer = threading.Thread(target=drain_serial, daemon=True)
+        drainer.start()
+        try:
+            run_web_tests(web_port, version, newer)
+        finally:
+            stop_drain.set()
+            drainer.join(timeout=2)
 
         s.command("/user set admin password=rwtest")
         s.logout()
@@ -684,6 +957,8 @@ def main():
         s.logout()
     finally:
         s.close()
+        srv.shutdown()
+        srv.server_close()
 
     tap_passes = run_network_tests("tap")
     mw_passes = run_multiwan_test()

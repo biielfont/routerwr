@@ -3,13 +3,15 @@
 
 #include "config.h"
 
+#define RW_CLI_ARG_MAX 1024
+
 typedef struct {
     int npos;
-    char pos[8][128];
+    char pos[8][RW_CLI_ARG_MAX];
     int nkv;
     struct {
         char key[64];
-        char val[256];
+        char val[RW_CLI_ARG_MAX];
     } kv[32];
 } Args;
 
@@ -45,6 +47,9 @@ enum {
     M_SYSTEM_NTP,
     M_SYSTEM_NTP_CLIENT,
     M_SYSTEM_BACKUP,
+    M_SYSTEM_LICENSE,
+    M_SYSTEM_PACKAGE,
+    M_SYSTEM_PACKAGE_UPDATE,
     M_USER,
     M_LOG,
     M_IPV6,
@@ -80,8 +85,11 @@ int cmd_export(Menu *m, Args *a);
 int cmd_import(Menu *m, Args *a);
 int cmd_ping(Menu *m, Args *a);
 int cmd_system_action(Menu *m, const char *cmd, Args *a);
+int cmd_update_action(Menu *m, const char *cmd, Args *a);
 int cmd_log_action(Menu *m, const char *cmd, Args *a);
 void print_resource(void);
+void print_license(void);
+void print_update(void);
 void print_menu_help(Menu *m);
 
 #endif

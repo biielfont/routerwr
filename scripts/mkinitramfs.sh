@@ -5,7 +5,15 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 ROOT="$HERE/out/initramfs-root"
 BIN="$HERE/out/routerwr-mips"
 BUSYBOX=${BUSYBOX:-/opt/ros-port/busybox-1.36.1/busybox}
-MALTA=${MALTA:-/opt/ros-port/malta-src}
+# Prefer a pinned validation kernel snapshot (vmlinux + matching .ko files) so
+# the tests do not change when the shared /opt/ros-port tree is rebuilt.
+if [ -z "${MALTA:-}" ]; then
+    if [ -f /opt/routerwr/malta-validation/vmlinux ]; then
+        MALTA=/opt/routerwr/malta-validation
+    else
+        MALTA=/opt/ros-port/malta-src
+    fi
+fi
 
 if [ ! -x "$BIN" ]; then
     echo "missing $BIN; run scripts/build.sh first" >&2
@@ -37,7 +45,7 @@ EOF
 if [ -x "$BUSYBOX" ]; then
     cp "$BUSYBOX" "$ROOT/bin/busybox"
     chmod 755 "$ROOT/bin/busybox"
-    for a in sh mount insmod ls cat echo sleep dmesg ping ip ifconfig ps free df sync poweroff reboot mkdir rm cp mv; do
+    for a in sh mount insmod ls cat echo sleep dmesg ping ip ifconfig ps free df sync poweroff reboot mkdir rm cp mv wget sha256sum ssl_client; do
         ln -sf busybox "$ROOT/bin/$a"
     done
 fi
@@ -53,11 +61,30 @@ fi
 
 # Kernel modules needed by the Malta validation kernel. On a real board these
 # can be built-in or live in /lib/modules/<release>.
+# A module listed in modules.builtin is already in vmlinux: loading the stale
+# .ko would abort with "exports duplicate symbol".
+module_is_builtin() {
+    [ -f "$MALTA/modules.builtin" ] || return 1
+    grep -q "/$1\.ko\$" "$MALTA/modules.builtin"
+}
+
+mod_is_stale() {
+    [ -f "$MALTA/vmlinux" ] && [ "$1" -ot "$MALTA/vmlinux" ]
+}
+
 copy_mod() {
     name=$1
     path=$2
+    if module_is_builtin "$name"; then
+        echo "  module $name (built-in)"
+        return 0
+    fi
     f=$(find "$MALTA" -path "*/$path" 2>/dev/null | head -1)
     if [ -n "$f" ]; then
+        if mod_is_stale "$f"; then
+            echo "  module $name (stale, skipped)"
+            return 0
+        fi
         cp "$f" "$ROOT/lib/modules/$name.ko"
         echo "  module $name"
     fi
@@ -82,7 +109,11 @@ NAT_MODULES=${NAT_MODULES:-$HERE/out/nat-modules}
 copy_nat_mod() {
     name=$1
     rel=$2
-    if [ -f "$NAT_MODULES/$name.ko" ]; then
+    if module_is_builtin "$name"; then
+        echo "  module $name (built-in)"
+        return 0
+    fi
+    if [ -f "$NAT_MODULES/$name.ko" ] && ! mod_is_stale "$NAT_MODULES/$name.ko"; then
         cp "$NAT_MODULES/$name.ko" "$ROOT/lib/modules/$name.ko"
         echo "  module $name"
     else

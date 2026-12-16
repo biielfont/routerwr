@@ -5,6 +5,34 @@
 
 ## Estado
 
+- **v0.12 — Licencias RSA-2048 y actualizaciones firmadas**: licencias
+  `RW1.<base64url(payload)>.<base64url(firma RSA-2048 PKCS#1 v1.5 SHA-256)>`
+  con payload `v=1;id=...;holder=...;hw=<16 hex|any>;level=<basic|pro>;features=update,multiwan;issued=<unix>;expires=<unix|0>`;
+  verificación en C puro (`src/license.c` + `src/sha256.c`), hardware-id
+  `software-id` (SHA-256 de placa/modelo/serie/MAC/arquitectura; serie desde
+  device-tree), persistencia atómica en `<dir conf>/routerwr.lic`. Claves:
+  `prod-1` (`keys/signing-key.json`, offline, **no versionada**;
+  `src/license_prod_key.h` pública) y `test-1` (`tests/keys/test-key.json`,
+  `src/license_test_key.h`); `RW_RELEASE=1` en `scripts/build.sh` confía solo en
+  `prod-1`, los builds locales/test también en `test-1`. CLI `/system license`
+  (`print`, `import key=...|file=...|<pos>`, `remove`), `/system package update`
+  (`print`, `check-for-updates`, `install`); `/system resource print` muestra
+  `license`, `license-level` y `software-id`. El update consulta
+  `https://api.github.com/repos/biielfont/routerwr/releases/latest`
+  (`ROUTERWR_UPDATE_URL` / `rw.update_url=` lo sobrescriben), elige asset por
+  arquitectura (`routerwr-mips`, `routerwr-x86_64`, `routerwr-arm64`), descarga
+  con `wget` y verifica SHA-256 contra `SHA256SUMS`, hace staging en
+  `<storage>/upgrade/routerwr-<ver>` + `state` + `check`/`notes`, y
+  `update_boot_apply()` aplica el binario al arrancar
+  (`ROUTERWR_UPGRADE_TARGET` o `/flash/rw/routerwr/routerwr`); `install` exige
+  licencia válida con feature `update`. Web: System → License y System → Update,
+  `license`/`update` en `/api/state`. Herramientas: `tools/license.py`
+  (`genkey`, `mkhdr`, `sign`, `verify`, `inspect`, `selftest`),
+  `tests/test_host.py` (70 PASS) y `scripts/release_notes.py`. Workflow
+  `.github/workflows/build.yml` reescrito: pruebas host, build release
+  (`RW_RELEASE=1`, host + mipsbe), `SHA256SUMS` y release al empujar tag
+  `vX.Y.Z`. Probado en host (70 PASS) y en QEMU (233 PASS, registro
+  `out/demo-v12-license.log`).
 - **v0.11 — Enrutamiento real y multi-WAN**: `/ip route` guarda y aplica rutas
   IPv4 reales en la tabla principal del kernel con `dst-address`, `gateway`,
   `interface`, `distance` (métrica), `check-gateway=ping`, `blackhole`,
@@ -47,8 +75,8 @@
   Settings/Static/Cache, Firewall con Filter Rules/NAT/Address Lists, Pool, Routes con
   Comment/Dst. Address/Gateway/Distance/Check Gateway/Interface y formulario con
   Blackhole), System
-  (Export, Identity, NTP Client, Password, Resources, Users), Log, Tools →
-  Ping, Quick Set y Terminal real. Se quitaron los menús, pestañas, columnas,
+  (Export, Identity, License, NTP Client, Password, Resources, Update, Users),
+  Log, Tools → Ping, Quick Set y Terminal real. Se quitaron los menús, pestañas, columnas,
   campos y botones sin backend (WiFi, WireGuard, IPv6, Routing, Queues, Files,
   RADIUS, Supout, etc.), los campos DNS DoH, el antiguo Password, las columnas
   inventadas y las acciones no soportadas; Move solo aparece en Firewall y los
@@ -80,13 +108,20 @@
 cd routerwr
 sh scripts/build.sh          # host + MIPS + initramfs router y cliente
 sh scripts/qemu-run.sh       # consola interactiva
-python3 scripts/qemu-demo.py # 206 PASS, incluye web, TAP, multi-WAN y fallback
+python3 scripts/qemu-demo.py # 233 PASS, incluye licencia/update, web, TAP, multi-WAN y fallback
+python3 tests/test_host.py   # 70 PASS, licencias y update en host
 python3 scripts/qemu-web-live.py # QEMU con web en 127.0.0.1:18080 para navegador
 python3 scripts/qemu-web-live.py --stop
 ```
 
-- Kernel QEMU: `/opt/ros-port/malta-src/vmlinux`; los módulos NAT se compilan
-  con `sh scripts/build-nat-modules.sh` y quedan en `out/nat-modules/`.
+- Kernel QEMU: `/opt/routerwr/malta-validation/vmlinux` (snapshot fijado con
+  sus `.ko`; lo prefieren `mkinitramfs.sh` y los scripts QEMU). Si no existe,
+  se usa `/opt/ros-port/malta-src/vmlinux`. **No depender del árbol
+  `/opt/ros-port/malta-src` en vivo**: el otro proyecto lo recompila (pasó a
+  netfilter/NAT integrados y `br_init` anulado con `bridge2.ko` propio) y
+  cambia los módulos debajo. `mkinitramfs.sh` omite módulos integrados
+  (`modules.builtin`) y `.ko` más antiguos que `vmlinux`. Los módulos NAT se
+  compilan con `sh scripts/build-nat-modules.sh` y quedan en `out/nat-modules/`.
 - Toolchain: `/opt/toolchain/bin/mips-buildroot-linux-gnu-gcc`.
 - CPU obligatoria en QEMU: `24Kf` (P5600 rompe el userland de este kernel).
 - Login inicial: `admin` + contraseña vacía.

@@ -1,5 +1,23 @@
 # RouterWR Changelog
 
+## RouterWR 0.12.0 build (2026-12-16)
+
+RouterWR 0.12.0 build
+
+Architectures: mipsbe (static), x86_64.
+Workflow run: https://github.com/biielfont/routerwr/actions
+
+What's new in 0.12.0 (2026-12-16):
+
+*) license - RSA-2048 license keys (RW1.<payload>.<signature>) bound to a hardware-id, with expiry, levels basic/pro and features update, multiwan;
+*) license - /system license print, import key=...|file=...|<pos>, remove; web System -> License;
+*) license - key persisted in routerwr.lic with atomic install; invalid keys keep the file but grant no features;
+*) update - /system package update print, check-for-updates, install; web System -> Update;
+*) update - checks GitHub releases, downloads the architecture asset and verifies it against SHA256SUMS;
+*) update - staged binary applied on boot (staged-status active), requires a valid license with the update feature;
+*) build - RW_RELEASE=1 trusts only the production public key; local/test builds use tests/keys/test-key.json;
+*) build - GitHub Actions builds host and mipsbe with the release key, publishes SHA256SUMS and creates releases from tags;
+
 ## RouterWR 0.11.0 build (2026-12-16)
 
 RouterWR 0.11.0 build

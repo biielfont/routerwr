@@ -47,6 +47,9 @@ Menu g_menus[M_COUNT] = {
     [M_SYSTEM_NTP] = { M_SYSTEM_NTP, "ntp", M_SYSTEM },
     [M_SYSTEM_NTP_CLIENT] = { M_SYSTEM_NTP_CLIENT, "client", M_SYSTEM_NTP },
     [M_SYSTEM_BACKUP] = { M_SYSTEM_BACKUP, "backup", M_SYSTEM },
+    [M_SYSTEM_LICENSE] = { M_SYSTEM_LICENSE, "license", M_SYSTEM },
+    [M_SYSTEM_PACKAGE] = { M_SYSTEM_PACKAGE, "package", M_SYSTEM },
+    [M_SYSTEM_PACKAGE_UPDATE] = { M_SYSTEM_PACKAGE_UPDATE, "update", M_SYSTEM_PACKAGE },
     [M_USER] = { M_USER, "user", M_ROOT },
     [M_LOG] = { M_LOG, "log", M_ROOT },
     [M_IPV6] = { M_IPV6, "ipv6", M_ROOT },
@@ -67,7 +70,8 @@ int g_cli_replaying = 0;
 static const char *command_names[] = {
     "print", "add", "set", "remove", "move", "enable", "disable", "monitor",
     "export", "import", "ping", "quit", "help", "reboot", "shutdown",
-    "reset-configuration", "save", "load", "info", NULL
+    "reset-configuration", "save", "load", "info", "check-for-updates",
+    "install", NULL
 };
 
 void cli_replay_begin(void)
@@ -190,7 +194,7 @@ static int tokenize(char *s, char *tok[], int max)
                 continue;
             }
             if (*p == '\\' && p[1] != '\0') {
-                if (oi < 255)
+                if (oi < RW_CLI_ARG_MAX - 1)
                     out[oi++] = p[1];
                 p += 2;
                 continue;
@@ -201,7 +205,7 @@ static int tokenize(char *s, char *tok[], int max)
                 else if (*p == ']' && bracket > 0)
                     bracket--;
             }
-            if (oi < 255)
+            if (oi < RW_CLI_ARG_MAX - 1)
                 out[oi++] = *p;
             p++;
         }
@@ -487,6 +491,8 @@ static int dispatch_unlocked(Menu *m, const char *cmd, Args *a)
         !strcmp(cmd, "reset-configuration") || !strcmp(cmd, "save") ||
         !strcmp(cmd, "load"))
         return cmd_system_action(m, cmd, a);
+    if (!strcmp(cmd, "check-for-updates") || !strcmp(cmd, "install"))
+        return cmd_update_action(m, cmd, a);
     if (!strcmp(cmd, "info"))
         return cmd_log_action(m, cmd, a);
     if (!strcmp(cmd, "help")) {
@@ -515,7 +521,7 @@ static int exec_line_internal(const char *line, int interactive)
 {
     char buf[2048];
     char *tok[32];
-    char tokbuf[32][256];
+    char tokbuf[32][RW_CLI_ARG_MAX];
     char cmdname[64];
     const char *cmd;
     Menu *m = interactive ? g_current : &g_menus[M_ROOT];

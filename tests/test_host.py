@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""Host-side tests for RouterWR licensing and self-update (no QEMU needed).
+
+Runs out/routerwr-host (built with -DRW_LICENSE_TEST_KEY) against a temporary
+ROUTERWR_ROOT, signs licenses with tests/keys/test-key.json and serves a fake
+GitHub release from a local HTTP server.
+"""
+import hashlib
+import http.server
+import importlib.util
+import json
+import os
+import re
+import shutil
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+HOST = os.environ.get("ROUTERWR_HOST", os.path.join(ROOT, "out", "routerwr-host"))
+TEST_KEY = os.path.join(HERE, "keys", "test-key.json")
+HWID = "0123456789abcdef"
+
+spec = importlib.util.spec_from_file_location("rw_license_tool",
+                                              os.path.join(ROOT, "tools", "license.py"))
+L = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(L)
+
+PASSES = 0
+
+
+def check(name, cond, detail=""):
+    global PASSES
+    if not cond:
+        print("FAIL  %s\n%s" % (name, detail))
+        raise SystemExit(1)
+    PASSES += 1
+    print("PASS  %s" % name)
+
+
+def router_version():
+    with open(os.path.join(ROOT, "src", "util.h"), encoding="utf-8") as f:
+        m = re.search(r'#define RW_VERSION "([^"]+)"', f.read())
+    return m.group(1)
+
+
+def next_version(v):
+    parts = [int(x) for x in re.findall(r"\d+", v)[:3]]
+    while len(parts) < 3:
+        parts.append(0)
+    return "%d.%d.0" % (parts[0], parts[1] + 1)
+
+
+def run(root, cmd, hwid=HWID, extra=None):
+    env = dict(os.environ)
+    env["ROUTERWR_ROOT"] = root
+    if hwid is not None:
+        env["ROUTERWR_HWID"] = hwid
+    else:
+        env.pop("ROUTERWR_HWID", None)
+    if extra:
+        env.update(extra)
+    p = subprocess.run([HOST, "--no-login", "--exec", cmd], env=env,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       text=True, timeout=60)
+    return p.returncode, p.stdout
+
+
+def ok(root, cmd, **kw):
+    rc, out = run(root, cmd, **kw)
+    check("host command ok: %s" % cmd.split(" key=")[0], rc == 0, out)
+    return out
+
+
+def fail(root, cmd, **kw):
+    rc, out = run(root, cmd, **kw)
+    check("host command fails: %s" % cmd.split(" key=")[0], rc != 0 and "failure:" in out, out)
+    return out
+
+
+def license_value(key, **kw):
+    return L.make_license(key, **kw)
+
+
+class ReleaseHandler(http.server.BaseHTTPRequestHandler):
+    server_version = "RouterWRTest/1.0"
+    payloads = {}
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        body = self.payloads.get(self.path)
+        if body is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def serve_release(version, binary, base, sums_override=None, tag=None):
+    h = hashlib.sha256(binary).hexdigest()
+    sums = sums_override if sums_override is not None else "%s  routerwr-mips\n" % h
+    notes = "What's new in %s (2026-12-16):\n\n*) update - fixture release;\n" % version
+    doc = {
+        "tag_name": tag if tag is not None else "v" + version,
+        "name": "RouterWR %s" % version,
+        "body": notes,
+        "html_url": "https://github.com/biielfont/routerwr/releases/tag/v%s" % version,
+        "assets": [
+            {
+                "name": "routerwr-mips",
+                "content_type": "application/octet-stream",
+                "size": len(binary),
+                "browser_download_url": base + "/download/routerwr-mips",
+            },
+            {
+                "name": "SHA256SUMS",
+                "content_type": "text/plain",
+                "size": len(sums),
+                "browser_download_url": base + "/download/SHA256SUMS",
+            },
+        ],
+    }
+    ReleaseHandler.payloads = {
+        "/latest.json": json.dumps(doc).encode(),
+        "/download/routerwr-mips": binary,
+        "/download/SHA256SUMS": sums.encode(),
+    }
+
+
+def main():
+    if not os.path.exists(HOST):
+        print("missing %s; run sh scripts/build.sh first" % HOST)
+        return 1
+    version = router_version()
+    newer = next_version(version)
+    key = L.load_key(TEST_KEY)
+    tmp = tempfile.mkdtemp(prefix="routerwr-host-")
+    root = os.path.join(tmp, "root")
+    os.makedirs(root)
+    token = "0123456789abcdef"
+
+    try:
+        # --- license absent ------------------------------------------------
+        out = ok(root, "/system resource print")
+        check("resource shows running version", "version: %s" % version in out, out)
+        check("resource shows missing license",
+              "license: missing" in out and "software-id: %s" % HWID in out, out)
+        out = ok(root, "/system license print")
+        check("license print missing",
+              "status: missing" in out and "software-id: %s" % HWID in out, out)
+        out = ok(root, "/system package update print")
+        check("update print initial",
+              "installed-version: %s" % version in out and "status: not checked" in out and
+              "upgradable: no" in out and "staged-update: no" in out, out)
+
+        # --- rejected imports ---------------------------------------------
+        other = L.make_license(key, "RW-WRONG", "Other Board", "ffffffffffffffff",
+                               "pro", None, 1700000000, 0)
+        out = fail(root, "/system license import key=" + other)
+        check("wrong hardware rejected", "hardware" in out and "ffffffffffffffff" in out, out)
+
+        expired = L.make_license(key, "RW-OLD", "Expired", HWID, "basic", None,
+                                 1700000000, 1700000100)
+        out = fail(root, "/system license import key=" + expired)
+        check("expired license rejected", "expired" in out, out)
+
+        tampered = L.make_license(key, "RW-TAMPER", "Tamper", HWID, "pro", None,
+                                  1700000000, 0)
+        tampered = tampered[:-4] + ("AAAA" if not tampered.endswith("AAAA") else "BBBB")
+        out = fail(root, "/system license import key=" + tampered)
+        check("tampered signature rejected", "signature" in out, out)
+
+        prod = L.load_key(os.path.join(ROOT, "keys", "production-key-missing.json")) \
+            if os.path.exists(os.path.join(ROOT, "keys", "production-key-missing.json")) else None
+        del prod
+        out = fail(root, "/system license import key=garbage")
+        check("garbage license rejected", "format" in out, out)
+        out = ok(root, "/system license print")
+        check("license still missing after rejected imports", "status: missing" in out, out)
+
+        # --- valid license -------------------------------------------------
+        valid = L.make_license(key, "RW-TEST-0001", "Host Test", HWID, "pro",
+                               None, 1700000000, 0)
+        out = ok(root, "/system license import key=" + valid)
+        check("license imported output",
+              "imported license: id=RW-TEST-0001" in out and "level=pro" in out and
+              "update,multiwan" in out, out)
+        out = ok(root, "/system license print")
+        check("license print valid",
+              all(x in out for x in ("status: valid", "license-id: RW-TEST-0001",
+                                     "holder: Host Test", "level: pro",
+                                     "features: update,multiwan",
+                                     "licensed-hardware: " + HWID,
+                                     "software-id: " + HWID, "expires: never")), out)
+        out = ok(root, "/system license print detail")
+        check("license print detail has key", "key: " + valid in out, out)
+        out = ok(root, "/system resource print")
+        check("resource shows valid license",
+              "license: valid" in out and "license-level: pro" in out, out)
+        lic_file = os.path.join(root, "etc", "routerwr.lic")
+        check("license persisted", os.path.exists(lic_file) and
+              open(lic_file, encoding="utf-8").read().strip() == valid, lic_file)
+
+        # restart with same hardware -> loaded from file
+        out = ok(root, "/system license print")
+        check("license persists across restart", "status: valid" in out, out)
+        # restart with different hardware -> hardware mismatch, features off
+        out = ok(root, "/system license print", hwid="ffffffffffffffff")
+        check("persisted license bound to hardware",
+              "status: hardware-mismatch" in out and
+              "licensed-hardware: %s" % HWID in out, out)
+        out = ok(root, "/system resource print", hwid="ffffffffffffffff")
+        check("mismatched license is not valid in resource",
+              "license: hardware-mismatch" in out and "license-level: -" in out, out)
+
+        # hw=any license works on any board
+        anylic = L.make_license(key, "RW-ANY", "Floating", "any", "basic", None,
+                                1700000000, 0)
+        out = ok(root, "/system license import key=" + anylic)
+        out = ok(root, "/system license print", hwid="ffffffffffffffff")
+        check("hw=any license accepted anywhere",
+              "status: valid" in out and "level: basic" in out and
+              "features: update" in out and "licensed-hardware: any" in out, out)
+
+        # whitespace/newlines around a key in a file are tolerated
+        lic_txt = os.path.join(tmp, "license.txt")
+        with open(lic_txt, "w", encoding="utf-8") as f:
+            f.write("\n  " + valid + "\r\n")
+        ok(root, "/system package update print")  # no-op between states
+        out = fail(root, "/system license import key=not-a-key")
+        check("bad key leaves existing license in place",
+              "status" in out or "format" in out, out)
+        out = ok(root, "/system license print", hwid="ffffffffffffffff")
+        check("existing license survives bad import", "level: basic" in out, out)
+        out = ok(root, "/system license import file=" + lic_txt)
+        check("license re-imported", "imported license: id=RW-TEST-0001" in out, out)
+        out = ok(root, "/system license print")
+        check("license re-import restored", "status: valid" in out and "level: pro" in out, out)
+
+        # remove
+        ok(root, "/system license remove")
+        out = ok(root, "/system license print")
+        check("license removed",
+              "status: missing" in out and not os.path.exists(lic_file), out)
+
+        # --- update check/install -----------------------------------------
+        binary = b"RouterWR test binary " + newer.encode() + b"\n"
+        srv = Server(("127.0.0.1", 0), ReleaseHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = "http://127.0.0.1:%d" % port
+        env = {
+            "ROUTERWR_UPDATE_URL": base + "/latest.json",
+            "ROUTERWR_UPDATE_ASSET": "routerwr-mips",
+        }
+        serve_release(newer, binary, base)
+
+        out = ok(root, "/system package update check-for-updates", extra=env)
+        check("update check finds newer release",
+              all(x in out for x in ("installed-version: %s" % version,
+                                     "latest-version: %s" % newer,
+                                     "status: new version available",
+                                     "upgradable: yes")), out)
+        out = ok(root, "/system package update print detail", extra=env)
+        check("update print detail",
+              all(x in out for x in ("download-url: %s/download/routerwr-mips" % base,
+                                     "sha256-url: %s/download/SHA256SUMS" % base,
+                                     "update-feature: no",
+                                     "What's new in %s" % newer)), out)
+
+        # install without license must fail
+        target_dir = os.path.join(tmp, "firmware")
+        os.makedirs(target_dir)
+        target = os.path.join(target_dir, "routerwr")
+        apply_env = dict(env)
+        apply_env["ROUTERWR_UPGRADE_TARGET"] = target
+        out = fail(root, "/system package update install", extra=apply_env)
+        check("install requires update license", "license" in out, out)
+        staged = os.path.join(root, "etc", "routerwr", "upgrade",
+                              "routerwr-%s" % newer)
+        check("nothing staged without license", not os.path.exists(staged), staged)
+
+        # install with a valid license
+        ok(root, "/system license import key=" + valid)
+        out = ok(root, "/system package update install", extra=apply_env)
+        check("update installed output",
+              all(x in out for x in ("staged-update: yes",
+                                     "staged-version: %s" % newer)), out)
+        digest = hashlib.sha256(binary).hexdigest()
+        check("staged binary present and identical",
+              os.path.exists(staged) and open(staged, "rb").read() == binary, staged)
+        out = ok(root, "/system package update print detail", extra=apply_env)
+        check("staged details and boot apply",
+              all(x in out for x in ("staged-file: " + staged,
+                                     "staged-sha256: " + digest,
+                                     "staged-status: active",
+                                     "staged-update: yes")), out)
+        check("staged update applied on boot",
+              os.path.exists(target) and open(target, "rb").read() == binary and
+              open(staged, "rb").read() == binary, out)
+        check("target is executable", os.access(target, os.X_OK), target)
+
+        # up to date feed
+        serve_release(version, binary, base)
+        out = ok(root, "/system package update check-for-updates", extra=env)
+        check("update check up to date",
+              "latest-version: %s" % version in out and "status: up to date" in out and
+              "upgradable: no" in out, out)
+
+        # newer feed with wrong checksum is rejected
+        serve_release(newer, binary, base, sums_override="%s  routerwr-mips\n" % ("0" * 64))
+        out = fail(root, "/system package update install", extra=apply_env)
+        check("checksum mismatch rejected", "checksum mismatch" in out, out)
+
+        # absent feed reports error
+        bad_env = dict(env)
+        bad_env["ROUTERWR_UPDATE_URL"] = base + "/missing.json"
+        out = fail(root, "/system package update check-for-updates", extra=bad_env)
+        check("update check failure reported", "download failed" in out, out)
+        # A failed check in a new session keeps the last good result visible.
+        out = ok(root, "/system package update print", extra=bad_env)
+        check("update print keeps last good check",
+              "latest-version: %s" % newer in out and
+              "status: new version available" in out, out)
+
+        srv.shutdown()
+        srv.server_close()
+
+        print("\nHost license/update tests: %d PASS" % PASSES)
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -2,7 +2,13 @@
 set -eu
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-KERNEL=${KERNEL:-/opt/ros-port/malta-src/vmlinux}
+if [ -z "${KERNEL:-}" ]; then
+    if [ -f /opt/routerwr/malta-validation/vmlinux ]; then
+        KERNEL=/opt/routerwr/malta-validation/vmlinux
+    else
+        KERNEL=/opt/ros-port/malta-src/vmlinux
+    fi
+fi
 INITRD=${INITRD:-$HERE/out/routerwr-initramfs.cpio.gz}
 MEM=${MEM:-256M}
 

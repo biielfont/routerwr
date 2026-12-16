@@ -4,6 +4,14 @@ set -eu
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 CROSS=${CROSS:-/opt/toolchain/bin/mips-buildroot-linux-gnu-gcc}
 CC=${CC:-cc}
+# Local and QEMU test builds also trust tests/keys/test-key.json so the
+# license tests can sign keys offline. Release builds set RW_RELEASE=1 and
+# only trust the production public key.
+if [ "${RW_RELEASE:-0}" = "1" ]; then
+    RW_CFLAGS=""
+else
+    RW_CFLAGS="-DRW_LICENSE_TEST_KEY"
+fi
 
 mkdir -p "$HERE/out"
 
@@ -13,12 +21,18 @@ python3 "$HERE/scripts/mkweb.py"
 echo "[1/3] host build"
 make -C "$HERE" clean >/dev/null
 rm -f "$HERE"/src/*.o
-make -C "$HERE" CC="$CC" TARGET="$HERE/out/routerwr-host"
+make -C "$HERE" CC="$CC" RW_CFLAGS="$RW_CFLAGS" TARGET="$HERE/out/routerwr-host"
 
 echo "[2/3] MIPS big-endian static build"
 make -C "$HERE" clean >/dev/null
 rm -f "$HERE"/src/*.o
-make -C "$HERE" CC="$CROSS" LDFLAGS="-static -pthread" TARGET="$HERE/out/routerwr-mips"
+make -C "$HERE" CC="$CROSS" RW_CFLAGS="$RW_CFLAGS" LDFLAGS="-static -pthread" TARGET="$HERE/out/routerwr-mips"
+
+if [ "${RW_NO_INITRAMFS:-0}" = "1" ]; then
+    echo "[3/3] initramfs skipped (RW_NO_INITRAMFS=1)"
+    ls -l "$HERE/out/routerwr-host" "$HERE/out/routerwr-mips"
+    exit 0
+fi
 
 echo "[3/3] initramfs"
 if [ ! -f "$HERE/out/nat-modules/nf_nat.ko" ] && [ -d /opt/ros-port/malta-src ]; then

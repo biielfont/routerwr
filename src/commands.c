@@ -2,8 +2,10 @@
 #include "cli_internal.h"
 #include "cli.h"
 #include "board.h"
+#include "license.h"
 #include "net.h"
 #include "services.h"
+#include "update.h"
 #include "util.h"
 
 #include <arpa/inet.h>
@@ -775,6 +777,9 @@ void print_resource(void)
     printf("version: %s\n", RW_VERSION);
     printf("build-time: %s\n", RW_BUILD_DATE);
     printf("factory-software: %s\n", RW_VERSION);
+    printf("license: %s\n", g_license.status);
+    printf("license-level: %s\n", g_license.level[0] ? g_license.level : "-");
+    printf("software-id: %s\n", g_hwid);
     rw_fmt_bytes(freeb, mem, sizeof(mem));
     printf("free-memory: %s\n", mem);
     rw_fmt_bytes(total, mem, sizeof(mem));
@@ -790,6 +795,82 @@ void print_resource(void)
     printf("board-name: %s\n", g_board.model);
     printf("platform: %s\n", RW_NAME);
     printf("upgrade: https://github.com/biielfont/routerwr/releases\n");
+}
+
+static void print_date_or_never(int64_t when, char *out, size_t n)
+{
+    time_t t;
+    struct tm tmv;
+
+    if (when <= 0) {
+        rw_strlcpy(out, "never", n);
+        return;
+    }
+    t = (time_t)when;
+    if (localtime_r(&t, &tmv) != NULL)
+        strftime(out, n, "%Y-%m-%d", &tmv);
+    else
+        rw_strlcpy(out, "-", n);
+}
+
+void print_license(void)
+{
+    char issued[32], expires[32];
+
+    print_date_or_never(g_license.issued, issued, sizeof(issued));
+    print_date_or_never(g_license.expires, expires, sizeof(expires));
+    printf("status: %s\n", g_license.status);
+    printf("software-id: %s\n", g_hwid);
+    printf("license-id: %s\n", g_license.id[0] ? g_license.id : "-");
+    printf("holder: %s\n", g_license.holder[0] ? g_license.holder : "-");
+    printf("level: %s\n", g_license.level[0] ? g_license.level : "-");
+    printf("features: %s\n",
+           g_license.features[0] ? g_license.features : "-");
+    printf("licensed-hardware: %s\n", g_license.hw[0] ? g_license.hw : "-");
+    printf("issued: %s\n", g_license.issued > 0 ? issued : "-");
+    printf("expires: %s\n", expires);
+    if (g_license.error[0] != '\0')
+        printf("error: %s\n", g_license.error);
+    if (g_print_detail)
+        printf("key: %s\n", g_license.key[0] ? g_license.key : "-");
+}
+
+void print_update(void)
+{
+    char status[64];
+
+    update_status_text(status, sizeof(status));
+    printf("channel: stable\n");
+    printf("installed-version: %s\n", RW_VERSION);
+    printf("latest-version: %s\n",
+           g_update.latest[0] ? g_update.latest : "-");
+    printf("status: %s\n", status);
+    printf("upgradable: %s\n", g_update.available ? "yes" : "no");
+    printf("staged-update: %s\n", g_update.staged ? "yes" : "no");
+    if (g_update.error[0] != '\0')
+        printf("error: %s\n", g_update.error);
+    if (g_update.staged) {
+        printf("staged-version: %s\n", g_update.staged_version);
+        if (g_print_detail) {
+            printf("staged-file: %s\n", g_update.staged_file);
+            printf("staged-sha256: %s\n", g_update.staged_sha256);
+            printf("staged-status: %s\n", g_update.staged_status);
+        }
+    }
+    if (g_print_detail) {
+        printf("last-check: %s\n", g_update.last_check_str[0] ?
+               g_update.last_check_str : "never");
+        printf("release-url: %s\n", g_update.release_url[0] ?
+               g_update.release_url : "-");
+        printf("download-url: %s\n", g_update.binary_url[0] ?
+               g_update.binary_url : "-");
+        printf("sha256-url: %s\n", g_update.sha256_url[0] ?
+               g_update.sha256_url : "-");
+        printf("update-feature: %s\n",
+               license_update_allowed() ? "yes" : "no");
+        if (g_update.notes[0] != '\0')
+            printf("notes:\n%s\n", g_update.notes);
+    }
 }
 
 static void print_identity(void)
@@ -1200,6 +1281,13 @@ int cmd_print(Menu *m, Args *a)
         return 0;
     case M_SYSTEM_BACKUP:
         printf("backup commands: save name=<name>  load name=<name>\n");
+        return 0;
+    case M_SYSTEM_LICENSE:
+        print_license();
+        return 0;
+    case M_SYSTEM_PACKAGE:
+    case M_SYSTEM_PACKAGE_UPDATE:
+        print_update();
         return 0;
     case M_USER:
         print_user_table();
@@ -1922,7 +2010,7 @@ static int set_ipv6_addresses(Args *a)
 {
     int nums[128];
     int n = parse_item_numbers(a, nums, 128);
-    int i, j;
+    int j;
     if (n <= 0) {
         cli_fail("no item specified");
         return -1;
@@ -3660,9 +3748,18 @@ int cmd_move(Menu *m, Args *a)
 int cmd_remove(Menu *m, Args *a)
 {
     int nums[128];
-    int n = parse_item_numbers(a, nums, 128);
+    int n;
     int i;
 
+    if (m->id == M_SYSTEM_LICENSE) {
+        if (license_remove() != 0) {
+            cli_fail("cannot remove license");
+            return -1;
+        }
+        printf("license removed\n");
+        return 0;
+    }
+    n = parse_item_numbers(a, nums, 128);
     if (n <= 0) {
         cli_fail("no item specified");
         return -1;
@@ -4264,7 +4361,36 @@ int cmd_import(Menu *m, Args *a)
     int errors = 0;
     int count = 0;
 
-    (void)m;
+    if (m->id == M_SYSTEM_LICENSE) {
+        const char *key = arg_get(a, "key");
+        const char *name = arg_get(a, "file-name");
+        char buf[RW_LICENSE_MAX];
+        char err[160];
+
+        if (name == NULL || name[0] == '\0')
+            name = file;
+        if (key != NULL && key[0] != '\0') {
+            rw_strlcpy(buf, key, sizeof(buf));
+        } else if (name != NULL && name[0] != '\0') {
+            if (rw_read_file(name, buf, sizeof(buf)) < 0) {
+                cli_fail("cannot open %s: %s", name, strerror(errno));
+                return -1;
+            }
+        } else if (a->npos > 0) {
+            rw_strlcpy(buf, a->pos[0], sizeof(buf));
+        } else {
+            cli_fail("key or file is required");
+            return -1;
+        }
+        if (license_install(buf, err, sizeof(err)) != 0) {
+            cli_fail("%s", err);
+            return -1;
+        }
+        if (!g_cli_replaying)
+            printf("imported license: id=%s level=%s features=%s\n",
+                   g_license.id, g_license.level, g_license.features);
+        return 0;
+    }
     if (file == NULL || file[0] == '\0') {
         cli_fail("file is required");
         return -1;
@@ -4324,6 +4450,35 @@ int cmd_log_action(Menu *m, const char *cmd, Args *a)
         return 0;
     }
     cli_fail("unknown log command");
+    return -1;
+}
+
+int cmd_update_action(Menu *m, const char *cmd, Args *a)
+{
+    char err[192];
+
+    (void)a;
+    if (m->id != M_SYSTEM_PACKAGE_UPDATE) {
+        cli_fail("%s is only available in /system package update", cmd);
+        return -1;
+    }
+    if (!strcmp(cmd, "check-for-updates")) {
+        if (update_check(err, sizeof(err)) != 0) {
+            cli_fail("%s", err);
+            return -1;
+        }
+        print_update();
+        return 0;
+    }
+    if (!strcmp(cmd, "install")) {
+        if (update_install(err, sizeof(err)) != 0) {
+            cli_fail("%s", err);
+            return -1;
+        }
+        print_update();
+        return 0;
+    }
+    cli_fail("unknown package command");
     return -1;
 }
 
