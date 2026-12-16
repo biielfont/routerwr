@@ -789,6 +789,7 @@ void print_resource(void)
     printf("architecture-name: %s\n", arch);
     printf("board-name: %s\n", g_board.model);
     printf("platform: %s\n", RW_NAME);
+    printf("upgrade: https://github.com/biielfont/routerwr/releases\n");
 }
 
 static void print_identity(void)
