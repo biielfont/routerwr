@@ -24,8 +24,12 @@
   `XXXX-XXXX-XXXX-XXXX`, `--id` opcional (`RW-YYYYMMDD-XXXXXX`), `sign-file`,
   `verify-file`, `mkhdr --kind update`. Clave privada de updates offline:
   `keys/update-signing-key.json` (no versionada); el workflow la toma del secret
-  `RW_UPDATE_SIGNING_KEY`, firma `dist/SHA256SUMS` en `dist/SHA256SUMS.sig` y el
-  job de release falla si falta la firma. Probado: host 111 PASS, QEMU 239 PASS
+  `RW_UPDATE_SIGNING_KEY` (ya configurado en el repo), firma `dist/SHA256SUMS`
+  en `dist/SHA256SUMS.sig` y el job de release falla si falta la firma. Los
+  jobs usan `runs-on: ubuntu-24.04` porque en Ubuntu 26.04 no hay
+  `gcc-mips-linux-gnu`/`libc6-dev-mips-cross`. Release `v0.13.0` publicado y
+  verificado (firma válida con la clave de updates de producción, checksums
+  OK, sin material de test en los binarios). Probado: host 111 PASS, QEMU 239 PASS
   (`out/demo-v13-security.log`), release simulado en copia limpia (0 warnings,
   sin marcador ni overrides, clave de test rechazada, clave de producción
   aceptada).

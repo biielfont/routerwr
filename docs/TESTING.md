@@ -83,6 +83,30 @@ python3 tests/test_host.py     # 111 PASS
   signature`; licencia firmada con `keys/signing-key.json` → importada
   (`RW-PROD-CHECK`, `pro`, `update,multiwan`).
 
+**GitHub Actions y release v0.13.0 publicado**
+
+- El primer run de CI falló en `Install dependencies`: `ubuntu-latest` ya
+  apunta a Ubuntu 26.04 ("resolute") y allí no existen `gcc-mips-linux-gnu` ni
+  `libc6-dev-mips-cross` (`E: Unable to locate package`). Se fijó
+  `runs-on: ubuntu-24.04` en los dos jobs.
+- Se creó el secret `RW_UPDATE_SIGNING_KEY` en el repo con el contenido de
+  `keys/update-signing-key.json` (cifrado con la clave pública de secrets de
+  GitHub; la clave privada sigue sin versionarse).
+- Run de `main` (`62c6155`, id 50035069784): `build` success. Artifact
+  descargado y revisado: `routerwr-mips` 1 369 244 bytes, `routerwr-x86_64`
+  527 616 bytes; `RW_TEST_KEY_ENABLED`, `test-1`, `ROUTERWR_HWID` y
+  `ROUTERWR_ROOT` ausentes en ambos (el `.sig` no estaba porque el secret se
+  creó con el run ya iniciado).
+- Run del tag `v0.13.0` (id 50035386094): `build` y `release` success. Release
+  `v0.13.0` publicado (no draft, no prerelease) con notas generadas de
+  `CHANGELOG.md` y assets `routerwr-mips`, `routerwr-x86_64`, `SHA256SUMS` y
+  `SHA256SUMS.sig` (513 bytes = 512 hex + salto de línea).
+- Assets descargados del release y comprobados: SHA-256 de ambos binarios
+  coincide con `SHA256SUMS`; `tools/license.py verify-file` con
+  `keys/update-signing-key.json` → `signature valid`; con
+  `tests/keys/update-test-key.json` → `error: invalid file signature`;
+  marcador y overrides de test ausentes en los dos binarios publicados.
+
 **Pruebas QEMU (`scripts/qemu-demo.py`) — 239 PASS, 0 FAIL**
 
 ```bash
