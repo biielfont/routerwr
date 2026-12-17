@@ -99,7 +99,14 @@ python3 scripts/qemu-demo.py            # 252 PASS
   `RW-LAB-EXP-04`; `print detail` de update sigue diciendo `updates: free`.
 - `remove` → vuelve a `status: missing`, `access: trial`.
 - Estado final del router en vivo: **sin licencia** (trial de 24 h activo),
-  `software-id: 4722a11205d01502`; el QEMU en vivo sigue arrancado para la web.
+  `software-id: 4722a11205d01502`, versión servida `0.14.0`; el QEMU en vivo
+  sigue arrancado para la web (`http://192.168.31.187` → 200 vía relay).
+- Release `v0.14.0`: push de `main` (`d7effae`) + tag; runs
+  `50072880817` (tag) y `50072869306` (main) en `success`. Assets por API:
+  `routerwr-mips` (1 370 072 B, sha256 `c0297712…96b4`),
+  `routerwr-x86_64` (539 904 B, sha256 `264f64cb…6279`), `SHA256SUMS`
+  coinciden con los hashes calculados; `SHA256SUMS.sig` (512 hex) valida con
+  la clave pública de `keys/update-signing-key.json`.
 - Pendiente: verificación visual en navegador de la UI nueva (Chrome de la
   sesión sin debugging remoto; se validó el HTML/JS servido y `node --check`).
 

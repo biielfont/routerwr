@@ -35,6 +35,11 @@
   clave de producción para `4722a11205d01502`): 21 PASS por `/api/exec` y
   `/api/state` (ver `docs/TESTING.md`). Pendiente verificación visual en
   navegador de la UI nueva. Router en vivo dejado **sin licencia** (trial).
+  Release `v0.14.0` publicado desde el tag (commit `d7effae`, run
+  `50072880817` y `50072869306` en `success`): assets `routerwr-mips`,
+  `routerwr-x86_64`, `SHA256SUMS` y `SHA256SUMS.sig` verificados (hash de cada
+  binario coincide con el manifiesto y la firma valida con
+  `keys/update-signing-key.json`).
 - **v0.13.5 — Sin comodín `hw=any`**: `license_verify_text()` exige 16 hex en
   `hw` (cualquier otro valor es `malformed`) y `hw_ok` compara exactamente con
   `g_hwid`; `tools/license.py` ya no genera ni acepta `any`. Probado: host 129
