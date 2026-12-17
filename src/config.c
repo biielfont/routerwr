@@ -1263,7 +1263,10 @@ int config_apply_routes(void)
         a++;
     }
 
-    /* Add missing routes with CREATE|REPLACE. */
+    /* Add/refresh wanted routes with CREATE|REPLACE. The kernel drops routes
+     * whose gateway sits in a subnet when that address is removed, so the
+     * applied-route cache cannot be trusted to mean "still present": always
+     * (re-)issue the request for every wanted route (REPLACE is idempotent). */
     for (w = 0; w < nwant; w++) {
         int found = 0;
         char err[128];
@@ -1274,12 +1277,10 @@ int config_apply_routes(void)
                 break;
             }
         }
-        if (found)
-            continue;
         if (net_route_add(want[w].key.dst, want[w].key.gw,
                           want[w].key.oif, want[w].key.metric,
                           want[w].key.blackhole, err, sizeof(err)) == 0) {
-            if (g_route_applied_n < RW_MAX_ROUTE)
+            if (!found && g_route_applied_n < RW_MAX_ROUTE)
                 g_route_applied[g_route_applied_n++] = want[w].key;
         } else {
             rw_log(2, "route", "cannot add route %s via %s: %s",

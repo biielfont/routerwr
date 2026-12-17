@@ -5,6 +5,17 @@
 
 ## Estado
 
+- **v0.13.1 — Cliente DHCP en WAN y rutas re-aplicadas**: `config_apply_routes()`
+  (`src/config.c`) emite siempre `net_route_add` (`CREATE|REPLACE`) para cada
+  ruta deseada en vez de fiarse de la caché `g_route_applied`; así se recuperan
+  las rutas que el kernel borra cuando desaparece la dirección de la subred
+  (renovación del lease DHCP o borrado de una IP estática). `qemu-web-live.py`:
+  `ether1` usa `/ip dhcp-client add interface=ether1` sobre la NIC user-mode de
+  QEMU (internet por la conexión del host) y MACs `pcnet` fijas
+  (`52:54:00:12:34:01/02`) para que el `software-id` sea estable. Probado: host
+  111 PASS, `qemu-net-demo.py` 57 PASS, QEMU en vivo con `bound`, ping a 8.8.8.8
+  y 1.1.1.1, licencia `RW-LAB-0001` válida y web HTTP 200 en
+  `http://127.0.0.1:18080/login` (`localhost` puede resolver a IPv6 y colgarse).
 - **v0.13 — Endurecimiento de licencias y actualizaciones**: verificación RSA
   movida a `src/rsa.c`/`src/rsa.h` (compartida por licencia y update). El
   manifiesto de update viaja firmado (`SHA256SUMS` + `SHA256SUMS.sig`, 512 hex,
@@ -138,6 +149,7 @@ sh scripts/build.sh          # host + MIPS + initramfs router y cliente
 sh scripts/qemu-run.sh       # consola interactiva
 python3 scripts/qemu-demo.py # 239 PASS, incluye licencia/update firmado, web, TAP, multi-WAN y fallback
 python3 tests/test_host.py   # 111 PASS, licencias, update firmado, revocación y reloj en host
+python3 scripts/qemu-net-demo.py # 57 PASS, DHCP cliente/servidor, DNS y export en QEMU
 python3 scripts/qemu-web-live.py # QEMU con web en 127.0.0.1:18080 para navegador
 python3 scripts/qemu-web-live.py --stop
 ```

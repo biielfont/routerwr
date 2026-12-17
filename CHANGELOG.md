@@ -1,5 +1,17 @@
 # RouterWR Changelog
 
+## RouterWR 0.13.1 build (2026-12-17)
+
+RouterWR 0.13.1 build
+
+Architectures: mipsbe (static), x86_64.
+Workflow run: https://github.com/biielfont/routerwr/actions
+
+What's new in 0.13.1 (2026-12-17):
+
+*) route - config_apply_routes() re-applies every wanted route with CREATE|REPLACE instead of trusting the applied-route cache; routes that the kernel dropped when an address disappeared (for example a DHCP client address renewal or removing a static address) are restored;
+*) lab - scripts/qemu-web-live.py configures ether1 as a DHCP client on the QEMU user-mode NIC (internet through the host connection) and pins NIC MACs so the software-id is stable across restarts;
+
 ## RouterWR 0.13.0 build (2026-12-17)
 
 RouterWR 0.13.0 build

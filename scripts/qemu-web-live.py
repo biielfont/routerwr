@@ -29,8 +29,9 @@ LOG = os.path.join(OUT, "web-live-console.log")
 
 SETUP = [
     "/system identity set name=RouterWR-Lab",
-    "/ip address add address=10.0.2.15/24 interface=ether1",
-    "/ip route add dst-address=0.0.0.0/0 gateway=10.0.2.2 interface=ether1 distance=1 check-gateway=ping comment=WAN1",
+    # WAN: the QEMU user-mode NIC (SLIRP) provides DHCP and exits through the
+    # host's real network connection, so ether1 gets internet like a cable.
+    "/ip dhcp-client add interface=ether1",
     "/ip route add dst-address=198.51.100.0/24 gateway=10.0.2.2 interface=ether1 distance=5 check-gateway=ping comment=Lab",
     "/ip route add dst-address=203.0.113.0/24 blackhole=yes distance=10 comment=Blackhole",
     "/ip route add dst-address=192.0.2.0/24 gateway=10.0.2.2 interface=ether1 distance=20 comment=Backup disabled=yes",
@@ -137,9 +138,11 @@ def start(web_port, serial_port):
             QEMU, "-M", "malta", "-cpu", "24Kf", "-m", "256M",
             "-kernel", KERNEL, "-initrd", INITRD,
             "-append", "console=ttyS0 panic=1",
+            # Fixed MACs keep the router's software-id (hardware-id) stable
+            # across restarts of this lab VM.
             "-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:80" % web_port,
-            "-device", "pcnet,netdev=n0",
-            "-netdev", "user,id=n1", "-device", "pcnet,netdev=n1",
+            "-device", "pcnet,netdev=n0,mac=52:54:00:12:34:01",
+            "-netdev", "user,id=n1", "-device", "pcnet,netdev=n1,mac=52:54:00:12:34:02",
             "-serial", "tcp:127.0.0.1:%d,server=on,wait=off" % serial_port,
             "-display", "none", "-monitor", "none",
             "-pidfile", PIDFILE,

@@ -1,5 +1,63 @@
 # Registro de pruebas
 
+## 2026-12-17 — v0.13.1: cliente DHCP en WAN y re-aplicación de rutas
+
+**Caso real encontrado**
+
+- En el QEMU en vivo (`scripts/qemu-web-live.py`), al pasar `ether1` de IP
+  estática a cliente DHCP se hizo `remove` de la IP estática mientras la ruta
+  por defecto estática seguía aplicada. El kernel borra las rutas cuyo gateway
+  está en la subred cuando desaparece la dirección; RouterWR no re-aplicó la
+  ruta dinámica del DHCP porque `g_route_applied` aún tenía la misma clave
+  (`0.0.0.0/0`, gateway `10.0.2.2`, `eth0`, métrica 1) y la consideraba
+  aplicada. `ping 8.8.8.8` daba `Network is unreachable` aunque
+  `/ip route print` mostrara la ruta dinámica activa. El mismo fallo afectaría
+  a la renovación del lease (el cliente DHCP borra y re-añade su dirección).
+  Tras `disable`/`enable` del cliente DHCP (que limpia la caché) la ruta se
+  re-aplicó y el ping volvió a funcionar.
+
+**Arreglo**
+
+- `config_apply_routes()` (`src/config.c`) emite siempre `net_route_add`
+  (`CREATE|REPLACE`, idempotente) para cada ruta deseada y solo usa
+  `g_route_applied` para saber qué debe borrar; así se recupera cualquier
+  deriva entre la caché y el kernel.
+- `scripts/qemu-web-live.py`: `ether1` se configura con
+  `/ip dhcp-client add interface=ether1` sobre la NIC user-mode de QEMU (sale a
+  internet por la conexión real del host) y las dos NICs `pcnet` llevan MAC
+  fijas (`52:54:00:12:34:01`, `52:54:00:12:34:02`) para que el `software-id`
+  no cambie entre arranques.
+
+**Compilación y pruebas**
+
+```bash
+sh scripts/build.sh            # host + MIPS + initramfs (0 warnings)
+python3 tests/test_host.py     # 111 PASS
+python3 scripts/qemu-net-demo.py  # 57 PASS, 0 FAIL (out/qemu-net-demo-v14.log)
+```
+
+- `qemu-net-demo.py` — 57 PASS: cliente DHCP del servidor y del router, lease
+  `10.0.2.15/24` vía `10.0.2.2`, DNS `10.0.2.3`, gateway ping, DNS forwarding y
+  caché, export; sin regresiones de rutas/import/export.
+
+**QEMU en vivo (`scripts/qemu-web-live.py`)**
+
+- Arranque limpio con el nuevo SETUP: `/ip dhcp-client print` → `bound`,
+  `10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`, 23h59m; `/ip address
+  print` muestra `D 10.0.2.15/24`; `/ip route print` muestra `AD 0.0.0.0/0 via
+  10.0.2.2`. `/ping address=8.8.8.8 count=3` → `received=3` (15–17 ms);
+  `/ping address=1.1.1.1 count=2` → `received=2`.
+- También comprobado antes del arreglo en la instancia ya arrancada:
+  `disable`/`enable` del cliente DHCP re-aplicó la ruta y el ping pasó de
+  `Network is unreachable` a `received=3`.
+- Dos reinicios seguidos con MACs fijas: `software-id: 4722a11205d01502` en
+  ambos; licencia de prueba `RW-LAB-0001` (`pro`, `update,multiwan`) firmada con
+  `tests/keys/test-key.json` para ese hwid → `status: valid`; `/system/resource
+  print` → `version: 0.13.1`, `license: valid`, `license-level: pro`.
+- `http://127.0.0.1:18080/login` desde Windows → HTTP 200 (5 580 bytes);
+  `http://localhost:18080` en este Windows resolvió a IPv6 y agotó el tiempo,
+  así que el enlace bueno es `127.0.0.1`.
+
 ## 2026-12-17 — v0.13: endurecimiento de licencias y actualizaciones
 
 **Entorno**
