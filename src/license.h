@@ -16,7 +16,7 @@ typedef struct {
     int hw_ok;
     int expired;
     char status[32];    /* valid, missing, malformed, invalid-signature,
-                           hardware-mismatch, expired, revoked, unreadable */
+                           hardware-mismatch, expired, unreadable */
     char error[128];
     char id[64];
     char holder[128];
@@ -36,6 +36,9 @@ extern char g_hwid[17];
 
 void license_init(void);
 void license_hwid(char *out, size_t n);
+/* Copy the current license state under the internal lock; use this in
+ * multithreaded readers instead of touching g_license directly. */
+void license_snapshot(rw_license *out);
 int license_load(void);
 int license_install(const char *text, char *err, size_t errn);
 int license_remove(void);
@@ -50,16 +53,6 @@ const char *license_effective_level(void);
 void license_display_features(char *out, size_t n);
 void license_enforce(void);
 void license_monitor_start(void);
-/* Append a license id to the persistent revocation list (called only for
- * entries from a signed update manifest or a signed revocation token).
- * Returns 1 if added, 0 if already present/invalid and -1 on write error. */
-int license_add_revoked(const char *id);
-/* Revoke every license issued at or before the given unix time. Returns 1 if
- * the cutoff was raised, 0 if not newer, -1 on write error. */
-int license_add_revoked_before(int64_t when);
-/* Apply an offline signed revocation token: RW-REV1.<b64 payload>.<b64 sig>,
- * payload "v=1;before=<unix>" and/or "id=<license-id>". Returns 0 on ok. */
-int license_apply_revocation(const char *text, char *err, size_t errn);
 const char *license_path(void);
 
 #endif

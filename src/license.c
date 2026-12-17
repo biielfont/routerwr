@@ -11,9 +11,6 @@
  * firewall and NAT) and pro (adds bridge, VLAN and multi-WAN). Updates are
  * free for everyone and are never gated by a license. With no valid license
  * the router runs in a 24-hour full-featured trial and is locked afterwards.
- * Offline revocation: signed tokens (RW-REV1....) and "revoke"/"revoke-before"
- * lines in the signed update manifest invalidate ids or every license issued
- * before a cutoff.
  */
 #define _GNU_SOURCE
 #include "license.h"
@@ -41,6 +38,19 @@
 
 rw_license g_license;
 char g_hwid[17];
+/* g_license is reloaded by the monitor thread every 2 s and read by the CLI
+ * and web threads. Reloads verify into a local struct and swap it under this
+ * mutex, so readers never observe a half-verified license (empty access). */
+static pthread_mutex_t g_license_mu = PTHREAD_MUTEX_INITIALIZER;
+
+void license_snapshot(rw_license *out)
+{
+    if (out == NULL)
+        return;
+    pthread_mutex_lock(&g_license_mu);
+    *out = g_license;
+    pthread_mutex_unlock(&g_license_mu);
+}
 
 /* ------------------------------------------------------------------ */
 /* Hardware id                                                         */
@@ -505,116 +515,6 @@ static int64_t license_trial_start(void)
     return v;
 }
 
-/* Revocation list: one license id per line, only ever appended from a signed
- * update manifest (see update.c). */
-static int license_is_revoked(const char *id)
-{
-    char path[512], line[128];
-    FILE *f;
-
-    if (id == NULL || id[0] == '\0')
-        return 0;
-    license_aux_path("routerwr.revoked", path, sizeof(path));
-    f = fopen(path, "r");
-    if (f == NULL)
-        return 0;
-    while (fgets(line, sizeof(line), f) != NULL) {
-        char *nl = strpbrk(line, "\r\n");
-
-        if (nl != NULL)
-            *nl = '\0';
-        if (strcmp(line, id) == 0) {
-            fclose(f);
-            return 1;
-        }
-    }
-    fclose(f);
-    return 0;
-}
-
-int license_add_revoked(const char *id)
-{
-    char path[512], buf[4096];
-    size_t used, i, len;
-    FILE *f;
-
-    if (id == NULL)
-        return 0;
-    len = strlen(id);
-    if (len == 0 || len > 48)
-        return 0;
-    for (i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)id[i];
-
-        if (c < 33 || c > 126 || c == ';' || c == '=')
-            return 0;
-    }
-    if (license_is_revoked(id))
-        return 0;
-    license_aux_path("routerwr.revoked", path, sizeof(path));
-    buf[0] = '\0';
-    f = fopen(path, "r");
-    if (f != NULL) {
-        used = fread(buf, 1, sizeof(buf) - 1, f);
-        buf[used] = '\0';
-        fclose(f);
-    }
-    used = strlen(buf);
-    if (used > 0 && buf[used - 1] != '\n') {
-        if (used + 2 >= sizeof(buf))
-            return -1;
-        buf[used++] = '\n';
-        buf[used] = '\0';
-    }
-    if (used + len + 2 >= sizeof(buf))
-        return -1;
-    memcpy(buf + used, id, len);
-    used += len;
-    buf[used++] = '\n';
-    buf[used] = '\0';
-    if (rw_write_file_atomic(path, buf) != 0)
-        return -1;
-    if (g_license.present && g_license.id[0] != '\0' &&
-        strcmp(g_license.id, id) == 0)
-        license_load();
-    rw_log(1, "license", "license %s revoked", id);
-    return 1;
-}
-
-static int64_t license_revoked_before_read(void)
-{
-    char path[512], buf[32];
-    int64_t v;
-
-    license_aux_path("routerwr.revoked-before", path, sizeof(path));
-    if (rw_read_file(path, buf, sizeof(buf)) <= 0)
-        return 0;
-    rw_trim(buf);
-    if (parse_i64(buf, &v) != 0 || v <= 0)
-        return 0;
-    return v;
-}
-
-int license_add_revoked_before(int64_t when)
-{
-    char path[512], buf[32];
-    int64_t cur;
-
-    if (when <= 0)
-        return 0;
-    cur = license_revoked_before_read();
-    if (when <= cur)
-        return 0;
-    license_aux_path("routerwr.revoked-before", path, sizeof(path));
-    snprintf(buf, sizeof(buf), "%lld\n", (long long)when);
-    if (rw_write_file_atomic(path, buf) != 0)
-        return -1;
-    license_load();
-    rw_log(1, "license",
-           "all licenses issued at or before %lld are revoked", (long long)when);
-    return 1;
-}
-
 static void license_reset(rw_license *l, const char *status, const char *error)
 {
     memset(l, 0, sizeof(*l));
@@ -791,16 +691,6 @@ static int license_verify_text(const char *text, rw_license *out)
     rw_strlcpy(out->hw, fields[3], sizeof(out->hw));
     rw_strlcpy(out->level, fields[4], sizeof(out->level));
     rw_strlcpy(out->features, eff, sizeof(out->features));
-    if (license_is_revoked(out->id) ||
-        (license_revoked_before_read() > 0 &&
-         out->issued <= license_revoked_before_read())) {
-        rw_strlcpy(out->status, "revoked", sizeof(out->status));
-        rw_strlcpy(out->error, "license has been revoked",
-                   sizeof(out->error));
-        memset(out->features, 0, sizeof(out->features));
-        out->level[0] = '\0';
-        return -1;
-    }
     if (!out->hw_ok) {
         rw_strlcpy(out->status, "hardware-mismatch", sizeof(out->status));
         snprintf(out->error, sizeof(out->error),
@@ -848,17 +738,17 @@ const char *license_path(void)
 
 /* Derive the effective access state ("licensed", "trial" or "locked") from
  * the verified license and the persisted first-boot trial time. */
-static void license_update_access(void)
+static void license_update_access(rw_license *l)
 {
-    g_license.trial_start = license_trial_start();
-    g_license.trial_end = g_license.trial_start + (int64_t)RW_TRIAL_SECONDS;
-    if (g_license.valid) {
-        rw_strlcpy(g_license.access, "licensed", sizeof(g_license.access));
-    } else if (g_license.trial_start > 0 &&
-               license_effective_now() < g_license.trial_end) {
-        rw_strlcpy(g_license.access, "trial", sizeof(g_license.access));
+    l->trial_start = license_trial_start();
+    l->trial_end = l->trial_start + (int64_t)RW_TRIAL_SECONDS;
+    if (l->valid) {
+        rw_strlcpy(l->access, "licensed", sizeof(l->access));
+    } else if (l->trial_start > 0 &&
+               license_effective_now() < l->trial_end) {
+        rw_strlcpy(l->access, "trial", sizeof(l->access));
     } else {
-        rw_strlcpy(g_license.access, "locked", sizeof(g_license.access));
+        rw_strlcpy(l->access, "locked", sizeof(l->access));
     }
 }
 
@@ -866,23 +756,23 @@ int license_load(void)
 {
     char path[512];
     char buf[RW_LICENSE_MAX];
+    rw_license tmp;
     int n;
 
     rw_strlcpy(path, license_path(), sizeof(path));
     n = rw_read_file(path, buf, sizeof(buf));
     if (n < 0) {
-        license_reset(&g_license, "missing", "");
-        license_update_access();
-        return 0;
+        license_reset(&tmp, "missing", "");
+    } else if (strlen(buf) >= RW_LICENSE_MAX - 1) {
+        license_reset(&tmp, "unreadable", "license file is too large");
+        tmp.present = 1;
+    } else {
+        license_verify_text(buf, &tmp);
     }
-    if (strlen(buf) >= RW_LICENSE_MAX - 1) {
-        license_reset(&g_license, "unreadable", "license file is too large");
-        g_license.present = 1;
-        license_update_access();
-        return 0;
-    }
-    license_verify_text(buf, &g_license);
-    license_update_access();
+    license_update_access(&tmp);
+    pthread_mutex_lock(&g_license_mu);
+    g_license = tmp;
+    pthread_mutex_unlock(&g_license_mu);
     return 0;
 }
 
@@ -922,71 +812,99 @@ int license_install(const char *text, char *err, size_t errn)
         snprintf(err, errn, "cannot save license: %s", strerror(errno));
         return -1;
     }
+    license_update_access(&tmp);
+    pthread_mutex_lock(&g_license_mu);
     g_license = tmp;
-    license_update_access();
+    pthread_mutex_unlock(&g_license_mu);
     license_enforce();
     rw_log(0, "license", "license imported: id=%s level=%s holder=%s",
-           g_license.id, g_license.level, g_license.holder);
+           tmp.id, tmp.level, tmp.holder);
     return 0;
 }
 
 int license_remove(void)
 {
     const char *path = license_path();
+    rw_license tmp;
 
     if (unlink(path) != 0 && errno != ENOENT) {
         rw_log(2, "license", "cannot remove license: %s", strerror(errno));
         return -1;
     }
-    license_reset(&g_license, "missing", "");
-    license_update_access();
+    license_reset(&tmp, "missing", "");
+    license_update_access(&tmp);
+    pthread_mutex_lock(&g_license_mu);
+    g_license = tmp;
+    pthread_mutex_unlock(&g_license_mu);
     license_enforce();
-    rw_log(1, "license", "license removed (access: %s)", g_license.access);
+    rw_log(1, "license", "license removed (access: %s)", tmp.access);
     return 0;
+}
+
+static int license_is_locked(const rw_license *l)
+{
+    return strcmp(l->access, "locked") == 0;
 }
 
 int license_locked(void)
 {
-    return strcmp(g_license.access, "locked") == 0;
+    rw_license snap;
+
+    license_snapshot(&snap);
+    return license_is_locked(&snap);
 }
 
 int license_trial(void)
 {
-    return strcmp(g_license.access, "trial") == 0;
+    rw_license snap;
+
+    license_snapshot(&snap);
+    return strcmp(snap.access, "trial") == 0;
 }
 
 const char *license_effective_level(void)
 {
-    if (license_locked())
+    static _Thread_local char level[16];
+    rw_license snap;
+
+    license_snapshot(&snap);
+    if (license_is_locked(&snap))
         return "locked";
     /* The 24h trial enables every feature, exactly like the pro level. */
-    if (license_trial())
+    if (!strcmp(snap.access, "trial"))
         return "pro";
-    if (g_license.valid)
-        return g_license.level;
+    if (snap.valid) {
+        rw_strlcpy(level, snap.level, sizeof(level));
+        return level;
+    }
     return "-";
 }
 
 int64_t license_trial_remaining(void)
 {
     int64_t now;
+    rw_license snap;
 
-    if (!license_trial())
+    license_snapshot(&snap);
+    if (strcmp(snap.access, "trial") != 0)
         return 0;
     now = license_effective_now();
-    return g_license.trial_end > now ? g_license.trial_end - now : 0;
+    return snap.trial_end > now ? snap.trial_end - now : 0;
 }
 
 void license_display_features(char *out, size_t n)
 {
+    rw_license snap;
+
     if (n == 0)
         return;
-    if (license_trial()) {
+    license_snapshot(&snap);
+    if (!strcmp(snap.access, "trial")) {
         rw_strlcpy(out,
                    "dhcp-server,dns-server,firewall,nat,bridge,vlan,multiwan",
                    n);
-    } else if (g_license.valid && !license_locked()) {
-        rw_strlcpy(out, g_license.features, n);
+    } else if (snap.valid && !license_is_locked(&snap)) {
+        rw_strlcpy(out, snap.features, n);
     } else {
         out[0] = '\0';
     }
@@ -994,20 +912,23 @@ void license_display_features(char *out, size_t n)
 
 int license_has_feature(const char *feature)
 {
+    rw_license snap;
+
     if (feature == NULL)
         return 0;
-    if (license_locked())
+    license_snapshot(&snap);
+    if (license_is_locked(&snap))
         return 0;
-    if (license_trial())
+    if (!strcmp(snap.access, "trial"))
         return 1;
-    if (!g_license.valid)
+    if (!snap.valid)
         return 0;
-    return feature_list_has(g_license.features, feature);
+    return feature_list_has(snap.features, feature);
 }
 
 /* Apply the current access state to the running router: forwarding is turned
  * off while locked, and firewall/NAT/routes are re-applied when a feature is
- * gained or lost (trial expiry, license import/remove, expiry, revocation). */
+ * gained or lost (trial expiry, license import/remove, expiry). */
 void license_enforce(void)
 {
     static int prev_mask = -1;
@@ -1040,19 +961,21 @@ static void *license_monitor_thread(void *arg)
 {
     (void)arg;
     for (;;) {
-        rw_license before = g_license;
+        rw_license before, after;
 
+        license_snapshot(&before);
         license_load();
-        if (strcmp(before.access, g_license.access) != 0)
+        license_snapshot(&after);
+        if (strcmp(before.access, after.access) != 0)
             rw_log(1, "license", "license access changed: %s -> %s",
-                   before.access[0] ? before.access : "-", g_license.access);
-        if (strcmp(before.status, g_license.status) != 0)
+                   before.access[0] ? before.access : "-", after.access);
+        if (strcmp(before.status, after.status) != 0)
             rw_log(1, "license", "license status changed: %s -> %s",
-                   before.status[0] ? before.status : "-", g_license.status);
-        if (strcmp(before.level, g_license.level) != 0)
+                   before.status[0] ? before.status : "-", after.status);
+        if (strcmp(before.level, after.level) != 0)
             rw_log(0, "license", "license level changed: %s -> %s",
                    before.level[0] ? before.level : "-",
-                   g_license.level[0] ? g_license.level : "-");
+                   after.level[0] ? after.level : "-");
         license_enforce();
         sleep(2);
     }
@@ -1065,112 +988,4 @@ void license_monitor_start(void)
 
     if (pthread_create(&t, NULL, license_monitor_thread, NULL) == 0)
         pthread_detach(t);
-}
-
-/* Apply a signed offline revocation token:
- *   RW-REV1.<b64url(payload)>.<b64url(RSA-2048 PKCS#1 v1.5 SHA-256)>
- * payload "v=1;before=<unix>" (revoke every license issued at or before that
- * time) and/or "v=1;id=<license-id>". Signed with the license signing key. */
-int license_apply_revocation(const char *text, char *err, size_t errn)
-{
-    char clean[RW_LICENSE_MAX];
-    char payload[RW_LICENSE_MAX];
-    unsigned char sig[512];
-    size_t used = 0, payload_len = 0, sig_len = 0;
-    char *dot1, *dot2, *save = NULL, *tok;
-    int have_v = 0, have_before = 0, have_id = 0;
-    int64_t before = 0;
-    char id[64] = "";
-    size_t i;
-
-    if (text == NULL) {
-        snprintf(err, errn, "revocation token is required");
-        return -1;
-    }
-    for (i = 0; text[i] != '\0'; i++) {
-        if (!isspace((unsigned char)text[i])) {
-            if (used + 1 >= sizeof(clean)) {
-                snprintf(err, errn, "revocation token is too long");
-                return -1;
-            }
-            clean[used++] = text[i];
-        }
-    }
-    clean[used] = '\0';
-    if (strncmp(clean, "RW-REV1.", 8) != 0) {
-        snprintf(err, errn, "invalid revocation format");
-        return -1;
-    }
-    rw_strlcpy(payload, clean + 8, sizeof(payload));
-    dot1 = strchr(payload, '.');
-    dot2 = dot1 != NULL ? strchr(dot1 + 1, '.') : NULL;
-    if (dot1 == NULL || dot1[1] == '\0' || dot2 != NULL) {
-        snprintf(err, errn, "invalid revocation format");
-        return -1;
-    }
-    *dot1 = '\0';
-    if (b64url_decode(dot1 + 1, strlen(dot1 + 1), sig, sizeof(sig),
-                      &sig_len) != 0 || sig_len == 0 ||
-        b64url_decode(payload, strlen(payload), (unsigned char *)payload,
-                      sizeof(payload), &payload_len) != 0) {
-        snprintf(err, errn, "invalid revocation encoding");
-        return -1;
-    }
-    payload[payload_len] = '\0';
-    for (i = 0; i < payload_len; i++) {
-        unsigned char c = (unsigned char)payload[i];
-
-        if (c < 32 || c > 126) {
-            snprintf(err, errn, "invalid revocation payload");
-            return -1;
-        }
-    }
-    if (!verify_signature((const unsigned char *)payload, payload_len, sig,
-                          sig_len)) {
-        rw_log(1, "license", "revocation token rejected: invalid signature");
-        snprintf(err, errn, "invalid revocation signature");
-        return -1;
-    }
-    for (tok = strtok_r(payload, ";", &save); tok != NULL;
-         tok = strtok_r(NULL, ";", &save)) {
-        char *eq = strchr(tok, '=');
-
-        if (eq == NULL || eq == tok)
-            goto bad_payload;
-        *eq = '\0';
-        if (!strcmp(tok, "v")) {
-            if (strcmp(eq + 1, "1") != 0)
-                goto bad_payload;
-            have_v = 1;
-        } else if (!strcmp(tok, "before")) {
-            if (parse_i64(eq + 1, &before) != 0 || before <= 0)
-                goto bad_payload;
-            have_before = 1;
-        } else if (!strcmp(tok, "id")) {
-            if (have_id || !valid_text_field(eq + 1, 48))
-                goto bad_payload;
-            rw_strlcpy(id, eq + 1, sizeof(id));
-            have_id = 1;
-        } else {
-            goto bad_payload;
-        }
-    }
-    if (!have_v || (!have_before && !have_id)) {
-bad_payload:
-        snprintf(err, errn, "invalid revocation payload");
-        return -1;
-    }
-    if (have_before && license_add_revoked_before(before) < 0) {
-        snprintf(err, errn, "cannot save revocation: %s", strerror(errno));
-        return -1;
-    }
-    if (have_id && license_add_revoked(id) < 0) {
-        snprintf(err, errn, "cannot save revocation: %s", strerror(errno));
-        return -1;
-    }
-    license_load();
-    license_enforce();
-    rw_log(1, "license", "revocation token applied (before=%lld%s%s)",
-           (long long)before, have_id ? " id=" : "", have_id ? id : "");
-    return 0;
 }

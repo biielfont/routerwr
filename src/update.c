@@ -8,9 +8,7 @@
  *
  * SHA256SUMS is trusted only after its RSA-2048 signature verifies against
  * the update public key embedded in the binary; TLS is not relied upon.
- * Signed "revoke <license-id>" and "revoke-before <unix>" lines in the
- * manifest are applied to the persistent revocation list. Updates are free
- * for everyone: installing is never gated by a license.
+ * Updates are free for everyone: installing is never gated by a license.
  */
 #define _GNU_SOURCE
 #include "update.h"
@@ -674,7 +672,7 @@ static int parse_sums(const char *text, const char *asset, char out[65])
 }
 
 /* ------------------------------------------------------------------ */
-/* Manifest signature and revocations                                  */
+/* Manifest signature                                                  */
 /* ------------------------------------------------------------------ */
 
 typedef struct {
@@ -726,124 +724,6 @@ static int verify_manifest(const char *sums, size_t sums_len,
             return 1;
     }
     return 0;
-}
-
-/* Apply "revoke <license-id>" and "revoke-before <unix>" lines from an
- * already-verified manifest, then re-verify the installed license. */
-static void apply_revocations(const char *sums)
-{
-    const char *p = sums;
-    int changed = 0;
-
-    while (p != NULL && *p != '\0') {
-        const char *eol = strchr(p, '\n');
-        size_t len = eol ? (size_t)(eol - p) : strlen(p);
-
-        while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' '))
-            len--;
-        if (len > 14 && strncmp(p, "revoke-before ", 14) == 0) {
-            char num[32];
-            size_t nlen = len - 14;
-            const char *s = p + 14;
-            int64_t when = 0;
-
-            while (nlen > 0 && *s == ' ') {
-                s++;
-                nlen--;
-            }
-            if (nlen > 0 && nlen < sizeof(num)) {
-                char *endp = NULL;
-                long long lv;
-
-                memcpy(num, s, nlen);
-                num[nlen] = '\0';
-                lv = strtoll(num, &endp, 10);
-                if (endp != num && *endp == '\0' && lv > 0) {
-                    when = (int64_t)lv;
-                    if (license_add_revoked_before(when) > 0) {
-                        rw_log(1, "update",
-                               "applied revoke-before %lld from signed manifest",
-                               (long long)when);
-                        changed = 1;
-                    }
-                } else {
-                    rw_log(1, "update",
-                           "ignoring invalid revoke-before in manifest");
-                }
-            }
-        } else if (len > 7 && strncmp(p, "revoke ", 7) == 0) {
-            char id[64];
-            size_t ilen = len - 7;
-            char *s = (char *)p + 7;
-
-            while (ilen > 0 && *s == ' ') {
-                s++;
-                ilen--;
-            }
-            if (ilen > 0 && ilen < sizeof(id)) {
-                memcpy(id, s, ilen);
-                id[ilen] = '\0';
-                if (license_add_revoked(id) > 0) {
-                    rw_log(1, "update",
-                           "applied license revocation %s from signed manifest",
-                           id);
-                    changed = 1;
-                }
-            }
-        }
-        if (eol == NULL)
-            break;
-        p = eol + 1;
-    }
-    if (changed) {
-        license_load();
-        license_enforce();
-    }
-}
-
-/* Fetch and verify SHA256SUMS/SHA256SUMS.sig to refresh the revocation list
- * during a check. Failures are logged and ignored: the check itself does not
- * depend on revocation data, and install verifies the manifest strictly. */
-static void refresh_revocations(const char *sumurl, const char *sigurl)
-{
-    char dir[384], sp[512], gp[512], err[192];
-    char *sums = NULL, *sig = NULL;
-    size_t sl = 0, gl = 0;
-
-    storage_dir("upgrade", dir, sizeof(dir));
-    if (rw_mkdir_p(dir, 0755) != 0)
-        return;
-    /* Separate scratch names so a check never overwrites the signed
-     * manifest kept for the staged update (verified at boot). */
-    snprintf(sp, sizeof(sp), "%s/check-sums", dir);
-    snprintf(gp, sizeof(gp), "%s/check-sums.sig", dir);
-    unlink(sp);
-    unlink(gp);
-    if (fetch(sumurl, sp, err, sizeof(err)) != 0) {
-        rw_log(1, "update", "revocation manifest unavailable: %s", err);
-        goto out;
-    }
-    if (fetch(sigurl, gp, err, sizeof(err)) != 0) {
-        rw_log(1, "update", "revocation signature unavailable: %s", err);
-        goto out;
-    }
-    sums = read_all(sp, 65536, &sl);
-    sig = read_all(gp, 4096, &gl);
-    if (sums == NULL || sig == NULL) {
-        rw_log(1, "update", "cannot read revocation manifest");
-        goto out;
-    }
-    if (!verify_manifest(sums, sl, sig)) {
-        rw_log(2, "update",
-               "ignoring revocation data: manifest signature is invalid");
-        goto out;
-    }
-    apply_revocations(sums);
-out:
-    free(sums);
-    free(sig);
-    unlink(sp);
-    unlink(gp);
 }
 
 /* ------------------------------------------------------------------ */
@@ -923,8 +803,6 @@ int update_check(char *err, size_t errn)
     check_state_write();
     rw_log(0, "update", "update check: current=%s latest=%s available=%s",
            RW_VERSION, latest, g_update.available ? "yes" : "no");
-    if (sumurl[0] != '\0' && sigurl[0] != '\0')
-        refresh_revocations(sumurl, sigurl);
     rc = 0;
 out:
     free(json);
@@ -1007,7 +885,6 @@ void update_boot_apply(void)
                g_update.staged_version);
         return;
     }
-    apply_revocations(sums);
     free(sums);
     free(sig);
     if (strcmp(wanted, g_update.staged_sha256) != 0) {
@@ -1124,9 +1001,6 @@ int update_install(char *err, size_t errn)
     free(sig);
     /* sums_path and sig_path are kept on storage: update_boot_apply()
      * verifies them again before replacing the running binary. */
-    /* A validly signed manifest can revoke licenses; apply that before
-     * downloading the new binary. */
-    apply_revocations(sums);
     if (parse_sums(sums, asset, wanted) != 0) {
         free(sums);
         snprintf(err, errn, "%s has no checksum for %s", RW_UPDATE_SUMS,

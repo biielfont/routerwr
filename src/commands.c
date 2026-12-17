@@ -777,8 +777,13 @@ void print_resource(void)
     printf("version: %s\n", RW_VERSION);
     printf("build-time: %s\n", RW_BUILD_DATE);
     printf("factory-software: %s\n", RW_VERSION);
-    printf("license: %s\n", g_license.status);
-    printf("license-level: %s\n", g_license.level[0] ? g_license.level : "-");
+    {
+        rw_license lic;
+
+        license_snapshot(&lic);
+        printf("license: %s\n", lic.status);
+        printf("license-level: %s\n", lic.level[0] ? lic.level : "-");
+    }
     printf("software-id: %s\n", g_hwid);
     rw_fmt_bytes(freeb, mem, sizeof(mem));
     printf("free-memory: %s\n", mem);
@@ -816,30 +821,34 @@ static void print_date_or_never(int64_t when, char *out, size_t n)
 void print_license(void)
 {
     char issued[32], expires[32], feats[160];
+    const char *level;
+    rw_license lic;
 
-    print_date_or_never(g_license.issued, issued, sizeof(issued));
-    print_date_or_never(g_license.expires, expires, sizeof(expires));
+    license_snapshot(&lic);
+    print_date_or_never(lic.issued, issued, sizeof(issued));
+    print_date_or_never(lic.expires, expires, sizeof(expires));
     license_display_features(feats, sizeof(feats));
-    printf("status: %s\n", g_license.status);
+    level = license_effective_level();
+    printf("status: %s\n", lic.status);
     printf("software-id: %s\n", g_hwid);
-    printf("access: %s\n", g_license.access[0] ? g_license.access : "-");
-    printf("license-id: %s\n", g_license.id[0] ? g_license.id : "-");
-    printf("holder: %s\n", g_license.holder[0] ? g_license.holder : "-");
-    printf("level: %s\n", g_license.level[0] ? g_license.level : "-");
-    printf("effective-level: %s\n", license_effective_level());
+    printf("access: %s\n", lic.access[0] ? lic.access : "-");
+    printf("license-id: %s\n", lic.id[0] ? lic.id : "-");
+    printf("holder: %s\n", lic.holder[0] ? lic.holder : "-");
+    printf("level: %s\n", lic.level[0] ? lic.level : "-");
+    printf("effective-level: %s\n", level);
     printf("features: %s\n", feats[0] ? feats : "-");
-    printf("licensed-hardware: %s\n", g_license.hw[0] ? g_license.hw : "-");
-    printf("issued: %s\n", g_license.issued > 0 ? issued : "-");
+    printf("licensed-hardware: %s\n", lic.hw[0] ? lic.hw : "-");
+    printf("issued: %s\n", lic.issued > 0 ? issued : "-");
     printf("expires: %s\n", expires);
-    if (license_trial()) {
+    if (!strcmp(lic.access, "trial")) {
         printf("trial-remaining: %lld\n",
                (long long)license_trial_remaining());
-        printf("trial-ends-unix: %lld\n", (long long)g_license.trial_end);
+        printf("trial-ends-unix: %lld\n", (long long)lic.trial_end);
     }
-    if (g_license.error[0] != '\0')
-        printf("error: %s\n", g_license.error);
+    if (lic.error[0] != '\0')
+        printf("error: %s\n", lic.error);
     if (g_print_detail)
-        printf("key: %s\n", g_license.key[0] ? g_license.key : "-");
+        printf("key: %s\n", lic.key[0] ? lic.key : "-");
 }
 
 void print_update(void)
@@ -1324,9 +1333,12 @@ static int add_bridge(Args *a)
     rw_iface *ifp;
 
     if (!license_has_feature("bridge")) {
+        rw_license lic;
+
+        license_snapshot(&lic);
         cli_fail("bridge requires a license with the bridge feature "
                  "(current access: %s, level: %s)",
-                 g_license.access, license_effective_level());
+                 lic.access, license_effective_level());
         return -1;
     }
     if (name == NULL || !is_valid_name(name, 15)) {
@@ -1384,9 +1396,12 @@ static int add_bridge_port(Args *a)
     int ok, disabled, i;
 
     if (!license_has_feature("bridge")) {
+        rw_license lic;
+
+        license_snapshot(&lic);
         cli_fail("bridge requires a license with the bridge feature "
                  "(current access: %s, level: %s)",
-                 g_license.access, license_effective_level());
+                 lic.access, license_effective_level());
         return -1;
     }
     if (bridge == NULL || iface == NULL) {
@@ -1445,9 +1460,12 @@ static int add_vlan(Args *a)
     rw_iface *ifp, *par;
 
     if (!license_has_feature("vlan")) {
+        rw_license lic;
+
+        license_snapshot(&lic);
         cli_fail("vlan requires a license with the vlan feature "
                  "(current access: %s, level: %s)",
-                 g_license.access, license_effective_level());
+                 lic.access, license_effective_level());
         return -1;
     }
     if (name == NULL || !is_valid_name(name, 15)) {
@@ -4485,9 +4503,13 @@ int cmd_import(Menu *m, Args *a)
             cli_fail("%s", err);
             return -1;
         }
-        if (!g_cli_replaying)
+        if (!g_cli_replaying) {
+            rw_license lic;
+
+            license_snapshot(&lic);
             printf("imported license: id=%s level=%s features=%s\n",
-                   g_license.id, g_license.level, g_license.features);
+                   lic.id, lic.level, lic.features);
+        }
         return 0;
     }
     if (file == NULL || file[0] == '\0') {
@@ -4513,43 +4535,6 @@ int cmd_import(Menu *m, Args *a)
     if (!g_cli_replaying)
         printf("imported %d command(s), %d error(s)\n", count, errors);
     return errors ? -1 : 0;
-}
-
-int cmd_license_revoke(Menu *m, Args *a)
-{
-    const char *key = arg_get(a, "key");
-    const char *file = arg_get(a, "file");
-    const char *name = arg_get(a, "file-name");
-    char buf[RW_LICENSE_MAX];
-    char err[160];
-
-    if (m->id != M_SYSTEM_LICENSE) {
-        cli_fail("revoke is only available in /system license");
-        return -1;
-    }
-    if (name == NULL || name[0] == '\0')
-        name = file;
-    if (key != NULL && key[0] != '\0') {
-        rw_strlcpy(buf, key, sizeof(buf));
-    } else if (name != NULL && name[0] != '\0') {
-        if (rw_read_file(name, buf, sizeof(buf)) < 0) {
-            cli_fail("cannot open %s: %s", name, strerror(errno));
-            return -1;
-        }
-    } else if (a->npos > 0) {
-        rw_strlcpy(buf, a->pos[0], sizeof(buf));
-    } else {
-        cli_fail("key or file is required");
-        return -1;
-    }
-    if (license_apply_revocation(buf, err, sizeof(err)) != 0) {
-        cli_fail("%s", err);
-        return -1;
-    }
-    if (!g_cli_replaying)
-        printf("revocation applied: access=%s status=%s\n",
-               g_license.access, g_license.status);
-    return 0;
 }
 
 int cmd_ping(Menu *m, Args *a)

@@ -1,5 +1,19 @@
 # RouterWR Changelog
 
+## RouterWR 0.17.0 build (2026-12-17)
+
+RouterWR 0.17.0 build
+
+Architectures: mipsbe (static), x86_64.
+Workflow run: https://github.com/biielfont/routerwr/actions
+
+What's new in 0.17.0 (2026-12-17):
+
+*) license - license revocation is removed completely: no /system license revoke command, no revocation tokens, no revoked license state, no revoke lines in the update manifest and no revocation tools or UI; a valid signed license simply stays valid for its hardware until it expires; updates remain free for everyone;
+*) web - new login page and RouterWR brand: dark teal grid background, white sign-in card, custom SVG mark, show/hide password button, larger touch-friendly fields and an "Offline licensing / Free updates" footer;
+*) web - the interface embeds the Inter variable font (OFL, latin subset) as base64 woff2 in app.css, so typography no longer depends on system or internet fonts and every screen renders the same on any device; the header now shows the RouterWR mark;
+*) license - the license state is reloaded into a private copy and swapped under a mutex, so the CLI, web and monitor threads never see a half-verified license (this could briefly make feature checks fail right after a reload);
+
 ## RouterWR 0.16.0 build (2026-12-17)
 
 RouterWR 0.16.0 build
@@ -39,9 +53,8 @@ What's new in 0.14.0 (2026-12-17):
 
 *) license - redesigned licensing with free/basic/pro levels and explicit feature bundles applied by the backend: free is the base router (interfaces, addresses, routes, IPv6, ARP, ping), basic adds dhcp-server, dns-server, firewall and nat, pro adds bridge, vlan and multiwan; an explicit features list can only add known capabilities on top of the level and legacy update entries are accepted but gate nothing;
 *) license - an unlicensed router now starts a full 24-hour trial (all features, tracked in routerwr.trial with clock rollback protection in routerwr.seen) and is locked afterwards: IP forwarding off, every optional feature disabled, firewall and NAT emptied, DHCP/DNS stop answering and check-gateway probes are ignored, while CLI and web stay reachable to import a license; /system license print shows access, effective-level and trial-remaining;
-*) update - updates are free for everyone: check-for-updates and install no longer require a license (they work unlicensed or with a revoked license) and the update screen shows "Updates: Free for everyone";
-*) license - offline revocation tokens RW-REV1.<payload>.<signature> (by license id or by "before" unix cutoff for everything issued up to that date) applied with /system license revoke or from System > License, persisted in routerwr.revoked and routerwr.revoked-before and enforced at runtime by a license monitor every 2 s; signed update manifests also accept "revoke-before <unix>" lines;
-*) web - System > License shows access, effective level, trial remaining and effective features, and adds a Revocation Token box with file loader and Apply Revocation; tools/license.py signs revocations (revoke / revoke-all) and verifies them (verify-revocation);
+*) update - updates are free for everyone: check-for-updates and install no longer require a license (they work unlicensed or with an expired license) and the update screen shows "Updates: Free for everyone";
+*) web - System > License shows access, effective level, trial remaining and effective features;
 
 ## RouterWR 0.13.5 build (2026-12-17)
 
@@ -113,7 +126,6 @@ What's new in 0.13.0 (2026-12-17):
 
 *) update - release manifests are signed (SHA256SUMS.sig, RSA-2048) and verified against the update public key embedded in the router before any checksum, install or boot apply; TLS is no longer relied upon;
 *) update - boot apply re-verifies the signed manifest and the staged binary hash; edited staged binaries or manifests are not applied;
-*) update - signed revocation lines (revoke <license-id>) disable a license (status revoked, no features, install blocked);
 *) license - update permission re-verifies the license file on disk on every call; clock roll-back protection with routerwr.seen; software-id v2 includes all board MAC addresses;
 *) license - tools/license.py accepts dashed hardware ids, generates license ids when omitted, and adds sign-file/verify-file and mkhdr --kind update;
 *) build - release builds ignore ROUTERWR_HWID, ROUTERWR_ROOT, update URL/asset/target overrides; enable FORTIFY_SOURCE and stack protector, strip binaries and fail if test key material is present;

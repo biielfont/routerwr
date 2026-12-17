@@ -1094,16 +1094,11 @@ function renderSystem(tab) {
         '<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
         '<label for="license-file" class="btn" style="margin:0;cursor:pointer">Load from file...</label>' +
         '<input type="file" id="license-file" accept=".lic,.txt,.key,.rw1,text/plain" style="max-width:100%">' +
-        '<span id="license-file-status" class="rovalue"></span></div>') + sep() +
-      fItem("Revocation Token", '<textarea name="revkey" rows="3" spellcheck="false" autocomplete="off" placeholder="Paste a revocation token (RW-REV1....) or load a revocation file below" style="width:100%;font-family:monospace"></textarea>' +
-        '<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
-        '<label for="revoke-file" class="btn" style="margin:0;cursor:pointer">Load from file...</label>' +
-        '<input type="file" id="revoke-file" accept=".rev,.txt,.key,.rw1,text/plain" style="max-width:100%">' +
-        '<span id="revoke-file-status" class="rovalue"></span></div>'));
+        '<span id="license-file-status" class="rovalue"></span></div>'));
     return formPage({
       title: "License", icon: "System", action: "license-import", sectionsHtml: sections,
       status: l.status || "",
-      confirmHtml: '<div class="form--confirm"><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn btn-red" data-cmd="/system license remove">Remove</button><button type="button" id="license-revoke-btn" class="btn btn-red">Apply Revocation</button></div><div><button type="submit" class="btn btn-dark-green">Import</button></div></div>'
+      confirmHtml: '<div class="form--confirm"><div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn btn-red" data-cmd="/system license remove">Remove</button></div><div><button type="submit" class="btn btn-dark-green">Import</button></div></div>'
     });
   }
   if (activeTab === "update") {
@@ -1536,35 +1531,6 @@ function bindContent() {
       };
       reader.onerror = () => showToast("Cannot read " + f.name, "error");
       reader.readAsText(f);
-    };
-  }
-  const rvFile = c.querySelector("#revoke-file");
-  if (rvFile) {
-    rvFile.onchange = () => {
-      const f = rvFile.files && rvFile.files[0];
-      if (!f) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        const ta = c.querySelector('textarea[name="revkey"]');
-        const st = c.querySelector("#revoke-file-status");
-        if (ta) ta.value = String(reader.result || "").trim();
-        if (st) st.textContent = "Loaded " + f.name + " (" + f.size + " bytes)";
-      };
-      reader.onerror = () => showToast("Cannot read " + f.name, "error");
-      reader.readAsText(f);
-    };
-  }
-  const rvBtn = c.querySelector("#license-revoke-btn");
-  if (rvBtn) {
-    rvBtn.onclick = async () => {
-      const ta = c.querySelector('textarea[name="revkey"]');
-      const key = String(ta ? ta.value : "").replace(/\s+/g, "");
-      if (!key) { showToast("Paste a revocation token or load a revocation file first.", "error"); return; }
-      try {
-        await execRaw("/system license revoke key=" + key);
-        showToast("Revocation applied.");
-        await load();
-      } catch (e) { showToast(e.message, "error"); }
     };
   }
   const lf = c.querySelector("#log-filter");

@@ -203,6 +203,44 @@ static void send_redirect(int fd, const char *location, const char *cookie)
     send_response(fd, 302, "Found", "text/plain", extra, "", 0);
 }
 
+/* Compares an authority (host or host:port) with the Host header, ignoring
+ * case and treating an explicit ":80" as the default HTTP port. */
+static int authority_matches(const char *a, size_t alen, const char *host)
+{
+    size_t hlen = strlen(host);
+
+    if (alen >= 3 && !strncasecmp(a + alen - 3, ":80", 3))
+        alen -= 3;
+    if (hlen >= 3 && !strncasecmp(host + hlen - 3, ":80", 3))
+        hlen -= 3;
+    return alen == hlen && !strncasecmp(a, host, hlen);
+}
+
+/* True when the POST comes from this same origin. Returns 1 for same-origin
+ * (or no Origin/Referer at all, e.g. non-browser clients), 0 for cross-origin. */
+static int post_is_same_origin(const char *host, const char *origin,
+                               const char *referer, const char *sec_fetch_site)
+{
+    const char *src = origin[0] ? origin : referer;
+    const char *auth;
+    size_t alen;
+
+    if (!origin[0] && !referer[0])
+        return 1;
+    /* Modern browsers flag same-origin requests explicitly; a reverse proxy or
+     * preview gateway may rewrite Host while the browser still knows the page
+     * and the request share an origin. Cross-site requests carry "cross-site"
+     * or "same-site" and can never claim "same-origin". */
+    if (sec_fetch_site[0] && !strncasecmp(sec_fetch_site, "same-origin", 11) &&
+        (sec_fetch_site[11] == '\0' || sec_fetch_site[11] == ',' || sec_fetch_site[11] == ' '))
+        return 1;
+    if (host[0] == '\0' || strncasecmp(src, "http://", 7) != 0)
+        return 0;
+    auth = src + 7;
+    alen = strcspn(auth, "/?#");
+    return authority_matches(auth, alen, host);
+}
+
 static void send_json_error(int fd, int code, const char *message)
 {
     jbuf b = { 0 };
@@ -913,39 +951,45 @@ static void state_license(jbuf *b)
     char *save = NULL;
     char *tok;
     int first = 1;
+    const char *eff;
+    long long trialRemaining;
+    rw_license lic;
 
-    if (g_license.issued > 0) {
-        t = (time_t)g_license.issued;
+    license_snapshot(&lic);
+    if (lic.issued > 0) {
+        t = (time_t)lic.issued;
         if (localtime_r(&t, &tmv) != NULL)
             strftime(issued, sizeof(issued), "%Y-%m-%d", &tmv);
     }
-    if (g_license.expires > 0) {
-        t = (time_t)g_license.expires;
+    if (lic.expires > 0) {
+        t = (time_t)lic.expires;
         if (localtime_r(&t, &tmv) != NULL)
             strftime(expires, sizeof(expires), "%Y-%m-%d", &tmv);
     }
+    eff = license_effective_level();
+    trialRemaining = (long long)license_trial_remaining();
     jlit(b, "\"license\":{");
-    json_key(b, "status"); json_str(b, g_license.status); jbuf_add(b, ",", 1);
+    json_key(b, "status"); json_str(b, lic.status); jbuf_add(b, ",", 1);
     json_key(b, "valid");
-    jbuf_add(b, g_license.valid ? "true" : "false", g_license.valid ? 4 : 5);
+    jbuf_add(b, lic.valid ? "true" : "false", lic.valid ? 4 : 5);
     jbuf_add(b, ",", 1);
     json_key(b, "access");
-    json_str(b, g_license.access[0] ? g_license.access : "locked");
+    json_str(b, lic.access[0] ? lic.access : "locked");
     jbuf_add(b, ",", 1);
-    json_key(b, "effectiveLevel"); json_str(b, license_effective_level());
+    json_key(b, "effectiveLevel"); json_str(b, eff);
     jbuf_add(b, ",", 1);
     json_key(b, "trialRemaining");
-    jbuf_printf(b, "%lld", (long long)license_trial_remaining());
+    jbuf_printf(b, "%lld", trialRemaining);
     jbuf_add(b, ",", 1);
-    json_key(b, "id"); json_str(b, g_license.id); jbuf_add(b, ",", 1);
-    json_key(b, "holder"); json_str(b, g_license.holder); jbuf_add(b, ",", 1);
-    json_key(b, "level"); json_str(b, g_license.level); jbuf_add(b, ",", 1);
-    json_key(b, "licensedHw"); json_str(b, g_license.hw); jbuf_add(b, ",", 1);
+    json_key(b, "id"); json_str(b, lic.id); jbuf_add(b, ",", 1);
+    json_key(b, "holder"); json_str(b, lic.holder); jbuf_add(b, ",", 1);
+    json_key(b, "level"); json_str(b, lic.level); jbuf_add(b, ",", 1);
+    json_key(b, "licensedHw"); json_str(b, lic.hw); jbuf_add(b, ",", 1);
     json_key(b, "hwid"); json_str(b, g_hwid); jbuf_add(b, ",", 1);
     json_key(b, "issued"); json_str(b, issued); jbuf_add(b, ",", 1);
     json_key(b, "expires"); json_str(b, expires); jbuf_add(b, ",", 1);
-    json_key(b, "error"); json_str(b, g_license.error); jbuf_add(b, ",", 1);
-    json_key(b, "key"); json_str(b, g_license.key); jbuf_add(b, ",", 1);
+    json_key(b, "error"); json_str(b, lic.error); jbuf_add(b, ",", 1);
+    json_key(b, "key"); json_str(b, lic.key); jbuf_add(b, ",", 1);
     json_key(b, "features");
     jbuf_add(b, "[", 1);
     license_display_features(feats, sizeof(feats));
@@ -1230,6 +1274,7 @@ static void web_handle(int fd)
     char method[8] = "", rawpath[512] = "", path[512] = "";
     char cookie[512] = "";
     char host[256] = "", origin[512] = "", referer[512] = "";
+    char sec_fetch_site[32] = "";
     char user[32] = "";
     int content_length = 0;
     char *p;
@@ -1317,22 +1362,27 @@ static void web_handle(int fd)
                 vlen = sizeof(referer) - 1;
             memcpy(referer, h, vlen);
             referer[vlen] = '\0';
+        } else if (!strncasecmp(h, "Sec-Fetch-Site:", 15)) {
+            h += 15;
+            while (*h == ' ' || *h == '\t')
+                h++;
+            end = h;
+            while (*end && *end != '\r' && *end != '\n')
+                end++;
+            vlen = (size_t)(end - h);
+            if (vlen >= sizeof(sec_fetch_site))
+                vlen = sizeof(sec_fetch_site) - 1;
+            memcpy(sec_fetch_site, h, vlen);
+            sec_fetch_site[vlen] = '\0';
         }
     }
-    if (!strcmp(method, "POST") && host[0] != '\0') {
-        /* Browsers always send Origin (or Referer) on cross-site POSTs.
-         * Reject anything that does not point at this router. */
-        const char *src = origin[0] ? origin : referer;
-        if (src[0] != '\0') {
-            size_t hl = strlen(host);
-            int same = !strncasecmp(src, "http://", 7) &&
-                       !strncasecmp(src + 7, host, hl) &&
-                       (src[7 + hl] == '\0' || src[7 + hl] == '/');
-            if (!same) {
-                send_json_error(fd, 403, "cross-origin request rejected");
-                return;
-            }
-        }
+    if (!strcmp(method, "POST") &&
+        !post_is_same_origin(host, origin, referer, sec_fetch_site)) {
+        /* Browsers send Origin (or Referer) on cross-site POSTs. Reject
+         * anything that does not point at this router. */
+        rw_log(1, "web", "cross-origin POST rejected (origin/referer does not match host)");
+        send_json_error(fd, 403, "cross-origin request rejected");
+        return;
     }
     if (content_length < 0 || content_length > WEB_BODY_MAX) {
         send_text(fd, 413, "Payload Too Large", "text/plain", "too large\n", NULL);

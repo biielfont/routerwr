@@ -72,7 +72,7 @@ static const char *command_names[] = {
     "print", "add", "set", "remove", "move", "enable", "disable", "monitor",
     "export", "import", "ping", "quit", "help", "reboot", "shutdown",
     "reset-configuration", "save", "load", "info", "check-for-updates",
-    "install", "revoke", NULL
+    "install", NULL
 };
 
 void cli_replay_begin(void)
@@ -498,8 +498,6 @@ static int dispatch_unlocked(Menu *m, const char *cmd, Args *a)
         return cmd_export(m, a);
     if (!strcmp(cmd, "import"))
         return cmd_import(m, a);
-    if (!strcmp(cmd, "revoke"))
-        return cmd_license_revoke(m, a);
     if (!strcmp(cmd, "ping"))
         return cmd_ping(m, a);
     if (!strcmp(cmd, "reboot") || !strcmp(cmd, "shutdown") ||

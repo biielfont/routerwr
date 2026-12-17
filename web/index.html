@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>RouterWR</title>
-<link rel="icon" href="data:image/svg+xml;base64,PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2Ij48cGF0aCBkPSJNMTE0IDRsLTkyIDUxQzEzIDYwIDggNjkgOCA3OXY5OGMwIDEwIDYgMjAgMTUgMjVsOTIgNTBhMjggMjggMCAwIDAgMjcgMGw5Mi01MGM5LTUgMTUtMTUgMTUtMjVWODBjMC0xMC01LjUtMTkuNS0xNC41LTI1TDE0MiA0Yy04LTUtMTktNS0yNyAweiIgZmlsbD0iIzJiMzk0MiIvPjxwYXRoIGQ9Ik01NyAxNzBsMTUgOGMyIDEgNC0wIDQtM3YtNDhjMC0zLTItNS00LTZsLTE3LTljLTItMS00LjUuMzQtNCAzdjQ2YzAgNCAyIDcgNSA5ek0xMjMgNDhsLTE2IDlhMyAzIDAgMCAwIDAgNWw0OSAyN2EzIDMgMCAwIDEgMCA1bC0yMiAxMmExMCAxMCAwIDAgMS0xMCAwTDc1IDgwYTEwIDEwIDAgMCAwLTEwIDBsLTggNGMtMyAyLTUgNS01IDl2M2MwIDEuMS42IDIgMSAzbDU2IDMxYzMgMiA1IDUgNSA5djYxYTUgNSAwIDAgMCAzIDRsNSAzYTEwIDEwIDAgMCAwIDEwIDBsNi0zYTUgNSAwIDAgMCAzLTR2LTYwYzAtNCAyLTcgNS05bDI4LTE2YzItMSA0LjQ1LjM0IDUgM3Y2MGMwIDIgMiA0IDQgM2wxNS05YzMtMiA1LTUgNS05Vjk1YzAtNC0yLTctNS05bC02Ni0zN2ExMCAxMCAwIDAgMC0xMCAweiIgZmlsbD0iI2ZmZiIvPjwvc3ZnPgo=">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjMWY4MDc4Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMGIzYTNlIi8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3QgeD0iMiIgeT0iMiIgd2lkdGg9IjYwIiBoZWlnaHQ9IjYwIiByeD0iMTYiIGZpbGw9InVybCgjZykiLz48cGF0aCBkPSJNMjAgNDdWMTdIMzFhOSA5IDAgMCAxIDAgMThIMjAiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSI2IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz48cGF0aCBkPSJNMzMgMzZsMTEgMTEiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzdjZTZiYyIgc3Ryb2tlLXdpZHRoPSI2IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48L3N2Zz4=">
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
@@ -15,7 +15,7 @@
     <button id="MenuSwitch" type="button" class="btn btn-icon btn-outline btn-BurgerSwitch d-none d-lg-flex" title="Minimize side menu" aria-pressed="false">
       <span class="icon"></span>
     </button>
-    <img id="logo" src="" alt="" class="logo" hidden>
+    <img id="logo" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjMWY4MDc4Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMGIzYTNlIi8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3QgeD0iMiIgeT0iMiIgd2lkdGg9IjYwIiBoZWlnaHQ9IjYwIiByeD0iMTYiIGZpbGw9InVybCgjZykiLz48cGF0aCBkPSJNMjAgNDdWMTdIMzFhOSA5IDAgMCAxIDAgMThIMjAiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSI2IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz48cGF0aCBkPSJNMzMgMzZsMTEgMTEiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzdjZTZiYyIgc3Ryb2tlLXdpZHRoPSI2IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48L3N2Zz4=" alt="RouterWR" class="logo">
     <div id="identity" class="identity"></div>
     <div role="status" aria-live="off" class="traffic" id="status" style="width:9em"></div>
     <div class="d-none d-lg-block">

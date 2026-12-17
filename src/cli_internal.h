@@ -83,7 +83,6 @@ int cmd_toggle(Menu *m, Args *a, int enable);
 int cmd_monitor(Menu *m, Args *a);
 int cmd_export(Menu *m, Args *a);
 int cmd_import(Menu *m, Args *a);
-int cmd_license_revoke(Menu *m, Args *a);
 int cmd_ping(Menu *m, Args *a);
 int cmd_system_action(Menu *m, const char *cmd, Args *a);
 int cmd_update_action(Menu *m, const char *cmd, Args *a);

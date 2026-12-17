@@ -88,14 +88,10 @@ class ReleaseServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
-def serve_release(version, binary, base, sums_override=None, revokes=None,
-                  revoke_before=None, signed=True, update_key=None):
+def serve_release(version, binary, base, sums_override=None,
+                  signed=True, update_key=None):
     digest = hashlib.sha256(binary).hexdigest()
     sums = sums_override if sums_override is not None else "%s  routerwr-mips\n" % digest
-    for lic_id in (revokes or []):
-        sums += "revoke %s\n" % lic_id
-    if revoke_before is not None:
-        sums += "revoke-before %d\n" % revoke_before
     notes = "What's new in %s (2026-12-16):\n\n*) update - fixture release;\n" % version
     assets = [
         {
@@ -307,6 +303,7 @@ def run_web_tests(port, version, newer):
           state.get("defaultPassword") is True,
           str(state))
     bad_cmd = urllib.parse.urlencode({"cmd": "/system identity set name=CrossSite"}).encode()
+    read_cmd = urllib.parse.urlencode({"cmd": "/system identity print"}).encode()
     try:
         opener.open(urllib.request.Request(base + "/api/exec", data=bad_cmd, method="POST",
                                            headers={"Origin": "http://evil.example"}),
@@ -315,6 +312,36 @@ def run_web_tests(port, version, newer):
     except urllib.error.HTTPError as exc:
         xorigin_ok = exc.code == 403
     check("web cross-origin POST rejected", xorigin_ok, "")
+    xsite_ok = False
+    try:
+        opener.open(urllib.request.Request(base + "/api/exec", data=read_cmd, method="POST",
+                                           headers={"Origin": "http://evil.example",
+                                                    "Sec-Fetch-Site": "cross-site"}),
+                    timeout=5).read()
+    except urllib.error.HTTPError as exc:
+        xsite_ok = exc.code == 403
+    check("web cross-site header rejected", xsite_ok, "")
+    host80_ok = False
+    try:
+        r = json.loads(opener.open(urllib.request.Request(
+            base + "/api/exec", data=read_cmd, method="POST",
+            headers={"Host": "127.0.0.1:80", "Origin": "http://127.0.0.1"}),
+            timeout=5).read())
+        host80_ok = r.get("ok") is True
+    except Exception:
+        host80_ok = False
+    check("web same-origin POST with default :80 host allowed", host80_ok, "")
+    proxy_ok = False
+    try:
+        r = json.loads(opener.open(urllib.request.Request(
+            base + "/api/exec", data=read_cmd, method="POST",
+            headers={"Host": "127.0.0.1:80", "Origin": "http://preview.local",
+                     "Sec-Fetch-Site": "same-origin"}),
+            timeout=5).read())
+        proxy_ok = r.get("ok") is True
+    except Exception:
+        proxy_ok = False
+    check("web same-origin Sec-Fetch-Site POST allowed behind proxy", proxy_ok, "")
     lic = state.get("license", {})
     upd = state.get("update", {})
     check("web state license/update",
@@ -905,60 +932,7 @@ def main():
         check("update check recovered",
               "latest-version: %s" % newer in out and "upgradable: yes" in out, out)
 
-        # --- signed manifest, revocation and unsigned release -------------
-        rev_lic = L.make_license(key, "RW-QEMU-REVOKED", "To Revoke", hwid,
-                                 "pro", None, 1700000000, 0)
-        s.command("/system license import key=" + rev_lic)
-        out = s.command("/system license print")
-        check("revocable license valid before revocation",
-              "status: valid" in out and "license-id: RW-QEMU-REVOKED" in out, out)
-        serve_release(newer, fixture_binary, feed_base,
-                      revokes=["RW-QEMU-REVOKED"])
-        s.command("/system package update check-for-updates", timeout=45)
-        out = s.command("/system license print")
-        check("license revoked from signed manifest",
-              "status: revoked" in out, out)
-        out = s.command("/system package update install", timeout=60)
-        check("revoked license still gets free updates",
-              "staged-update: yes" in out and
-              "staged-version: %s" % newer in out, out)
-        s.command("/system license import key=" + valid)
-        out = s.command("/system license print")
-        check("other license still valid after revocation",
-              "status: valid" in out and "license-id: RW-QEMU-0001" in out, out)
-
-        # --- offline revocation tokens (no network) -----------------------
-        rev_tok = L.make_revocation(key, rev_id="RW-QEMU-0001")
-        check("revocation token signed", rev_tok.startswith("RW-REV1."), rev_tok[:40])
-        out = s.command("/system license revoke key=" + rev_tok)
-        check("offline token revokes current license",
-              "status=revoked" in out, out)
-        out = s.command("/system license print")
-        check("offline-revoked license reported",
-              "status: revoked" in out and "license-id: RW-QEMU-0001" in out, out)
-        cutoff = int(time.time()) + 50
-        tok_all = L.make_revocation(key, before=cutoff)
-        before_lic = L.make_license(key, "RW-QEMU-BEFORE", "Before Cutoff",
-                                    hwid, "pro", None, 1700000000, 0)
-        out = s.command("/system license import key=" + before_lic)
-        check("license issued before cutoff imports", "level=pro" in out, out)
-        out = s.command("/system license revoke key=" + tok_all)
-        check("revoke-all token applies", "status=revoked" in out, out)
-        out = s.command("/system license print")
-        check("revoke-all leaves no valid license",
-              "status: revoked" in out and "access: trial" in out, out)
-        after = L.make_license(key, "RW-QEMU-AFTER", "After Cutoff", hwid,
-                               "pro", None, cutoff + 1000, 0)
-        out = s.command("/system license import key=" + after)
-        out = s.command("/system license print")
-        check("license issued after cutoff survives revoke-all",
-              "status: valid" in out and "license-id: RW-QEMU-AFTER" in out, out)
-        fresh = L.make_license(key, "RW-QEMU-0002", "Fresh Board", hwid, "pro",
-                               None, cutoff + 2000, 0)
-        out = s.command("/system license import key=" + fresh)
-        out = s.command("/system license print")
-        check("fresh license valid after revoke-all",
-              "status: valid" in out and "license-id: RW-QEMU-0002" in out, out)
+        # --- signed manifest and unsigned release -------------------------
         serve_release(newer, fixture_binary, feed_base, signed=False)
         txt = s.command_expect_fail("/system package update install", timeout=60)
         check("unsigned release rejected in qemu",
