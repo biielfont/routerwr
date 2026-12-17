@@ -21,7 +21,16 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cpio gzip python3 gcc-mips-linux-gnu
+          sudo apt-get install -y build-essential cpio gzip python3 \
+            gcc-mips-linux-gnu libc6-dev-mips-cross
+
+      - name: Toolchain info
+        run: |
+          cc --version | head -1
+          mips-linux-gnu-gcc --version | head -1
+          make --version | head -1
+          python3 --version
+          which mips-linux-gnu-gcc
 
       - name: Determine version
         id: version
