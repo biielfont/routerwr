@@ -35,6 +35,7 @@ INITRD = os.environ.get("INITRD", os.path.join(ROOT, "out", "routerwr-initramfs.
 LOG = os.environ.get("DEMO_LOG", os.path.join(ROOT, "out", "qemu-demo.log"))
 LICENSE_TOOL = os.path.join(ROOT, "tools", "license.py")
 TEST_KEY = os.path.join(ROOT, "tests", "keys", "test-key.json")
+UPDATE_TEST_KEY = os.path.join(ROOT, "tests", "keys", "update-test-key.json")
 
 PROMPT = rb"\[admin@RouterWR\][^\r\n]*> "
 LOGIN = rb"RouterWR Login: "
@@ -87,35 +88,51 @@ class ReleaseServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
-def serve_release(version, binary, base, sums_override=None):
+def serve_release(version, binary, base, sums_override=None, revokes=None,
+                  signed=True, update_key=None):
     digest = hashlib.sha256(binary).hexdigest()
     sums = sums_override if sums_override is not None else "%s  routerwr-mips\n" % digest
+    for lic_id in (revokes or []):
+        sums += "revoke %s\n" % lic_id
     notes = "What's new in %s (2026-12-16):\n\n*) update - fixture release;\n" % version
+    assets = [
+        {
+            "name": "routerwr-mips",
+            "content_type": "application/octet-stream",
+            "size": len(binary),
+            "browser_download_url": base + "/download/routerwr-mips",
+        },
+        {
+            "name": "SHA256SUMS",
+            "content_type": "text/plain",
+            "size": len(sums),
+            "browser_download_url": base + "/download/SHA256SUMS",
+        },
+    ]
+    payloads = {
+        "/download/routerwr-mips": binary,
+        "/download/SHA256SUMS": sums.encode(),
+    }
+    if signed:
+        tool = load_license_tool()
+        ukey = update_key if update_key is not None else tool.load_key(UPDATE_TEST_KEY)
+        sig = tool.sign_bytes(ukey, sums.encode()).hex() + "\n"
+        assets.append({
+            "name": "SHA256SUMS.sig",
+            "content_type": "text/plain",
+            "size": len(sig),
+            "browser_download_url": base + "/download/SHA256SUMS.sig",
+        })
+        payloads["/download/SHA256SUMS.sig"] = sig.encode()
     doc = {
         "tag_name": "v" + version,
         "name": "RouterWR %s" % version,
         "body": notes,
         "html_url": "https://github.com/biielfont/routerwr/releases/tag/v%s" % version,
-        "assets": [
-            {
-                "name": "routerwr-mips",
-                "content_type": "application/octet-stream",
-                "size": len(binary),
-                "browser_download_url": base + "/download/routerwr-mips",
-            },
-            {
-                "name": "SHA256SUMS",
-                "content_type": "text/plain",
-                "size": len(sums),
-                "browser_download_url": base + "/download/SHA256SUMS",
-            },
-        ],
+        "assets": assets,
     }
-    ReleaseHandler.payloads = {
-        "/latest.json": json.dumps(doc).encode(),
-        "/download/routerwr-mips": binary,
-        "/download/SHA256SUMS": sums.encode(),
-    }
+    payloads["/latest.json"] = json.dumps(doc).encode()
+    ReleaseHandler.payloads = payloads
 
 def free_port():
     s = socket.socket()
@@ -778,6 +795,8 @@ def main():
         check("update detail",
               ("download-url: %s/download/routerwr-mips" % feed_base) in out and
               ("sha256-url: %s/download/SHA256SUMS" % feed_base) in out and
+              ("signature-url: %s/download/SHA256SUMS.sig" % feed_base) in out and
+              "signed-manifest: yes" in out and
               "update-feature: yes" in out and
               ("What's new in %s" % newer) in out, out)
 
@@ -820,6 +839,36 @@ def main():
         out = s.command("/system package update check-for-updates", timeout=45)
         check("update check recovered",
               "latest-version: %s" % newer in out and "upgradable: yes" in out, out)
+
+        # --- signed manifest, revocation and unsigned release -------------
+        rev_lic = L.make_license(key, "RW-QEMU-REVOKED", "To Revoke", hwid,
+                                 "pro", None, 1700000000, 0)
+        s.command("/system license import key=" + rev_lic)
+        out = s.command("/system license print")
+        check("revocable license valid before revocation",
+              "status: valid" in out and "license-id: RW-QEMU-REVOKED" in out, out)
+        serve_release(newer, fixture_binary, feed_base,
+                      revokes=["RW-QEMU-REVOKED"])
+        s.command("/system package update check-for-updates", timeout=45)
+        out = s.command("/system license print")
+        check("license revoked from signed manifest",
+              "status: revoked" in out, out)
+        txt = s.command_expect_fail("/system package update install", timeout=45)
+        check("revoked license blocks install",
+              "failure:" in txt and "license" in txt, txt)
+        s.command("/system license import key=" + valid)
+        out = s.command("/system license print")
+        check("other license still valid after revocation",
+              "status: valid" in out and "license-id: RW-QEMU-0001" in out, out)
+        serve_release(newer, fixture_binary, feed_base, signed=False)
+        txt = s.command_expect_fail("/system package update install", timeout=60)
+        check("unsigned release rejected in qemu",
+              "failure:" in txt and "not signed" in txt, txt)
+        serve_release(newer, fixture_binary, feed_base, update_key=key)
+        txt = s.command_expect_fail("/system package update install", timeout=60)
+        check("wrongly signed release rejected in qemu",
+              "failure:" in txt and "signature is invalid" in txt, txt)
+        serve_release(newer, fixture_binary, feed_base)
 
         s.command("/ip firewall filter add chain=input action=drop protocol=icmp")
         out = s.command("/ping address=10.0.2.2 count=1", timeout=20)

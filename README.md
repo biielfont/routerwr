@@ -7,7 +7,7 @@ RouterWR es un sistema de router **propio**, con una consola y un modelo de
 configuración inspirados en RouterOS. No contiene código de MikroTik y no
 necesita licencia de MikroTik.
 
-> **Estado real:** es una **base funcional v0.12**, no un clon completo de
+> **Estado real:** es una **base funcional v0.13**, no un clon completo de
 > RouterOS. La consola, la configuración, las interfaces, las direcciones IPv4,
 > el enrutamiento IPv4 real con multi-WAN y failover automático
 > (`check-gateway=ping`), los puentes, las VLAN, los usuarios, el firewall con
@@ -365,22 +365,38 @@ obtenidos por DHCP cliente son dinámicos y no se exportan.
 La clave de licencia tiene la forma `RW1.<payload>.<firma>`: payload ASCII en
 base64url (`v=1;id=...;holder=...;hw=<16 hex|any>;level=<basic|pro>;features=update,multiwan;issued=<unix>;expires=<unix|0>`)
 y firma RSA-2048 PKCS#1 v1.5 SHA-256 en base64url. RouterWR verifica la firma en
-C puro (big-int propio y `src/sha256.c`), comprueba `hw` contra su hardware-id
-(`software-id`, SHA-256 de placa/modelo/serie/MAC/arquitectura) y la caducidad.
-El nivel `pro` incluye `update` y `multiwan`; una licencia sin feature `update`
-puede usar el router pero no instalar actualizaciones.
+C puro (`src/rsa.c` con big-int propio y `src/sha256.c`), comprueba `hw` contra
+su hardware-id (`software-id`, SHA-256 v2 de placa/modelo/serie/todas las
+MAC/arquitectura) y la caducidad. El nivel `pro` incluye `update` y `multiwan`;
+una licencia sin feature `update` puede usar el router pero no instalar
+actualizaciones.
+
+Endurecimiento de licencias:
+
+- La licencia se reverifica desde disco en cada acción privilegiada
+  (`install`), no se confía en la copia en memoria.
+- Anti-rollback de reloj: `routerwr.seen` guarda el último instante visto y la
+  caducidad nunca se evalúa con un reloj anterior.
+- Revocación: las líneas `revoke <license-id>` de un manifiesto de
+  actualización firmado se aplican a `routerwr.revoked`; la licencia pasa a
+  `status: revoked` y pierde nivel y features.
+- En builds `RW_RELEASE=1` no existen overrides de entorno (`ROUTERWR_HWID`,
+  `ROUTERWR_ROOT`, URL/asset/target de update, `rw.update_url=`).
 
 ```bash
 # Firmar una licencia con la clave de test (solo builds locales/QEMU)
 python3 tools/license.py sign --key tests/keys/test-key.json \
-    --id RW-TEST-0001 --holder "Test" --hw any --level pro --expires 0
+    --holder "Test" --hw any --level pro --expires 0
+# --id es opcional (se genera RW-YYYYMMDD-XXXXXX); --hw acepta 0123-4567-89ab-cdef
 ```
 
-La clave privada de producción (`keys/signing-key.json`) es offline y no se
-versiona; en el repo solo está su clave pública (`src/license_prod_key.h`). Los
-builds con `RW_RELEASE=1` confían únicamente en la clave de producción; los
-builds locales y de test también aceptan la clave de test
-(`tests/keys/test-key.json`, `kid` `test-1`).
+Claves privadas offline (no versionadas, en `keys/`, ignorada por git):
+`keys/signing-key.json` (licencias) y `keys/update-signing-key.json`
+(manifiestos de actualización). En el repo solo están sus públicas:
+`src/license_prod_key.h` y `src/update_prod_key.h`. Los builds con
+`RW_RELEASE=1` confían únicamente en las claves de producción; los builds
+locales y de test también aceptan `tests/keys/test-key.json` y
+`tests/keys/update-test-key.json` (`-DRW_LICENSE_TEST_KEY`).
 
 ```text
 /system license print
@@ -392,19 +408,32 @@ builds locales y de test también aceptan la clave de test
 ```
 
 El feed por defecto es
-`https://api.github.com/repos/biielfont/routerwr/releases/latest`
-(sobrescribible con `ROUTERWR_UPDATE_URL` o `rw.update_url=` en `/proc/cmdline`).
-El asset se elige por arquitectura (`routerwr-mips`, `routerwr-x86_64`,
-`routerwr-arm64`). En la imagen de validación, `wget` de BusyBox usa
-`openssl s_client` si existe o su TLS interno (BusyBox avisa de que no valida el
-certificado TLS del servidor); la integridad del binario se garantiza con
-SHA-256 contra `SHA256SUMS` del release.
+`https://api.github.com/repos/biielfont/routerwr/releases/latest` (en builds de
+test se puede sobrescribir con `ROUTERWR_UPDATE_URL` o `rw.update_url=` en
+`/proc/cmdline`; en release no). El asset se elige por arquitectura
+(`routerwr-mips`, `routerwr-x86_64`, `routerwr-arm64`).
+
+Integridad de actualizaciones (no depende de TLS): cada release debe publicar
+`SHA256SUMS`, `SHA256SUMS.sig` (firma RSA-2048 de los bytes exactos de
+`SHA256SUMS`, 512 caracteres hex) y los binarios. El router verifica la firma
+con `src/update_prod_key.h` antes de leer los checksums; después compara el
+SHA-256 del binario descargado y, al arrancar, `update_boot_apply()` vuelve a
+verificar el manifiesto firmado y el hash del binario staged antes de
+reemplazar el ejecutable. Las líneas `revoke <license-id>` del manifiesto
+firmado se aplican a la lista de revocación. Un release sin `.sig` o con firma
+inválida no se instala (TLS solo protege la confidencialidad, no la
+autenticidad).
 
 El repositorio incluye un workflow de GitHub Actions
 (`.github/workflows/build.yml`) que ejecuta las pruebas host, compila host y
-`mipsbe` con `RW_RELEASE=1`, publica `routerwr-mips`, `routerwr-x86_64` y
-`SHA256SUMS`, y al empujar un tag `vX.Y.Z` crea el release con las notas
-generadas desde `CHANGELOG.md` (`scripts/release_notes.py`).
+`mipsbe` con `RW_RELEASE=1`, publica `routerwr-mips`, `routerwr-x86_64`,
+`SHA256SUMS` y `SHA256SUMS.sig`, y al empujar un tag `vX.Y.Z` crea el release
+con las notas generadas desde `CHANGELOG.md` (`scripts/release_notes.py`). La
+firma del manifiesto usa el secret de repositorio `RW_UPDATE_SIGNING_KEY`
+(contenido de `keys/update-signing-key.json`); si el secret no existe, el job
+de release falla indicándolo. El workflow instala `gcc-mips-linux-gnu` y
+`libc6-dev-mips-cross`, imprime las versiones del toolchain, y comprueba que
+los binarios publicados no contienen material de claves de test.
 
 ## ED500
 
@@ -424,8 +453,9 @@ Detalle: [docs/PORTING.md](docs/PORTING.md).
 | Ruta | Qué es |
 |---|---|
 | `src/board.c` | Detección de placa, serie y mapa de puertos (HAL). |
-| `src/license.c` | Verificación RSA-2048 de licencias, hardware-id y persistencia. |
-| `src/update.c` | Check/install/apply de actualizaciones y verificación SHA-256. |
+| `src/rsa.c` | Verificación RSA-2048 PKCS#1 v1.5 SHA-256 en C puro (licencias y manifiestos). |
+| `src/license.c` | Licencias, hardware-id, revocación, anti-rollback de reloj y persistencia. |
+| `src/update.c` | Check/install/apply de actualizaciones, manifiesto firmado y SHA-256. |
 | `src/net.c` | Interfaces, bridge, VLAN, IP, rutas, vecinos, ping y módulos. |
 | `src/config.c` | Modelo, replay, guardado, export y backend de firewall. |
 | `src/services.c` | Hilos DHCP servidor, DHCP cliente, DNS UDP/TCP y caché. |

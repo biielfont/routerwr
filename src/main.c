@@ -141,8 +141,11 @@ int main(int argc, char **argv)
     }
     update_boot_apply();
 
-    if (g_cfg.identity[0] != '\0')
-        sethostname(g_cfg.identity, strlen(g_cfg.identity));
+    if (g_cfg.identity[0] != '\0') {
+        if (sethostname(g_cfg.identity, strlen(g_cfg.identity)) != 0) {
+            /* best effort: the configured identity is still saved */
+        }
+    }
 
     if (exec_cmd != NULL) {
         int rc = cli_exec_line(exec_cmd);

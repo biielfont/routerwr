@@ -1,5 +1,102 @@
 # Registro de pruebas
 
+## 2026-12-17 — v0.13: endurecimiento de licencias y actualizaciones
+
+**Entorno**
+
+- Host: WSL2 Kali Linux, x86_64, ejecutado como root.
+- QEMU 11.1.0: `qemu-system-mips`, kernel Malta 5.6.3 #8
+  (`/opt/routerwr/malta-validation/vmlinux`, CPU `24Kf`).
+- Build de release simulado en `/tmp/rw-release-check` (copia limpia sin
+  `out/`, `.git/` ni `keys/`): `RW_RELEASE=1 RW_NO_INITRAMFS=1 sh scripts/build.sh`.
+
+**Cambios de seguridad comprobados**
+
+- Manifiesto firmado: el release incluye `SHA256SUMS` y `SHA256SUMS.sig`
+  (firma RSA-2048 PKCS#1 v1.5 SHA-256 en 512 hex). `src/update.c` verifica la
+  firma con la clave pública de updates embebida (`src/update_prod_key.h`;
+  `src/update_test_key.h` solo con `-DRW_LICENSE_TEST_KEY`) antes de leer
+  checksums, instalar o aplicar; ya no se depende de TLS.
+- Sin firma o con firma de otra clave el `install` falla (`not signed`,
+  `update manifest signature is invalid`).
+- `update_boot_apply()` reverifica el manifiesto firmado y el SHA-256 del
+  binario staged al arrancar; editar el binario staged o el manifiesto en disco
+  impide la aplicación (probado en host).
+- Revocación: líneas `revoke <license-id>` dentro del manifiesto firmado. Se
+  aplican al hacer `check-for-updates`/`install` a `routerwr.revoked` junto a la
+  licencia; la licencia pasa a `status: revoked`, sin nivel ni features, no se
+  puede reimportar y bloquea `install`. Otras licencias siguen siendo válidas.
+- `license_update_allowed()` reverifica la licencia desde disco en cada
+  llamada (firma, hardware, revocación, caducidad y feature), no confía en la
+  copia en memoria.
+- Anti-rollback de reloj: `routerwr.seen` guarda el último instante visto; si
+  el reloj retrocede más de 300 s se evalúa la caducidad con ese instante
+  (`routerwr.seen` con fecha futura + licencia de 1 año → `expired`).
+- `software-id` v2 (`routerwr-hwid-v2|board|model|serial|macs=<todas las MAC>|arch`).
+- Overrides de test eliminados de builds de release: `ROUTERWR_HWID`,
+  `ROUTERWR_UPDATE_URL`, `ROUTERWR_UPDATE_ASSET`, `ROUTERWR_UPGRADE_TARGET`,
+  `ROUTERWR_ROOT` y `rw.update_url=` solo se compilan con
+  `-DRW_LICENSE_TEST_KEY`. En el binario release no aparece ninguno de esos
+  strings (`strings` = 0 ocurrencias).
+- Herramientas: `--hw` acepta `XXXX-XXXX-XXXX-XXXX` (se normaliza a 16 hex);
+  `--id` es opcional y se genera `RW-YYYYMMDD-XXXXXX`; `sign-file`/`verify-file`
+  firman y verifican manifiestos; `mkhdr --kind update` genera cabeceras de
+  actualización.
+- Release: `-D_FORTIFY_SOURCE=2 -fstack-protector-strong`, `strip` de host y
+  MIPS, y comprobación de que `RW_TEST_KEY_ENABLED` no aparece en los binarios
+  (falla el build si aparece). El workflow instala `libc6-dev-mips-cross`,
+  imprime versiones del toolchain, firma `dist/SHA256SUMS` con el secret
+  `RW_UPDATE_SIGNING_KEY` y el job de release falla si falta
+  `dist/SHA256SUMS.sig`.
+
+**Compilación y pruebas host**
+
+```bash
+sh scripts/build.sh            # host + MIPS + initramfs router y cliente (0 warnings)
+python3 tests/test_host.py     # 111 PASS
+```
+
+- `tests/test_host.py` — 111 PASS: los 70 checks anteriores más manifiesto sin
+  firmar rechazado, manifiesto firmado con clave que no es la de updates
+  rechazado, revocación aplicada desde manifiesto firmado (lista persistida,
+  `status: revoked`, sin features, no reimportable, bloquea `install`, otra
+  licencia sigue válida), reloj atrasado → `expired`, `id` generado, `hw` con
+  guiones normalizado, y `update_boot_apply` que no aplica un binario staged
+  manipulado ni un manifiesto manipulado y sí aplica el auténtico tras
+  reinstalar.
+- `tools/license.py selftest` y `sign-file`/`verify-file` con la clave de
+  updates de producción: firma de 512 hex verificada; las cabeceras
+  `src/update_prod_key.h` y `src/license_prod_key.h` coinciden byte a byte con
+  la clave pública de `keys/update-signing-key.json` y `keys/signing-key.json`.
+
+**Build de release simulado (copia limpia, `RW_RELEASE=1`)**
+
+- 0 warnings; `routerwr-host` 544 976 bytes y `routerwr-mips` 1 369 756 bytes
+  (stripped).
+- `grep -a RW_TEST_KEY_ENABLED` en ambos binarios: ausente.
+- `strings` en `routerwr-host`: 0 ocurrencias de `ROUTERWR_HWID`,
+  `ROUTERWR_UPDATE_URL`, `ROUTERWR_UPDATE_ASSET`, `ROUTERWR_UPGRADE_TARGET` y
+  `ROUTERWR_ROOT`.
+- Con `ROUTERWR_HWID=0123456789abcdef`: `software-id: cfdc77a437d8af5b` (se
+  ignora el override y se calcula del hardware real).
+- Licencia firmada con `tests/keys/test-key.json` → `failure: invalid license
+  signature`; licencia firmada con `keys/signing-key.json` → importada
+  (`RW-PROD-CHECK`, `pro`, `update,multiwan`).
+
+**Pruebas QEMU (`scripts/qemu-demo.py`) — 239 PASS, 0 FAIL**
+
+```bash
+python3 scripts/qemu-demo.py   # registro: out/demo-v13-security.log
+```
+
+- 6 checks nuevos respecto a v0.12 en la sección de actualizaciones: licencia
+  revocada válida antes, revocación desde manifiesto firmado, bloqueo de
+  `install`, otra licencia sigue válida, release sin firmar rechazado, release
+  firmado con otra clave rechazado; en `print detail`, `signature-url` y
+  `signed-manifest: yes`.
+- Resto de la demo (consola/web, TAP real, multi-WAN con dos TAP, fallback
+  socket): sin regresiones.
+
 ## 2026-12-16 — v0.12: licencias RSA-2048 y actualizaciones firmadas
 
 **Entorno**

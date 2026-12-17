@@ -35,6 +35,10 @@ int license_install(const char *text, char *err, size_t errn);
 int license_remove(void);
 int license_has_feature(const char *feature);
 int license_update_allowed(void);
+/* Append a license id to the persistent revocation list (called only for
+ * entries from a signed update manifest). Returns 1 if added, 0 if already
+ * present/invalid and -1 on write error. */
+int license_add_revoked(const char *id);
 const char *license_path(void);
 
 #endif

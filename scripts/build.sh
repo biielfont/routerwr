@@ -8,7 +8,7 @@ CC=${CC:-cc}
 # license tests can sign keys offline. Release builds set RW_RELEASE=1 and
 # only trust the production public key.
 if [ "${RW_RELEASE:-0}" = "1" ]; then
-    RW_CFLAGS=""
+    RW_CFLAGS="-D_FORTIFY_SOURCE=2 -fstack-protector-strong"
 else
     RW_CFLAGS="-DRW_LICENSE_TEST_KEY"
 fi
@@ -27,6 +27,19 @@ echo "[2/3] MIPS big-endian static build"
 make -C "$HERE" clean >/dev/null
 rm -f "$HERE"/src/*.o
 make -C "$HERE" CC="$CROSS" RW_CFLAGS="$RW_CFLAGS" LDFLAGS="-static -pthread" TARGET="$HERE/out/routerwr-mips"
+
+if [ "${RW_RELEASE:-0}" = "1" ]; then
+    echo "[release] stripping binaries and checking for test key material"
+    strip "$HERE/out/routerwr-host" 2>/dev/null || true
+    MSTRIP="${CROSS%gcc}strip"
+    if [ -x "$MSTRIP" ] || command -v "$MSTRIP" >/dev/null 2>&1; then
+        "$MSTRIP" "$HERE/out/routerwr-mips" || true
+    fi
+    if grep -a -q "RW_TEST_KEY_ENABLED" "$HERE/out/routerwr-host" "$HERE/out/routerwr-mips"; then
+        echo "error: test signing key marker found in a release binary" >&2
+        exit 1
+    fi
+fi
 
 if [ "${RW_NO_INITRAMFS:-0}" = "1" ]; then
     echo "[3/3] initramfs skipped (RW_NO_INITRAMFS=1)"

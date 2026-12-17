@@ -68,6 +68,34 @@ jobs:
           (cd dist && sha256sum routerwr-mips routerwr-x86_64 > SHA256SUMS)
           cat dist/SHA256SUMS
 
+      - name: Check release binaries contain no test keys
+        run: |
+          if grep -a -q "RW_TEST_KEY_ENABLED" dist/routerwr-mips dist/routerwr-x86_64; then
+            echo "::error::test signing key marker found in a release binary"
+            exit 1
+          fi
+          if strings dist/routerwr-mips dist/routerwr-x86_64 | grep -q "test-1"; then
+            echo "::error::test key identifier found in a release binary"
+            exit 1
+          fi
+
+      - name: Sign release manifest
+        env:
+          RW_UPDATE_SIGNING_KEY: ${{ secrets.RW_UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -n "$RW_UPDATE_SIGNING_KEY" ]; then
+            umask 077
+            printf '%s' "$RW_UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/update-key.json"
+            python3 tools/license.py sign-file --key "$RUNNER_TEMP/update-key.json" \
+              --in dist/SHA256SUMS --out dist/SHA256SUMS.sig
+            python3 tools/license.py verify-file --key "$RUNNER_TEMP/update-key.json" \
+              --in dist/SHA256SUMS --sig-file dist/SHA256SUMS.sig
+            rm -f "$RUNNER_TEMP/update-key.json"
+            cat dist/SHA256SUMS.sig
+          else
+            echo "::warning::RW_UPDATE_SIGNING_KEY secret is not set; the release will be unsigned and routers will refuse to install it"
+          fi
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -90,6 +118,13 @@ jobs:
         with:
           name: routerwr-build
           path: dist
+
+      - name: Require signed manifest
+        run: |
+          if [ ! -s dist/SHA256SUMS.sig ]; then
+            echo "::error::dist/SHA256SUMS.sig is missing; configure the RW_UPDATE_SIGNING_KEY repository secret (contents of keys/update-signing-key.json) and re-run"
+            exit 1
+          fi
 
       - name: Generate release notes
         run: |

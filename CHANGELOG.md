@@ -1,5 +1,22 @@
 # RouterWR Changelog
 
+## RouterWR 0.13.0 build (2026-12-17)
+
+RouterWR 0.13.0 build
+
+Architectures: mipsbe (static), x86_64.
+Workflow run: https://github.com/biielfont/routerwr/actions
+
+What's new in 0.13.0 (2026-12-17):
+
+*) update - release manifests are signed (SHA256SUMS.sig, RSA-2048) and verified against the update public key embedded in the router before any checksum, install or boot apply; TLS is no longer relied upon;
+*) update - boot apply re-verifies the signed manifest and the staged binary hash; edited staged binaries or manifests are not applied;
+*) update - signed revocation lines (revoke <license-id>) disable a license (status revoked, no features, install blocked);
+*) license - update permission re-verifies the license file on disk on every call; clock roll-back protection with routerwr.seen; software-id v2 includes all board MAC addresses;
+*) license - tools/license.py accepts dashed hardware ids, generates license ids when omitted, and adds sign-file/verify-file and mkhdr --kind update;
+*) build - release builds ignore ROUTERWR_HWID, ROUTERWR_ROOT, update URL/asset/target overrides; enable FORTIFY_SOURCE and stack protector, strip binaries and fail if test key material is present;
+*) build - GitHub Actions signs SHA256SUMS with the RW_UPDATE_SIGNING_KEY secret and refuses to publish a release without a signed manifest;
+
 ## RouterWR 0.12.0 build (2026-12-16)
 
 RouterWR 0.12.0 build

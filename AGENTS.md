@@ -5,6 +5,30 @@
 
 ## Estado
 
+- **v0.13 — Endurecimiento de licencias y actualizaciones**: verificación RSA
+  movida a `src/rsa.c`/`src/rsa.h` (compartida por licencia y update). El
+  manifiesto de update viaja firmado (`SHA256SUMS` + `SHA256SUMS.sig`, 512 hex,
+  RSA-2048 PKCS#1 v1.5 SHA-256) y `src/update.c` lo verifica contra
+  `src/update_prod_key.h` (`src/update_test_key.h` solo con
+  `-DRW_LICENSE_TEST_KEY`) antes de leer checksums, instalar o aplicar en boot;
+  TLS no es la defensa. `update_boot_apply()` reverifica manifiesto y hash del
+  staged. Revocación: líneas `revoke <id>` del manifiesto firmado se aplican a
+  `routerwr.revoked` junto a la licencia; estado `revoked` sin features, no
+  reimportable, bloquea `install`. `license_update_allowed()` reverifica desde
+  disco. Anti-rollback de reloj con `routerwr.seen` (margen 300 s). `software-id`
+  v2: `routerwr-hwid-v2|board|model|serial|macs=<todas>|arch`. `ROUTERWR_HWID`,
+  `ROUTERWR_ROOT`, `ROUTERWR_UPDATE_URL/ASSET`, `ROUTERWR_UPGRADE_TARGET` y
+  `rw.update_url=` solo existen con `-DRW_LICENSE_TEST_KEY`; release usa
+  `-D_FORTIFY_SOURCE=2 -fstack-protector-strong`, `strip` y falla si aparece
+  `RW_TEST_KEY_ENABLED`. `tools/license.py`: `--hw` acepta
+  `XXXX-XXXX-XXXX-XXXX`, `--id` opcional (`RW-YYYYMMDD-XXXXXX`), `sign-file`,
+  `verify-file`, `mkhdr --kind update`. Clave privada de updates offline:
+  `keys/update-signing-key.json` (no versionada); el workflow la toma del secret
+  `RW_UPDATE_SIGNING_KEY`, firma `dist/SHA256SUMS` en `dist/SHA256SUMS.sig` y el
+  job de release falla si falta la firma. Probado: host 111 PASS, QEMU 239 PASS
+  (`out/demo-v13-security.log`), release simulado en copia limpia (0 warnings,
+  sin marcador ni overrides, clave de test rechazada, clave de producción
+  aceptada).
 - **v0.12 — Licencias RSA-2048 y actualizaciones firmadas**: licencias
   `RW1.<base64url(payload)>.<base64url(firma RSA-2048 PKCS#1 v1.5 SHA-256)>`
   con payload `v=1;id=...;holder=...;hw=<16 hex|any>;level=<basic|pro>;features=update,multiwan;issued=<unix>;expires=<unix|0>`;
@@ -108,8 +132,8 @@
 cd routerwr
 sh scripts/build.sh          # host + MIPS + initramfs router y cliente
 sh scripts/qemu-run.sh       # consola interactiva
-python3 scripts/qemu-demo.py # 233 PASS, incluye licencia/update, web, TAP, multi-WAN y fallback
-python3 tests/test_host.py   # 70 PASS, licencias y update en host
+python3 scripts/qemu-demo.py # 239 PASS, incluye licencia/update firmado, web, TAP, multi-WAN y fallback
+python3 tests/test_host.py   # 111 PASS, licencias, update firmado, revocación y reloj en host
 python3 scripts/qemu-web-live.py # QEMU con web en 127.0.0.1:18080 para navegador
 python3 scripts/qemu-web-live.py --stop
 ```

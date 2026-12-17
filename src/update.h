@@ -13,6 +13,7 @@ typedef struct {
     char binary_name[64];
     char binary_url[384];
     char sha256_url[384];
+    char sha256_sig_url[384]; /* detached signature of SHA256SUMS */
     char sha256[65];         /* checksum of the published binary asset */
     char asset_sha256[65];   /* checksum of the staged binary */
     int available;           /* latest is newer than current */
@@ -23,6 +24,7 @@ typedef struct {
     int staged;              /* a verified update is staged on storage */
     char staged_version[32];
     char staged_sha256[65];
+    char staged_asset[64];   /* architecture asset name from the manifest */
     char staged_file[384];
     char staged_status[16];  /* installed (pending apply) or active */
 } rw_update;

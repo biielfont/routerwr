@@ -11,6 +11,7 @@
 #include "license.h"
 #include "board.h"
 #include "license_prod_key.h"
+#include "rsa.h"
 #include "sha256.h"
 #include "util.h"
 
@@ -65,22 +66,45 @@ static void lower_copy(char *dst, const char *src, size_t n)
     dst[i] = '\0';
 }
 
+static int mac_seen(const char *list, const char *mac)
+{
+    size_t n = strlen(mac);
+    const char *p = list;
+
+    while (*p != '\0') {
+        const char *e = strchr(p, ',');
+        size_t l = e ? (size_t)(e - p) : strlen(p);
+
+        if (l == n && strncmp(p, mac, n) == 0)
+            return 1;
+        if (e == NULL)
+            break;
+        p = e + 1;
+    }
+    return 0;
+}
+
 static void compute_hwid(void)
 {
+#ifdef RW_LICENSE_TEST_KEY
     const char *env = getenv("ROUTERWR_HWID");
-    char mac[32] = "none";
-    char seed[512];
+#endif
+    char macs[256] = "";
+    char seed[768];
     char hex[65];
     int i;
 
+#ifdef RW_LICENSE_TEST_KEY
     if (is_hex16(env)) {
         lower_copy(g_hwid, env, sizeof(g_hwid));
         return;
     }
+#endif
     for (i = 0; i < g_board.port_count; i++) {
         char path[256];
         char buf[32];
         int got;
+        size_t used, need;
 
         snprintf(path, sizeof(path), "/sys/class/net/%s/address",
                  g_board.ports[i].osname);
@@ -88,14 +112,23 @@ static void compute_hwid(void)
         if (got <= 0)
             continue;
         rw_trim(buf);
-        if (buf[0] != '\0' && strcmp(buf, "00:00:00:00:00:00") != 0) {
-            rw_strlcpy(mac, buf, sizeof(mac));
-            break;
-        }
+        if (buf[0] == '\0' || strcmp(buf, "00:00:00:00:00:00") == 0)
+            continue;
+        if (mac_seen(macs, buf))
+            continue;
+        used = strlen(macs);
+        need = strlen(buf) + (used > 0 ? 1 : 0);
+        if (used + need + 1 >= sizeof(macs))
+            continue;
+        if (used > 0)
+            macs[used++] = ',';
+        rw_strlcpy(macs + used, buf, sizeof(macs) - used);
     }
+    if (macs[0] == '\0')
+        rw_strlcpy(macs, "none", sizeof(macs));
     snprintf(seed, sizeof(seed),
-             "routerwr-hwid-v1|board=%s|model=%s|serial=%s|mac=%s|arch=%s",
-             g_board.id, g_board.model, g_board.serial, mac, g_board.arch);
+             "routerwr-hwid-v2|board=%s|model=%s|serial=%s|macs=%s|arch=%s",
+             g_board.id, g_board.model, g_board.serial, macs, g_board.arch);
     rw_sha256_hex(seed, strlen(seed), hex);
     rw_strlcpy(g_hwid, hex, 17);
 }
@@ -151,175 +184,6 @@ static int b64url_decode(const char *in, size_t inlen, unsigned char *out,
     return 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* RSA-2048 PKCS#1 v1.5 SHA-256 verification                           */
-/* ------------------------------------------------------------------ */
-
-#define BN_LIMBS 64 /* 2048 bits, 32-bit limbs */
-
-static int bn_cmp(const uint32_t *a, const uint32_t *b, int n)
-{
-    int i;
-
-    for (i = n - 1; i >= 0; i--) {
-        if (a[i] != b[i])
-            return a[i] > b[i] ? 1 : -1;
-    }
-    return 0;
-}
-
-static void bn_mul(uint32_t *out, const uint32_t *a, const uint32_t *b, int n)
-{
-    int i, j;
-
-    memset(out, 0, sizeof(uint32_t) * (size_t)(2 * n));
-    for (i = 0; i < n; i++) {
-        uint64_t carry = 0;
-
-        for (j = 0; j < n; j++) {
-            uint64_t cur = (uint64_t)out[i + j] + (uint64_t)a[i] * b[j] + carry;
-
-            out[i + j] = (uint32_t)cur;
-            carry = cur >> 32;
-        }
-        out[i + n] = (uint32_t)carry;
-    }
-}
-
-/* r = x mod m, where x has xlen limbs and 0 <= x < 2^(32*n), m has n limbs
- * with m < 2^(32*n). Uses shift-and-subtract so it is easy to audit. */
-static void bn_mod(uint32_t *r, const uint32_t *x, int xlen, const uint32_t *m,
-                   int n)
-{
-    int bit;
-
-    memset(r, 0, sizeof(uint32_t) * (size_t)n);
-    for (bit = xlen * 32 - 1; bit >= 0; bit--) {
-        uint32_t carry = (x[bit / 32] >> (bit % 32)) & 1U;
-        uint32_t overflow = 0;
-        int i;
-
-        for (i = 0; i < n; i++) {
-            uint32_t next = r[i] >> 31;
-
-            r[i] = (r[i] << 1) | carry;
-            carry = next;
-        }
-        overflow = carry;
-        if (overflow || bn_cmp(r, m, n) >= 0) {
-            uint32_t borrow = 0;
-
-            for (i = 0; i < n; i++) {
-                uint64_t sub = (uint64_t)m[i] + borrow;
-
-                borrow = ((uint64_t)r[i] < sub) ? 1U : 0U;
-                r[i] = (uint32_t)((uint64_t)r[i] - sub);
-            }
-        }
-    }
-}
-
-static void bn_powmod(uint32_t *res, const uint32_t *base_in, uint32_t e,
-                      const uint32_t *m, int n)
-{
-    uint32_t base[BN_LIMBS];
-    uint32_t prod[BN_LIMBS * 2];
-    uint32_t tmp[BN_LIMBS];
-
-    memcpy(base, base_in, sizeof(uint32_t) * (size_t)n);
-    memset(res, 0, sizeof(uint32_t) * (size_t)n);
-    res[0] = 1;
-    while (e > 0) {
-        if (e & 1U) {
-            bn_mul(prod, res, base, n);
-            bn_mod(tmp, prod, 2 * n, m, n);
-            memcpy(res, tmp, sizeof(uint32_t) * (size_t)n);
-        }
-        e >>= 1;
-        if (e > 0) {
-            bn_mul(prod, base, base, n);
-            bn_mod(tmp, prod, 2 * n, m, n);
-            memcpy(base, tmp, sizeof(uint32_t) * (size_t)n);
-        }
-    }
-}
-
-static void bn_from_be(uint32_t *out, int n, const unsigned char *in, int len)
-{
-    int i;
-
-    memset(out, 0, sizeof(uint32_t) * (size_t)n);
-    for (i = 0; i < len; i++) {
-        unsigned char b = in[len - 1 - i];
-
-        out[i / 4] |= (uint32_t)b << (8 * (i % 4));
-    }
-}
-
-static void bn_to_be(unsigned char *out, int len, const uint32_t *in, int n)
-{
-    int i;
-
-    for (i = 0; i < len; i++) {
-        uint32_t v = i / 4 < n ? in[i / 4] : 0;
-
-        out[len - 1 - i] = (unsigned char)((v >> (8 * (i % 4))) & 0xff);
-    }
-}
-
-static int rsa_verify_sha256(const unsigned char *n_be, int k, unsigned long e,
-                             const unsigned char *msg, size_t msglen,
-                             const unsigned char *sig)
-{
-    static const unsigned char digest_info[] = {
-        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65,
-        0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20
-    };
-    uint32_t mod[BN_LIMBS], s[BN_LIMBS], m[BN_LIMBS];
-    unsigned char em[256];
-    unsigned char expected[256];
-    unsigned char digest[32];
-    size_t ps_len;
-    int n;
-
-    if (k != 256 || k > (int)sizeof(em))
-        return 0;
-    n = k / 4;
-    bn_from_be(mod, n, n_be, k);
-    if (mod[n - 1] == 0)
-        return 0;
-    bn_from_be(s, n, sig, k);
-    if (bn_cmp(s, mod, n) >= 0)
-        return 0;
-    bn_powmod(m, s, (uint32_t)e, mod, n);
-    bn_to_be(em, k, m, n);
-
-    {
-        rw_sha256_ctx ctx;
-
-        rw_sha256_init(&ctx);
-        rw_sha256_update(&ctx, msg, msglen);
-        rw_sha256_final(&ctx, digest);
-    }
-    if ((size_t)k < sizeof(digest_info) + sizeof(digest) + 11)
-        return 0;
-    ps_len = (size_t)k - 3 - sizeof(digest_info) - sizeof(digest);
-    expected[0] = 0x00;
-    expected[1] = 0x01;
-    memset(expected + 2, 0xff, ps_len);
-    expected[2 + ps_len] = 0x00;
-    memcpy(expected + 3 + ps_len, digest_info, sizeof(digest_info));
-    memcpy(expected + 3 + ps_len + sizeof(digest_info), digest, sizeof(digest));
-    {
-        unsigned char diff = 0;
-        size_t i;
-
-        for (i = 0; i < (size_t)k; i++)
-            diff |= (unsigned char)(em[i] ^ expected[i]);
-        return diff == 0;
-    }
-}
-
 typedef struct {
     const unsigned char *n;
     int size;
@@ -335,16 +199,27 @@ static const rw_pubkey g_pubkeys[] = {
 #endif
 };
 
+#ifdef RW_LICENSE_TEST_KEY
+/* Present only in test builds. The release workflow greps the published
+ * binaries for this string and fails if it appears, so a release can never
+ * trust the test keys by accident. */
+char rw_test_key_marker[] = "RW_TEST_KEY_ENABLED";
+#endif
+
 static int verify_signature(const unsigned char *msg, size_t msglen,
                             const unsigned char *sig, size_t siglen)
 {
     size_t i;
 
+#ifdef RW_LICENSE_TEST_KEY
+    if (rw_test_key_marker[0] == '\0')
+        return 0;
+#endif
     for (i = 0; i < sizeof(g_pubkeys) / sizeof(g_pubkeys[0]); i++) {
         if ((int)siglen != g_pubkeys[i].size)
             continue;
-        if (rsa_verify_sha256(g_pubkeys[i].n, g_pubkeys[i].size,
-                              g_pubkeys[i].e, msg, msglen, sig))
+        if (rw_rsa_verify_sha256(g_pubkeys[i].n, g_pubkeys[i].size,
+                                 g_pubkeys[i].e, msg, msglen, sig, siglen))
             return 1;
     }
     return 0;
@@ -405,6 +280,143 @@ static int valid_features(const char *s)
     return 1;
 }
 
+/* ------------------------------------------------------------------ */
+/* Side files stored next to the license key                           */
+/* ------------------------------------------------------------------ */
+
+static void license_aux_path(const char *name, char *out, size_t n)
+{
+    char base[480];
+    char *slash;
+
+    rw_strlcpy(base, board_config_path(), sizeof(base));
+    slash = strrchr(base, '/');
+    if (slash != NULL) {
+        *slash = '\0';
+        snprintf(out, n, "%s/%s", base, name);
+    } else {
+        rw_strlcpy(out, name, n);
+    }
+}
+
+/* Clock roll-back protection: remember the latest wall-clock time seen when a
+ * license was verified and never evaluate expiry earlier than that. */
+static int64_t license_seen_read(void)
+{
+    char path[512], buf[32];
+    char *end = NULL;
+    long long v;
+
+    license_aux_path("routerwr.seen", path, sizeof(path));
+    if (rw_read_file(path, buf, sizeof(buf)) <= 0)
+        return 0;
+    rw_trim(buf);
+    v = strtoll(buf, &end, 10);
+    if (end == buf || v < 0)
+        return 0;
+    return (int64_t)v;
+}
+
+static void license_seen_write(int64_t t)
+{
+    char path[512], buf[32];
+
+    license_aux_path("routerwr.seen", path, sizeof(path));
+    snprintf(buf, sizeof(buf), "%lld\n", (long long)t);
+    rw_write_file_atomic(path, buf);
+}
+
+static int64_t license_effective_now(void)
+{
+    int64_t now = (int64_t)time(NULL);
+    int64_t seen = license_seen_read();
+
+    if (now + 300 < seen) {
+        rw_log(1, "license",
+               "system clock is behind the last seen time; using last seen time");
+        return seen;
+    }
+    if (now > seen + 60)
+        license_seen_write(now);
+    return now;
+}
+
+/* Revocation list: one license id per line, only ever appended from a signed
+ * update manifest (see update.c). */
+static int license_is_revoked(const char *id)
+{
+    char path[512], line[128];
+    FILE *f;
+
+    if (id == NULL || id[0] == '\0')
+        return 0;
+    license_aux_path("routerwr.revoked", path, sizeof(path));
+    f = fopen(path, "r");
+    if (f == NULL)
+        return 0;
+    while (fgets(line, sizeof(line), f) != NULL) {
+        char *nl = strpbrk(line, "\r\n");
+
+        if (nl != NULL)
+            *nl = '\0';
+        if (strcmp(line, id) == 0) {
+            fclose(f);
+            return 1;
+        }
+    }
+    fclose(f);
+    return 0;
+}
+
+int license_add_revoked(const char *id)
+{
+    char path[512], buf[4096];
+    size_t used, i, len;
+    FILE *f;
+
+    if (id == NULL)
+        return 0;
+    len = strlen(id);
+    if (len == 0 || len > 48)
+        return 0;
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)id[i];
+
+        if (c < 33 || c > 126 || c == ';' || c == '=')
+            return 0;
+    }
+    if (license_is_revoked(id))
+        return 0;
+    license_aux_path("routerwr.revoked", path, sizeof(path));
+    buf[0] = '\0';
+    f = fopen(path, "r");
+    if (f != NULL) {
+        used = fread(buf, 1, sizeof(buf) - 1, f);
+        buf[used] = '\0';
+        fclose(f);
+    }
+    used = strlen(buf);
+    if (used > 0 && buf[used - 1] != '\n') {
+        if (used + 2 >= sizeof(buf))
+            return -1;
+        buf[used++] = '\n';
+        buf[used] = '\0';
+    }
+    if (used + len + 2 >= sizeof(buf))
+        return -1;
+    memcpy(buf + used, id, len);
+    used += len;
+    buf[used++] = '\n';
+    buf[used] = '\0';
+    if (rw_write_file_atomic(path, buf) != 0)
+        return -1;
+    if (g_license.present && g_license.id[0] != '\0' &&
+        strcmp(g_license.id, id) == 0)
+        license_load();
+    rw_log(1, "license", "license %s revoked", id);
+    return 1;
+}
+
 static void license_reset(rw_license *l, const char *status, const char *error)
 {
     memset(l, 0, sizeof(*l));
@@ -431,7 +443,7 @@ static int license_verify_text(const char *text, rw_license *out)
     char *save = NULL;
     char *tok;
     size_t i;
-    int64_t now = (int64_t)time(NULL);
+    int64_t now;
 
     license_reset(out, "malformed", "invalid license format");
 
@@ -558,8 +570,6 @@ static int license_verify_text(const char *text, rw_license *out)
     if (out->expires != 0 && out->expires <= out->issued)
         goto malformed;
 
-    out->hw_ok = strcmp(fields[3], "any") == 0 || !strcmp(fields[3], g_hwid);
-    out->expired = out->expires != 0 && now >= out->expires;
     if (!out->signature_ok) {
         rw_strlcpy(out->status, "invalid-signature", sizeof(out->status));
         rw_strlcpy(out->error, "invalid license signature", sizeof(out->error));
@@ -567,11 +577,22 @@ static int license_verify_text(const char *text, rw_license *out)
         out->expires = 0;
         return -1;
     }
+    now = license_effective_now();
+    out->hw_ok = strcmp(fields[3], "any") == 0 || !strcmp(fields[3], g_hwid);
+    out->expired = out->expires != 0 && now >= out->expires;
     rw_strlcpy(out->id, fields[1], sizeof(out->id));
     rw_strlcpy(out->holder, fields[2], sizeof(out->holder));
     rw_strlcpy(out->hw, fields[3], sizeof(out->hw));
     rw_strlcpy(out->level, fields[4], sizeof(out->level));
     rw_strlcpy(out->features, fields[5], sizeof(out->features));
+    if (license_is_revoked(out->id)) {
+        rw_strlcpy(out->status, "revoked", sizeof(out->status));
+        rw_strlcpy(out->error, "license has been revoked",
+                   sizeof(out->error));
+        memset(out->features, 0, sizeof(out->features));
+        out->level[0] = '\0';
+        return -1;
+    }
     if (!out->hw_ok) {
         rw_strlcpy(out->status, "hardware-mismatch", sizeof(out->status));
         snprintf(out->error, sizeof(out->error),
@@ -612,17 +633,8 @@ malformed:
 const char *license_path(void)
 {
     static char path[512];
-    char base[480];
-    char *slash;
 
-    rw_strlcpy(base, board_config_path(), sizeof(base));
-    slash = strrchr(base, '/');
-    if (slash != NULL) {
-        *slash = '\0';
-        snprintf(path, sizeof(path), "%s/routerwr.lic", base);
-    } else {
-        rw_strlcpy(path, "routerwr.lic", sizeof(path));
-    }
+    license_aux_path("routerwr.lic", path, sizeof(path));
     return path;
 }
 
@@ -699,15 +711,15 @@ int license_remove(void)
     return 0;
 }
 
-int license_has_feature(const char *feature)
+static int license_features_contain(const char *features, const char *feature)
 {
     char buf[128];
     char *save = NULL;
     char *tok;
 
-    if (!g_license.valid || feature == NULL)
+    if (feature == NULL || features == NULL)
         return 0;
-    rw_strlcpy(buf, g_license.features, sizeof(buf));
+    rw_strlcpy(buf, features, sizeof(buf));
     for (tok = strtok_r(buf, ",", &save); tok != NULL;
          tok = strtok_r(NULL, ",", &save)) {
         if (!strcmp(tok, feature))
@@ -716,7 +728,27 @@ int license_has_feature(const char *feature)
     return 0;
 }
 
+int license_has_feature(const char *feature)
+{
+    if (!g_license.valid)
+        return 0;
+    return license_features_contain(g_license.features, feature);
+}
+
+/* Privileged actions must not trust the copy cached in memory: verify the
+ * license file currently on storage again (signature, hardware, revocation,
+ * expiry and feature) on every call. */
 int license_update_allowed(void)
 {
-    return license_has_feature("update");
+    char path[512], buf[RW_LICENSE_MAX];
+    rw_license tmp;
+    int n;
+
+    rw_strlcpy(path, license_path(), sizeof(path));
+    n = rw_read_file(path, buf, sizeof(buf));
+    if (n < 0 || strlen(buf) >= RW_LICENSE_MAX - 1)
+        return 0;
+    if (license_verify_text(buf, &tmp) != 0 || !tmp.valid)
+        return 0;
+    return license_features_contain(tmp.features, "update");
 }

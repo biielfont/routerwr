@@ -17,11 +17,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 HOST = os.environ.get("ROUTERWR_HOST", os.path.join(ROOT, "out", "routerwr-host"))
 TEST_KEY = os.path.join(HERE, "keys", "test-key.json")
+UPDATE_TEST_KEY = os.path.join(HERE, "keys", "update-test-key.json")
 HWID = "0123456789abcdef"
 
 spec = importlib.util.spec_from_file_location("rw_license_tool",
@@ -109,35 +111,53 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
-def serve_release(version, binary, base, sums_override=None, tag=None):
+def serve_release(version, binary, base, sums_override=None, tag=None,
+                  revokes=None, signed=True, update_key=None):
+    """Publish a fixture release. The manifest is signed with the update test
+    key unless signed=False (missing asset) or update_key is given."""
     h = hashlib.sha256(binary).hexdigest()
     sums = sums_override if sums_override is not None else "%s  routerwr-mips\n" % h
+    for lic_id in (revokes or []):
+        sums += "revoke %s\n" % lic_id
     notes = "What's new in %s (2026-12-16):\n\n*) update - fixture release;\n" % version
+    assets = [
+        {
+            "name": "routerwr-mips",
+            "content_type": "application/octet-stream",
+            "size": len(binary),
+            "browser_download_url": base + "/download/routerwr-mips",
+        },
+        {
+            "name": "SHA256SUMS",
+            "content_type": "text/plain",
+            "size": len(sums),
+            "browser_download_url": base + "/download/SHA256SUMS",
+        },
+    ]
+    payloads = {
+        "/latest.json": b"",
+        "/download/routerwr-mips": binary,
+        "/download/SHA256SUMS": sums.encode(),
+    }
+    if signed:
+        key = update_key if update_key is not None else L.load_key(UPDATE_TEST_KEY)
+        sig = L.sign_bytes(key, sums.encode()).hex() + "\n"
+        assets.append({
+            "name": "SHA256SUMS.sig",
+            "content_type": "text/plain",
+            "size": len(sig),
+            "browser_download_url": base + "/download/SHA256SUMS.sig",
+        })
+        payloads["/download/SHA256SUMS.sig"] = sig.encode()
     doc = {
         "tag_name": tag if tag is not None else "v" + version,
         "name": "RouterWR %s" % version,
         "body": notes,
         "html_url": "https://github.com/biielfont/routerwr/releases/tag/v%s" % version,
-        "assets": [
-            {
-                "name": "routerwr-mips",
-                "content_type": "application/octet-stream",
-                "size": len(binary),
-                "browser_download_url": base + "/download/routerwr-mips",
-            },
-            {
-                "name": "SHA256SUMS",
-                "content_type": "text/plain",
-                "size": len(sums),
-                "browser_download_url": base + "/download/SHA256SUMS",
-            },
-        ],
+        "assets": assets,
     }
-    ReleaseHandler.payloads = {
-        "/latest.json": json.dumps(doc).encode(),
-        "/download/routerwr-mips": binary,
-        "/download/SHA256SUMS": sums.encode(),
-    }
+    payloads["/latest.json"] = json.dumps(doc).encode()
+    ReleaseHandler.payloads = payloads
 
 
 def main():
@@ -335,6 +355,106 @@ def main():
         check("update print keeps last good check",
               "latest-version: %s" % newer in out and
               "status: new version available" in out, out)
+
+        # --- boot apply re-verifies the signed manifest ---------------------
+        serve_release(newer, binary, base)
+        ok(root, "/system package update install", extra=apply_env)
+        with open(staged, "ab") as f:
+            f.write(b"X")
+        with open(target, "wb") as f:
+            f.write(b"old-target")
+        out = ok(root, "/system package update print", extra=apply_env)
+        check("tampered staged binary is not applied on boot",
+              open(target, "rb").read() == b"old-target", out)
+        ok(root, "/system package update install", extra=apply_env)
+        sums_file = os.path.join(root, "etc", "routerwr", "upgrade", "SHA256SUMS")
+        with open(sums_file, "a", encoding="utf-8") as f:
+            f.write("revoke EVIL\n")
+        out = ok(root, "/system package update print", extra=apply_env)
+        check("tampered manifest blocks boot apply",
+              open(target, "rb").read() == b"old-target", out)
+        ok(root, "/system package update install", extra=apply_env)
+        out = ok(root, "/system package update print", extra=apply_env)
+        check("authentic staged update applies on boot after re-install",
+              open(target, "rb").read() == binary, out)
+
+        # --- manifest signature -------------------------------------------
+        serve_release(newer, binary, base, signed=False)
+        out = fail(root, "/system package update install", extra=apply_env)
+        check("unsigned release rejected", "not signed" in out, out)
+
+        serve_release(newer, binary, base, update_key=key)
+        out = fail(root, "/system package update install", extra=apply_env)
+        check("manifest signed with wrong key rejected",
+              "manifest signature is invalid" in out, out)
+
+        # --- license revocation from a signed manifest ---------------------
+        serve_release(newer, binary, base, revokes=["RW-TEST-0001"])
+        out = ok(root, "/system package update check-for-updates", extra=env)
+        check("signed revocation applied by check",
+              "latest-version: %s" % newer in out, out)
+        revoked_file = os.path.join(root, "etc", "routerwr.revoked")
+        check("revocation list persisted",
+              os.path.exists(revoked_file) and "RW-TEST-0001" in
+              open(revoked_file, encoding="utf-8").read(), revoked_file)
+        out = ok(root, "/system license print")
+        check("revoked license reported",
+              "status: revoked" in out and "license-id: RW-TEST-0001" in out, out)
+        out = ok(root, "/system resource print")
+        check("revoked license gives no features",
+              "license: revoked" in out and "license-level: -" in out, out)
+        out = fail(root, "/system package update install", extra=apply_env)
+        check("revoked license cannot install", "license" in out, out)
+        out = fail(root, "/system license import key=" + valid)
+        check("revoked license cannot be re-imported", "revoked" in out, out)
+
+        fresh = L.make_license(key, "RW-TEST-0002", "Host Test 2", HWID, "pro",
+                               None, 1700000000, 0)
+        out = ok(root, "/system license import key=" + fresh)
+        check("fresh license works after revocation",
+              "imported license: id=RW-TEST-0002" in out, out)
+        serve_release(newer, binary, base)
+        out = ok(root, "/system package update install", extra=apply_env)
+        check("signed release installs again",
+              "staged-update: yes" in out and
+              "staged-version: %s" % newer in out, out)
+
+        # --- clock roll-back protection ------------------------------------
+        future_exp = int(time.time()) + 365 * 86400
+        clk = L.make_license(key, "RW-CLOCK", "Clock", HWID, "pro", None,
+                             1700000000, future_exp)
+        out = ok(root, "/system license import key=" + clk)
+        check("time-limited license accepted with current clock",
+              "imported license: id=RW-CLOCK" in out, out)
+        seen_file = os.path.join(root, "etc", "routerwr.seen")
+        with open(seen_file, "w", encoding="utf-8") as f:
+            f.write("%d\n" % (int(time.time()) + 10 * 365 * 86400))
+        out = ok(root, "/system license print")
+        check("time-limited license expires when clock is rolled back",
+              "status: expired" in out, out)
+        out = ok(root, "/system resource print")
+        check("rolled-back license gives no features",
+              "license: expired" in out and "license-level: -" in out, out)
+        if os.path.exists(seen_file):
+            os.remove(seen_file)
+        out = ok(root, "/system license print")
+        check("license valid again with moving-forward clock",
+              "status: valid" in out and "license-id: RW-CLOCK" in out, out)
+
+        # --- license id/hwid input normalization ---------------------------
+        auto_id = L.generate_license_id()
+        check("generated license id format",
+              bool(re.match(r"^RW-\d{8}-[0-9A-F]{6}$", auto_id)), auto_id)
+        dash = L.make_license(key, auto_id, "Dashed", "0123-4567-89AB-CDEF",
+                              "basic", None, 1700000000, 0)
+        check("dashed hardware id normalized in payload",
+              ";hw=0123456789abcdef;" in L.parse_license(dash)["payload"],
+              dash[:80])
+        out = ok(root, "/system license import key=" + dash)
+        out = ok(root, "/system license print")
+        check("dashed hwid license valid on this hardware",
+              "status: valid" in out and
+              "licensed-hardware: %s" % HWID in out, out)
 
         srv.shutdown()
         srv.server_close()

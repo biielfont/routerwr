@@ -1,16 +1,24 @@
 /* RouterWR self-update.
  *
- * Checks the GitHub Releases API (or a URL given by ROUTERWR_UPDATE_URL or
- * the kernel command line rw.update_url=...), compares semantic versions,
- * downloads the architecture asset plus SHA256SUMS with BusyBox wget and
- * stages the verified binary under <storage>/upgrade. Installing requires a
- * valid license with the "update" feature.
+ * Checks the GitHub Releases API (or, in test builds only, a URL given by
+ * ROUTERWR_UPDATE_URL or the kernel command line rw.update_url=...), compares
+ * semantic versions, downloads the architecture asset plus SHA256SUMS and its
+ * detached RSA signature SHA256SUMS.sig with BusyBox wget and stages the
+ * verified binary under <storage>/upgrade.
+ *
+ * SHA256SUMS is trusted only after its RSA-2048 signature verifies against
+ * the update public key embedded in the binary; TLS is not relied upon.
+ * Signed "revoke <license-id>" lines in the manifest are applied to the
+ * persistent revocation list. Installing requires a valid, non-revoked
+ * license with the "update" feature.
  */
 #define _GNU_SOURCE
 #include "update.h"
 #include "board.h"
 #include "license.h"
+#include "rsa.h"
 #include "sha256.h"
+#include "update_prod_key.h"
 #include "util.h"
 
 #include <ctype.h>
@@ -23,9 +31,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef RW_LICENSE_TEST_KEY
+#include "update_test_key.h"
+#endif
+
 #define RW_UPDATE_DEFAULT_URL \
     "https://api.github.com/repos/biielfont/routerwr/releases/latest"
 #define RW_UPDATE_SUMS "SHA256SUMS"
+#define RW_UPDATE_SUMS_SIG "SHA256SUMS.sig"
 #define RW_UPDATE_MAX_JSON (512 * 1024)
 
 rw_update g_update;
@@ -39,6 +52,7 @@ const char *update_url(void)
         return url;
     done = 1;
     url[0] = '\0';
+#ifdef RW_LICENSE_TEST_KEY
     {
         const char *env = getenv("ROUTERWR_UPDATE_URL");
 
@@ -64,6 +78,7 @@ const char *update_url(void)
             }
         }
     }
+#endif
     if (url[0] == '\0')
         rw_strlcpy(url, RW_UPDATE_DEFAULT_URL, sizeof(url));
     return url;
@@ -72,10 +87,12 @@ const char *update_url(void)
 const char *update_asset_name(void)
 {
     static char name[64];
+#if defined(RW_LICENSE_TEST_KEY)
     const char *env = getenv("ROUTERWR_UPDATE_ASSET");
 
     if (env != NULL && env[0] != '\0')
         return env;
+#endif
     if (rw_starts(g_board.arch, "mips"))
         rw_strlcpy(name, "routerwr-mips", sizeof(name));
     else if (!strcmp(g_board.arch, "x86_64") || !strcmp(g_board.arch, "amd64"))
@@ -136,9 +153,10 @@ static void state_write(void)
 
     state_path(path, sizeof(path));
     snprintf(text, sizeof(text),
-             "version=%s\nsha256=%s\nfile=%s\nstatus=%s\n",
+             "version=%s\nsha256=%s\nasset=%s\nfile=%s\nstatus=%s\n",
              g_update.staged_version, g_update.staged_sha256,
-             rw_basename(g_update.staged_file), g_update.staged_status);
+             g_update.staged_asset, rw_basename(g_update.staged_file),
+             g_update.staged_status);
     if (rw_write_file_atomic(path, text) != 0)
         rw_log(2, "update", "cannot write %s: %s", path, strerror(errno));
 }
@@ -149,6 +167,7 @@ static void state_read(void)
     char line[512];
     FILE *f;
     char version[32] = "", sha[65] = "", file[160] = "", status[16] = "";
+    char asset[64] = "";
     char dir[384];
 
     state_path(path, sizeof(path));
@@ -164,6 +183,8 @@ static void state_read(void)
             rw_strlcpy(version, line + 8, sizeof(version));
         else if (rw_starts(line, "sha256="))
             rw_strlcpy(sha, line + 7, sizeof(sha));
+        else if (rw_starts(line, "asset="))
+            rw_strlcpy(asset, line + 6, sizeof(asset));
         else if (rw_starts(line, "file="))
             rw_strlcpy(file, line + 5, sizeof(file));
         else if (rw_starts(line, "status="))
@@ -175,6 +196,7 @@ static void state_read(void)
     g_update.staged = 1;
     rw_strlcpy(g_update.staged_version, version, sizeof(g_update.staged_version));
     rw_strlcpy(g_update.staged_sha256, sha, sizeof(g_update.staged_sha256));
+    rw_strlcpy(g_update.staged_asset, asset, sizeof(g_update.staged_asset));
     rw_strlcpy(g_update.staged_status, status[0] ? status : "installed",
                sizeof(g_update.staged_status));
     storage_dir("upgrade", dir, sizeof(dir));
@@ -210,10 +232,12 @@ static void check_state_write(void)
     check_path(path, sizeof(path));
     snprintf(text, sizeof(text),
              "latest=%s\nname=%s\nrelease_url=%s\nbinary_name=%s\n"
-             "binary_url=%s\nsha256_url=%s\nlast_check=%lld\nlast_check_str=%s\n"
+             "binary_url=%s\nsha256_url=%s\nsignature_url=%s\n"
+             "last_check=%lld\nlast_check_str=%s\n"
              "available=%d\n",
              g_update.latest, g_update.name, g_update.release_url,
              g_update.binary_name, g_update.binary_url, g_update.sha256_url,
+             g_update.sha256_sig_url,
              (long long)g_update.last_check, g_update.last_check_str,
              g_update.available);
     if (rw_write_file_atomic(path, text) != 0)
@@ -256,6 +280,9 @@ static void check_state_read(void)
         else if (rw_starts(line, "sha256_url="))
             rw_strlcpy(g_update.sha256_url, line + 11,
                        sizeof(g_update.sha256_url));
+        else if (rw_starts(line, "signature_url="))
+            rw_strlcpy(g_update.sha256_sig_url, line + 14,
+                       sizeof(g_update.sha256_sig_url));
         else if (rw_starts(line, "last_check="))
             g_update.last_check = strtoll(line + 11, NULL, 10);
         else if (rw_starts(line, "last_check_str="))
@@ -638,6 +665,141 @@ static int parse_sums(const char *text, const char *asset, char out[65])
 }
 
 /* ------------------------------------------------------------------ */
+/* Manifest signature and revocations                                  */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    const unsigned char *n;
+    int size;
+    unsigned long e;
+} rw_update_pubkey;
+
+static const rw_update_pubkey g_update_pubkeys[] = {
+    { RW_UPDATE_PROD_PUBKEY_N, RW_UPDATE_PROD_PUBKEY_SIZE,
+      RW_UPDATE_PROD_PUBKEY_E },
+#ifdef RW_LICENSE_TEST_KEY
+    { RW_UPDATE_TEST_PUBKEY_N, RW_UPDATE_TEST_PUBKEY_SIZE,
+      RW_UPDATE_TEST_PUBKEY_E },
+#endif
+};
+
+/* The signature file holds the 256-byte RSA-2048 signature as 512 hex
+ * characters (a trailing newline is fine). The signature covers the exact
+ * bytes of SHA256SUMS as downloaded. */
+static int verify_manifest(const char *sums, size_t sums_len,
+                           const char *sighex)
+{
+    unsigned char sig[256];
+    char hex[520];
+    size_t i;
+
+    if (sighex == NULL || sums == NULL)
+        return 0;
+    rw_strlcpy(hex, sighex, sizeof(hex));
+    rw_trim(hex);
+    if (strlen(hex) != 512)
+        return 0;
+    for (i = 0; i < 512; i++) {
+        if (!isxdigit((unsigned char)hex[i]))
+            return 0;
+    }
+    if (rw_hex_decode(hex, sig, sizeof(sig)) != (int)sizeof(sig))
+        return 0;
+    for (i = 0; i < sizeof(g_update_pubkeys) / sizeof(g_update_pubkeys[0]);
+         i++) {
+        const rw_update_pubkey *k = &g_update_pubkeys[i];
+
+        if (k->size != (int)sizeof(sig))
+            continue;
+        if (rw_rsa_verify_sha256(k->n, k->size, k->e,
+                                 (const unsigned char *)sums, sums_len, sig,
+                                 sizeof(sig)))
+            return 1;
+    }
+    return 0;
+}
+
+/* Apply "revoke <license-id>" lines from an already-verified manifest. */
+static void apply_revocations(const char *sums)
+{
+    const char *p = sums;
+
+    while (p != NULL && *p != '\0') {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+
+        while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' '))
+            len--;
+        if (len > 7 && strncmp(p, "revoke ", 7) == 0) {
+            char id[64];
+            size_t ilen = len - 7;
+            char *s = (char *)p + 7;
+
+            while (ilen > 0 && *s == ' ') {
+                s++;
+                ilen--;
+            }
+            if (ilen > 0 && ilen < sizeof(id)) {
+                memcpy(id, s, ilen);
+                id[ilen] = '\0';
+                if (license_add_revoked(id) > 0)
+                    rw_log(1, "update",
+                           "applied license revocation %s from signed manifest",
+                           id);
+            }
+        }
+        if (eol == NULL)
+            break;
+        p = eol + 1;
+    }
+}
+
+/* Fetch and verify SHA256SUMS/SHA256SUMS.sig to refresh the revocation list
+ * during a check. Failures are logged and ignored: the check itself does not
+ * depend on revocation data, and install verifies the manifest strictly. */
+static void refresh_revocations(const char *sumurl, const char *sigurl)
+{
+    char dir[384], sp[512], gp[512], err[192];
+    char *sums = NULL, *sig = NULL;
+    size_t sl = 0, gl = 0;
+
+    storage_dir("upgrade", dir, sizeof(dir));
+    if (rw_mkdir_p(dir, 0755) != 0)
+        return;
+    /* Separate scratch names so a check never overwrites the signed
+     * manifest kept for the staged update (verified at boot). */
+    snprintf(sp, sizeof(sp), "%s/check-sums", dir);
+    snprintf(gp, sizeof(gp), "%s/check-sums.sig", dir);
+    unlink(sp);
+    unlink(gp);
+    if (fetch(sumurl, sp, err, sizeof(err)) != 0) {
+        rw_log(1, "update", "revocation manifest unavailable: %s", err);
+        goto out;
+    }
+    if (fetch(sigurl, gp, err, sizeof(err)) != 0) {
+        rw_log(1, "update", "revocation signature unavailable: %s", err);
+        goto out;
+    }
+    sums = read_all(sp, 65536, &sl);
+    sig = read_all(gp, 4096, &gl);
+    if (sums == NULL || sig == NULL) {
+        rw_log(1, "update", "cannot read revocation manifest");
+        goto out;
+    }
+    if (!verify_manifest(sums, sl, sig)) {
+        rw_log(2, "update",
+               "ignoring revocation data: manifest signature is invalid");
+        goto out;
+    }
+    apply_revocations(sums);
+out:
+    free(sums);
+    free(sig);
+    unlink(sp);
+    unlink(gp);
+}
+
+/* ------------------------------------------------------------------ */
 /* Check and install                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -648,7 +810,7 @@ int update_check(char *err, size_t errn)
     size_t len = 0;
     char tag[64] = "", name[160] = "", html[384] = "", body[2048] = "";
     char asset[64];
-    char binurl[384] = "", sumurl[384] = "";
+    char binurl[384] = "", sumurl[384] = "", sigurl[384] = "";
     char latest[32];
     int rc = -1;
 
@@ -689,6 +851,7 @@ int update_check(char *err, size_t errn)
     json_get_string(json, "body", body, sizeof(body), NULL);
     find_asset_url(json, asset, binurl, sizeof(binurl));
     find_asset_url(json, RW_UPDATE_SUMS, sumurl, sizeof(sumurl));
+    find_asset_url(json, RW_UPDATE_SUMS_SIG, sigurl, sizeof(sigurl));
 
     rw_strlcpy(g_update.latest, latest, sizeof(g_update.latest));
     if (name[0] != '\0')
@@ -702,6 +865,8 @@ int update_check(char *err, size_t errn)
     rw_strlcpy(g_update.binary_name, asset, sizeof(g_update.binary_name));
     rw_strlcpy(g_update.binary_url, binurl, sizeof(g_update.binary_url));
     rw_strlcpy(g_update.sha256_url, sumurl, sizeof(g_update.sha256_url));
+    rw_strlcpy(g_update.sha256_sig_url, sigurl,
+               sizeof(g_update.sha256_sig_url));
     g_update.sha256[0] = '\0';
     g_update.available = update_is_newer(latest, RW_VERSION);
     g_update.checked = 1;
@@ -711,6 +876,8 @@ int update_check(char *err, size_t errn)
     check_state_write();
     rw_log(0, "update", "update check: current=%s latest=%s available=%s",
            RW_VERSION, latest, g_update.available ? "yes" : "no");
+    if (sumurl[0] != '\0' && sigurl[0] != '\0')
+        refresh_revocations(sumurl, sigurl);
     rc = 0;
 out:
     free(json);
@@ -763,24 +930,59 @@ static int copy_file(const char *src, const char *dst, char *err, size_t errn)
 void update_boot_apply(void)
 {
     char staged_hash[65];
+    char dir[384], sums_path[512], sig_path[520], wanted[65];
+    char *sums = NULL, *sig = NULL;
+    size_t sums_len = 0, sig_len = 0;
     const char *target;
     char err[192];
 
     if (!g_update.staged || strcmp(g_update.staged_status, "installed") != 0)
         return;
-    if (g_update.staged_sha256[0] == '\0' ||
-        hash_file(g_update.staged_file, staged_hash) != 0) {
+    if (g_update.staged_sha256[0] == '\0' || g_update.staged_asset[0] == '\0') {
+        rw_log(2, "update",
+               "staged update %s has incomplete state; not applying",
+               g_update.staged_version);
+        return;
+    }
+    /* Do not trust the state file alone: the binary is only applied when the
+     * signed manifest on storage still covers the staged asset and hash. */
+    storage_dir("upgrade", dir, sizeof(dir));
+    snprintf(sums_path, sizeof(sums_path), "%s/%s", dir, RW_UPDATE_SUMS);
+    snprintf(sig_path, sizeof(sig_path), "%s/%s.sig", dir, RW_UPDATE_SUMS);
+    sums = read_all(sums_path, 65536, &sums_len);
+    sig = read_all(sig_path, 4096, &sig_len);
+    if (sums == NULL || sig == NULL || !verify_manifest(sums, sums_len, sig) ||
+        parse_sums(sums, g_update.staged_asset, wanted) != 0) {
+        free(sums);
+        free(sig);
+        rw_log(2, "update",
+               "staged update %s failed signed manifest verification; not applying",
+               g_update.staged_version);
+        return;
+    }
+    free(sums);
+    free(sig);
+    if (strcmp(wanted, g_update.staged_sha256) != 0) {
+        rw_log(2, "update",
+               "staged update %s hash disagrees with the signed manifest",
+               g_update.staged_version);
+        return;
+    }
+    if (hash_file(g_update.staged_file, staged_hash) != 0) {
         rw_log(2, "update", "staged update %s is missing or unreadable",
                g_update.staged_version);
         g_update.staged_status[0] = '\0';
         return;
     }
-    if (strcmp(staged_hash, g_update.staged_sha256) != 0) {
+    if (strcmp(staged_hash, wanted) != 0) {
         rw_log(2, "update", "staged update %s failed checksum verification",
                g_update.staged_version);
         return;
     }
+    target = NULL;
+#ifdef RW_LICENSE_TEST_KEY
     target = getenv("ROUTERWR_UPGRADE_TARGET");
+#endif
     if (target == NULL || target[0] == '\0') {
         if (!strcmp(g_board.id, "ed500") && rw_file_exists("/flash/rw"))
             target = "/flash/rw/routerwr/routerwr";
@@ -805,9 +1007,9 @@ void update_boot_apply(void)
 int update_install(char *err, size_t errn)
 {
     char asset[64];
-    char dir[384], part[512], final[512], sums_path[512];
-    char *sums = NULL;
-    size_t sums_len = 0;
+    char dir[384], part[512], final[512], sums_path[512], sig_path[520];
+    char *sums = NULL, *sig = NULL;
+    size_t sums_len = 0, sig_len = 0;
     char wanted[65], got[65];
 
     if (!license_update_allowed()) {
@@ -833,19 +1035,61 @@ int update_install(char *err, size_t errn)
                  g_update.latest, asset, RW_UPDATE_SUMS);
         return -1;
     }
+    if (g_update.sha256_sig_url[0] == '\0') {
+        snprintf(err, errn,
+                 "release %s is not signed (missing %s asset)",
+                 g_update.latest, RW_UPDATE_SUMS_SIG);
+        rw_log(2, "update", "refusing unsigned release %s",
+               g_update.latest);
+        return -1;
+    }
     storage_dir("upgrade", dir, sizeof(dir));
     if (rw_mkdir_p(dir, 0755) != 0) {
         snprintf(err, errn, "cannot create %s: %s", dir, strerror(errno));
         return -1;
     }
     snprintf(sums_path, sizeof(sums_path), "%s/%s", dir, RW_UPDATE_SUMS);
+    snprintf(sig_path, sizeof(sig_path), "%s/%s.sig", dir, RW_UPDATE_SUMS);
     unlink(sums_path);
+    unlink(sig_path);
     if (fetch(g_update.sha256_url, sums_path, err, errn) != 0)
         return -1;
+    if (fetch(g_update.sha256_sig_url, sig_path, err, errn) != 0) {
+        unlink(sums_path);
+        return -1;
+    }
     sums = read_all(sums_path, 65536, &sums_len);
-    unlink(sums_path);
-    if (sums == NULL) {
-        snprintf(err, errn, "cannot read %s", RW_UPDATE_SUMS);
+    sig = read_all(sig_path, 4096, &sig_len);
+    if (sums == NULL || sig == NULL) {
+        free(sums);
+        free(sig);
+        unlink(sums_path);
+        unlink(sig_path);
+        snprintf(err, errn, "cannot read %s or its signature", RW_UPDATE_SUMS);
+        return -1;
+    }
+    if (!verify_manifest(sums, sums_len, sig)) {
+        free(sums);
+        free(sig);
+        unlink(sums_path);
+        unlink(sig_path);
+        snprintf(err, errn, "update manifest signature is invalid");
+        rw_log(2, "update", "refusing release %s: %s signature is invalid",
+               g_update.latest, RW_UPDATE_SUMS);
+        return -1;
+    }
+    free(sig);
+    /* sums_path and sig_path are kept on storage: update_boot_apply()
+     * verifies them again before replacing the running binary. */
+    /* A validly signed manifest can revoke licenses; apply that before
+     * checking the update feature and refuse to continue if our license was
+     * just revoked. */
+    apply_revocations(sums);
+    if (!license_update_allowed()) {
+        free(sums);
+        snprintf(err, errn,
+                 "a valid license with the update feature is required "
+                 "(import one with /system license import)");
         return -1;
     }
     if (parse_sums(sums, asset, wanted) != 0) {
@@ -885,6 +1129,7 @@ int update_install(char *err, size_t errn)
     rw_strlcpy(g_update.staged_version, g_update.latest,
                sizeof(g_update.staged_version));
     rw_strlcpy(g_update.staged_sha256, got, sizeof(g_update.staged_sha256));
+    rw_strlcpy(g_update.staged_asset, asset, sizeof(g_update.staged_asset));
     rw_strlcpy(g_update.staged_file, final, sizeof(g_update.staged_file));
     rw_strlcpy(g_update.staged_status, "installed",
                sizeof(g_update.staged_status));

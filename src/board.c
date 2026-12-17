@@ -14,8 +14,13 @@ rw_board g_board;
 
 const char *rw_root(void)
 {
+#ifdef RW_LICENSE_TEST_KEY
     const char *r = getenv("ROUTERWR_ROOT");
+
     return r ? r : "";
+#else
+    return "";
+#endif
 }
 
 void rw_path(const char *rel, char *out, size_t n)

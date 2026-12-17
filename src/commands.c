@@ -866,6 +866,10 @@ void print_update(void)
                g_update.binary_url : "-");
         printf("sha256-url: %s\n", g_update.sha256_url[0] ?
                g_update.sha256_url : "-");
+        printf("signature-url: %s\n", g_update.sha256_sig_url[0] ?
+               g_update.sha256_sig_url : "-");
+        printf("signed-manifest: %s\n",
+               g_update.sha256_sig_url[0] ? "yes" : "no");
         printf("update-feature: %s\n",
                license_update_allowed() ? "yes" : "no");
         if (g_update.notes[0] != '\0')
@@ -3643,7 +3647,9 @@ int cmd_set(Menu *m, Args *a)
             return -1;
         }
         rw_strlcpy(g_cfg.identity, name, sizeof(g_cfg.identity));
-        sethostname(g_cfg.identity, strlen(g_cfg.identity));
+        if (sethostname(g_cfg.identity, strlen(g_cfg.identity)) != 0) {
+            /* best effort: the configured identity is still saved */
+        }
         maybe_save();
         return 0;
     }
