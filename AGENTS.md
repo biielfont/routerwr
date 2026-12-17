@@ -26,7 +26,11 @@
   `connState` en `/api/state`, y cliente BusyBox real recibiendo la reserva
   `192.168.88.50` fuera del pool en TAP y socket); QEMU en vivo 0.15.0 por
   `/api/exec` y `/api/state` (14 PASS, `docs/TESTING.md`), QEMU detenido al
-  terminar (el router en vivo queda apagado).
+  terminar (el router en vivo queda apagado). Release `v0.15.0` publicado desde
+  el tag (commit `947adf7`; runs CI `50097214950` main y `50097255264` tag en
+  `success`): assets `routerwr-mips` (1370076 B), `routerwr-x86_64` (539904 B),
+  `SHA256SUMS` y `SHA256SUMS.sig` verificados (hash de cada binario coincide
+  con el manifiesto y firma RSA válida con `keys/update-signing-key.json`).
 - **v0.14.0 — Rediseño de licencias: niveles, trial 24 h, updates gratis y
   revocación offline**: `src/license.c`/`license.h` aplican niveles
   `free` (sin features opcionales), `basic` (`dhcp-server,dns-server,firewall,nat`)
