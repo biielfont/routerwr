@@ -1,5 +1,89 @@
 # Registro de pruebas
 
+## 2026-12-17 — v0.16.0: marca propia, endurecimiento web y KDF de contraseñas
+
+**Cambios probados**
+
+- Marca: `web/login.html` (título `RouterWR`, logo propio SVG inline en el
+  encabezado y favicon propio) y `web/index.html` (título `RouterWR`) ya no
+  contienen `RouterOS` ni `MikroTik`; `/export` empieza con
+  `# Portable RouterWR configuration` (`src/config.c`); `scripts/release_notes.py`
+  sin "RouterOS-style". Se regeneró `src/web_assets.c` con `scripts/mkweb.py`.
+- `src/web.c`: todas las respuestas llevan `X-Frame-Options: DENY`,
+  `Content-Security-Policy` (`default-src 'self'; img-src 'self' data:; …;
+  frame-ancestors 'none'; base-uri 'none'; form-action 'self'`),
+  `Referrer-Policy: no-referrer`, `Permissions-Policy` y `nosniff`; los POST
+  con `Origin`/`Referer` de otro origen que el `Host` se rechazan con 403
+  (`cross-origin request rejected`); el login web bloquea 60 s tras 5 intentos
+  fallidos (HTTP 429 con `Retry-After`, log `too many failed logins … locked
+  for 60 seconds` y `failed login from web for user …`), se resetea al acierto;
+  la cookie de logout añade `SameSite=Lax`.
+- `src/config.c`/`src/config.h`: `config_set_password()` usa sal `p2` +
+  12 hex (48 bits) y `hash_password()` aplica 2000 rondas SHA-256 encadenadas
+  (`RW_KDF_ITER`); `salt_is_current()` distingue el formato antiguo (16 hex, 1
+  ronda), que sigue verificando; `config_check_password()` compara en tiempo
+  constante; `config_has_default_password()` detecta cuentas `full` activas sin
+  contraseña; `main.c` lo registra como warning al arrancar como PID 1.
+- Usuarios: `handle_exec()` en web rechaza `group=read` con 403; `cli.c`
+  carga el grupo del usuario (`g_cli_group`) y solo permite `print`, `monitor`,
+  `export`, `ping`, `info`, `help` y `quit` a `read` (`permission denied:
+  read-only user`).
+- Web: `/api/state` añade `defaultPassword`; `web/app.js` pinta el aviso rojo
+  "Security warning: an administrator account has no password. Set a password."
+  con enlace a `#system/password`; `login.html` muestra "Too many failed
+  attempts. Try again in a minute." para `?error=2`.
+- Versión `0.16.0` en `src/util.h`; `CHANGELOG.md` con la entrada 0.16.0.
+
+**Comandos**
+
+```bash
+sh scripts/build.sh                     # 0 warnings (host + MIPS + initramfs + release)
+node --check web/app.js                 # rc=0
+python3 tests/test_host.py              # 209 PASS
+python3 scripts/qemu-demo.py            # ver resultado abajo
+```
+
+**Resultado host (`tests/test_host.py`, 209 PASS)**
+
+- `user add name=kdfuser password=Secret123` → `/export` muestra
+  `password-hash="p2<12 hex>$<64 hex>"`; ningún usuario nuevo queda con el
+  formato antiguo de sal de 16 hex; la cabecera de `/export` es RouterWR y no
+  aparece `RouterOS`. `selftest` de licencias/release OK (`RELEASE_BUILD_DONE`,
+  sin marcador de test en el binario release).
+
+**Resultado QEMU (`out/qemu-demo-run.log`)
+
+- Consola y red: toda la suite previa sigue verde (firewall `connection-state`,
+  reservas DHCP estáticas, licencias/niveles/trial/revocación, update firmado,
+  TAP, multi-WAN, fallback, DHCP/DNS/NTP).
+- Web: `web login page` comprueba `RouterWR` y `Router management` y la
+  ausencia de `MikroTik`/`RouterOS`; `web security headers` valida
+  `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy: no-referrer`, CSP con
+  `default-src 'self'` y `frame-ancestors 'none'`; `web state` incluye
+  `defaultPassword: true`; `web cross-origin POST rejected` (403 con
+  `Origin: http://evil.example`); `web password change` incluye usuario
+  `group=read` que entra, lee `/api/state`, recibe 403 al ejecutar
+  `/system identity set name=Hacked`; `web login throttled after failures`
+  (5 fallos → login correcto devuelve 429).
+- Total: **264 PASS, 0 FAIL** (`out/qemu-demo-run.log`).
+
+**QEMU en vivo (0.16.0, web por `127.0.0.1:18080`, 14 PASS)**
+
+- Build de test, `ROUTERWR_LAB_PASSWORD=... python3 scripts/qemu-web-live.py
+  --bind 127.0.0.1 --web-port 18080 --serial-port 18081` (lab con
+  `operator`/`operator` `group=read` y `admin` con contraseña) y script
+  temporal `live_v16.py`; al terminar `qemu-web-live.py --stop`.
+- Login servido con marca RouterWR y sin `MikroTik`/`RouterOS`; cabeceras de
+  seguridad presentes; `/app.js` con `defaultPassword` y `Security warning`;
+  `version: 0.16.0`; `/api/state` del admin con `defaultPassword: false`;
+  `/log print` contiene `has no password` (warning de arranque capturado antes
+  de fijar la contraseña del lab).
+- `Origin: http://evil.example` en `/api/exec` → 403; `operator` lee estado pero
+  recibe 403 al ejecutar; `/export` con cabecera RouterWR y `password-hash="p2…"`;
+  cambio de contraseña de `admin`, re-login con la nueva (KDF) OK; 5 fallos
+  seguidos → 429 con `Retry-After`.
+- QEMU detenido al final (`pgrep -af qemu-system` sin resultados).
+
 ## 2026-12-17 — v0.15.0: firewall con `connection-state` y reservas DHCP estáticas
 
 **Cambios probados**

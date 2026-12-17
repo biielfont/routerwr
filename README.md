@@ -100,8 +100,15 @@ usa el proyecto del ED500. El ED500 físico no se toca en esta fase.
   sidebar. Las pantallas usan las clases y el DOM de WebFig: `.wndw`,
   `.wndw--titlebar`, `.wndw--tools`, `.table`, `.form--item-width`, `.acc`,
   `.f-item`, `.form--confirm`, `.toolbar`, `.terminal`. La capa visual usa la hoja
-  de estilos, fuentes e iconos/logo reales de WebFig 7.17 capturados de CHR; el
-  HTML, el JavaScript, la API y la lógica son propios de RouterWR. La interfaz
+  de estilos, fuentes e iconos reales de WebFig 7.17 capturados de CHR; el
+  logo, el título, el HTML, el JavaScript, la API y la lógica son propios de
+  RouterWR (marca RouterWR en login/cabecera y `/export`). Endurecimiento web:
+  cabeceras `X-Frame-Options: DENY`, CSP, `Referrer-Policy: no-referrer`,
+  `Permissions-Policy` y `nosniff`; POST de otro origen rechazado con 403;
+  bloqueo de 60 s tras 5 fallos de login (HTTP 429); usuarios `group=read`
+  solo lectura (no pueden ejecutar comandos); aviso visible y en log si una
+  cuenta `full` no tiene contraseña. Las contraseñas usan sal `p2` de 48 bits
+  y 2000 rondas SHA-256 (los hashes antiguos siguen verificando). La interfaz
   muestra **solo lo que RouterWR tiene y usa**, sin menús ni pestañas inventadas:
   Quick Set, Search, Interfaces (Interface/Ethernet/VLAN), Bridge
   (Bridge/Ports), IP (ARP, Addresses, DHCP Client, DHCP Server con
@@ -196,10 +203,12 @@ python3 scripts/qemu-demo.py
 
 El registro de la consola queda en `out/qemu-demo.log`; las pruebas de red
 escriben `out/qemu-net-demo-tap.log`, `out/qemu-net-demo-socket.log` y
-`out/qemu-multiwan-demo.log`. Resultado actual: **261 PASS, 0 FAIL**
-(v0.15.0, 2026-12-17), incluyendo `connection-state` en filtros (bloqueo real
-de ping con `-m state`) y reserva DHCP estática entregada a un cliente real
-fuera del pool. Registro: `out/qemu-demo-run.log`.
+`out/qemu-multiwan-demo.log`. Resultado actual: **264 PASS, 0 FAIL**
+(v0.16.0, 2026-12-17), incluyendo `connection-state` en filtros (bloqueo real
+de ping con `-m state`), reserva DHCP estática entregada a un cliente real
+fuera del pool, marca RouterWR en la web, cabeceras de seguridad, POST
+cross-origin rechazado, usuario `read` sin permiso de ejecución y bloqueo del
+login tras fallos. Registro: `out/qemu-demo-run.log`.
 
 La prueba de red crea un puente temporal en el host con dos TAP y conecta dos
 QEMU Malta: RouterWR y un cliente BusyBox real (`udhcpc`, `ping`, `nslookup`,
@@ -237,8 +246,9 @@ Usuario inicial `admin`, contraseña vacía (el mismo usuario de la consola). La
 interfaz es una **copia visual de WebFig 7.17** en su login, cabecera, sidebar,
 Quick Set de una columna y 900 px, tablas `.wndw`/`.table` con pestañas y
 toolbar, formularios `.form--item-width`, panel derecho `.toolbar` y terminal
-blanco. La hoja de estilos, las fuentes y los iconos/logo son los reales de
-WebFig 7.17 capturados de CHR; el HTML, el JavaScript, la API y la lógica son
+blanco. La hoja de estilos, las fuentes y los iconos son los reales de
+WebFig 7.17 capturados de CHR; el logo y el título son RouterWR, y el HTML, el
+JavaScript, la API y la lógica son
 propios de RouterWR. **Solo están las funciones reales de RouterWR**; los menús,
 pestañas, columnas y botones que no tienen backend se quitaron. Las pantallas
 reflejan el estado real del router:
@@ -509,7 +519,7 @@ Detalle: [docs/PORTING.md](docs/PORTING.md).
 | `src/config.c` | Modelo, replay, guardado, export y backend de firewall. |
 | `src/services.c` | Hilos DHCP servidor, DHCP cliente, DNS UDP/TCP y caché. |
 | `src/web.c` | Servidor HTTP, sesiones, login, API y recursos embebidos. |
-| `web/` | HTML/JS propios sobre la capa visual real de WebFig 7.17 (CSS, fuentes e iconos/logo de referencia). |
+| `web/` | HTML/JS propios sobre la capa visual real de WebFig 7.17 (CSS, fuentes e iconos de referencia; logo y título RouterWR). |
 | `src/cli.c` | Menús, parser, consola, login e historial. |
 | `src/commands.c` | Comandos y tablas de `print`. |
 | `scripts/mkweb.py` | Genera `src/web_assets.c` y `src/web_assets.h` desde `web/`. |
@@ -519,7 +529,7 @@ Detalle: [docs/PORTING.md](docs/PORTING.md).
 | `scripts/qemu-net-demo.py` | DHCP/DNS/NAT de extremo a extremo con dos QEMU. |
 | `scripts/qemu-multiwan-demo.py` | Multi-WAN real con dos TAP, failover y retorno. |
 | `scripts/mkclient-initramfs.sh` | Cliente BusyBox real para la prueba de red. |
-| `scripts/release_notes.py` | Notas de release tipo RouterOS desde `CHANGELOG.md`. |
+| `scripts/release_notes.py` | Notas de release de RouterWR desde `CHANGELOG.md`. |
 | `tools/license.py` | Generar claves, firmar/verificar/inspeccionar licencias y `mkhdr`. |
 | `tests/test_host.py` | Pruebas host de licencias y actualizaciones. |
 | `docs/` | Arquitectura, portabilidad, compatibilidad y pruebas. |
@@ -527,9 +537,10 @@ Detalle: [docs/PORTING.md](docs/PORTING.md).
 ## Aviso
 
 RouterOS es una marca de MikroTik. RouterWR es un proyecto independiente. La
-capa visual de la web incrusta la hoja de estilos, fuentes e iconos/logo de
+capa visual de la web incrusta la hoja de estilos, fuentes e iconos de
 WebFig 7.17 capturados de una CHR de referencia, por petición expresa del
-usuario para que la interfaz sea copia exacta; no se incluye código de lógica ni
+usuario para que la interfaz sea copia exacta (el logo y el título son propios
+de RouterWR); no se incluye código de lógica ni
 binarios de RouterOS. El kernel Linux, BusyBox y `iptables` tienen sus propias
 licencias. `iptables` es un ejecutable separado, solo para la imagen de
 validación; el núcleo de RouterWR no lo enlaza.

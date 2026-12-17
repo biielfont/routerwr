@@ -5,6 +5,29 @@
 
 ## Estado
 
+- **v0.16.0 — Marca propia, endurecimiento web y KDF de contraseñas**:
+  `web/login.html` (título `RouterWR`, logo SVG propio y favicon propio) y
+  `web/index.html` ya no usan `RouterOS`/`MikroTik`; `/export` empieza con
+  `# Portable RouterWR configuration`; `src/web_assets.c` regenerado con
+  `scripts/mkweb.py`. `src/web.c`: cabeceras `X-Frame-Options: DENY`,
+  `Content-Security-Policy` (`default-src 'self'; img-src 'self' data:; …;
+  frame-ancestors 'none'; base-uri 'none'; form-action 'self'`),
+  `Referrer-Policy: no-referrer`, `Permissions-Policy` y `nosniff`; POST con
+  `Origin`/`Referer` de otro origen → 403; login web bloqueado 60 s tras 5
+  fallos (HTTP 429 + `Retry-After`, log de fallos y bloqueo); cookie de logout
+  con `SameSite=Lax`. `src/config.c`/`.h`: sal `p2` + 12 hex y cadena SHA-256
+  de 2000 rondas (`RW_KDF_ITER`) con comparación en tiempo constante; los
+  hashes viejos (16 hex, 1 ronda) verifican y se migran al cambiar contraseña;
+  `config_has_default_password()` + warning en `main.c` al arrancar. `read`
+  aplicado: `/api/exec` 403 y `cli.c` (`g_cli_group`) solo permite
+  print/monitor/export/ping/info/help/quit. `/api/state` añade
+  `defaultPassword`; `web/app.js` pinta banner rojo "Security warning…" con
+  enlace a `#system/password`; `login.html` muestra el mensaje de bloqueo.
+  Probado: build `sh scripts/build.sh` 0 warnings (host, MIPS, release),
+  `node --check web/app.js` OK, host **209 PASS**, `qemu-demo.py` **264 PASS /
+  0 FAIL** (`out/qemu-demo-run.log`), QEMU en vivo por `127.0.0.1:18080`
+  **14 PASS** (`live_v16.py`, `docs/TESTING.md`), QEMU detenido (0 procesos
+  `qemu-system`). Release `v0.16.0` pendiente de publicar desde el tag.
 - **v0.15.0 — Firewall con `connection-state` y reservas DHCP estáticas**:
   `rw_filter.conn_state` (`src/config.h`) acepta
   `new,established,related,invalid,untracked` normalizado a minúsculas por
@@ -208,7 +231,7 @@
   export/import, usuarios, DHCP servidor, DHCP cliente, DNS UDP/TCP con caché,
   pools nombrados, registros DNS estáticos, cliente NTP/SNTP, redes DHCP con
   gateway/DNS/dominio/NTP por subred e interfaz web en TCP 80 copia visual exacta de WebFig 7.17.
-- Prueba automática: `python3 scripts/qemu-demo.py` → 252 PASS (consola/web con
+- Prueba automática: `python3 scripts/qemu-demo.py` → 264 PASS (consola/web con
   licencias/niveles/trial/revocación offline, TAP, multi-WAN con dos TAP,
   fallback socket y bloqueo con trial vencido; el fallback omite 2 checks TCP de
   dst-nat por tramas cortas de `-netdev socket` con `pcnet`, el modo TAP los
@@ -255,8 +278,8 @@ python scripts\web-lan-relay.py      # en Windows: 0.0.0.0:80 -> 127.0.0.1:18080
 python scripts\web-lan-relay.py --stop
 sh scripts/build.sh          # host + MIPS + initramfs router y cliente
 sh scripts/qemu-run.sh       # consola interactiva
-python3 scripts/qemu-demo.py # 252 PASS, incluye niveles/trial/revocación offline, update firmado sin licencia, web, TAP, multi-WAN y fallback
-python3 tests/test_host.py   # 174 PASS, licencias, niveles, trial/bloqueo, revocación offline, update firmado y reloj en host
+python3 scripts/qemu-demo.py # 264 PASS, incluye niveles/trial/revocación offline, update firmado sin licencia, web endurecida, TAP, multi-WAN y fallback
+python3 tests/test_host.py   # 209 PASS, licencias, niveles, trial/bloqueo, revocación offline, update firmado, reloj y KDF de contraseñas
 python3 scripts/qemu-net-demo.py # 57 PASS, DHCP cliente/servidor, DNS y export en QEMU
 python3 scripts/qemu-web-live.py # QEMU con web en 127.0.0.1:18080 para navegador
 python3 scripts/qemu-web-live.py --stop

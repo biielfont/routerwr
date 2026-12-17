@@ -19,7 +19,7 @@ Date: 2026-12-16. Version assessed: v0.11 (real routing + multi-WAN).
 - Tokenizer with quotes, backslash, `[find ...]`.
 - Arguments `key=value`, item numbers, `print where key=value` or `key~text`.
 - `print detail`, `export`, `import`, `move` (firewall filter + nat only).
-- Login with SHA-256 + salt. No KDF, no brute-force lockout.
+- Login with iterated SHA-256 (2000 rounds, `p2` salt; legacy single-round hashes accepted) and constant-time compare. Web login locks for 60 s after 5 failures; console login has no lockout. Missing: PBKDF2/Argon2 and console lockout.
 - History, line editing, `?` help.
 
 ### 2.2 Interfaces
@@ -79,8 +79,8 @@ Date: 2026-12-16. Version assessed: v0.11 (real routing + multi-WAN).
 
 ### 2.11 Users
 - add, set, remove, enable, disable, print. Groups: full, read, write.
-- SHA-256 with salt. No KDF, no brute-force protection.
-- Groups stored but all have full access (no per-command permissions).
+- Iterated SHA-256 (2000 rounds) with `p2` salt; legacy hashes still verify. Web brute-force lockout (5 failures -> 60 s, HTTP 429 + log).
+- `read` group enforced (web `/api/exec` 403; CLI restricted to print/monitor/export/ping/info/help/quit). `write` and `full` still behave the same; no per-command permissions beyond read-only.
 
 ### 2.12 System
 - Identity, resource, clock, routerboard, logging, backup save.
@@ -88,7 +88,7 @@ Date: 2026-12-16. Version assessed: v0.11 (real routing + multi-WAN).
 - No scheduler, no packages, no updates, no SNMP.
 
 ### 2.13 Web UI
-- Visual clone of WebFig 7.17 (CSS, fonts, icons from CHR).
+- Visual clone of WebFig 7.17 (CSS, fonts, icons from CHR; RouterWR logo/title). Security headers, same-origin POST check, web login lockout, read-only group and default-password warning added in 0.16.0.
 - Login with cookie session (rw_sid).
 - Pages: Search, Interfaces (Interface/Ethernet/VLAN), Bridge (Bridge/Ports), IP (ARP, Addresses, DHCP Client, DHCP Server (DHCP/Networks/Leases), DNS (Settings/Static/Cache), Firewall (Filter/NAT/Address Lists), Pool, Routes), System (Export, Identity, NTP Client, Password, Resources, Users), Log, Tools (Ping, Terminal), Quick Set.
 - Terminal web: real command execution with output.
@@ -188,9 +188,10 @@ Date: 2026-12-16. Version assessed: v0.11 (real routing + multi-WAN).
 | REST API (CRUD) | Missing (only exec/state/export) |
 | WebSocket / live updates | Missing |
 | Auto-refresh in web UI | Missing |
-| KDF for passwords (PBKDF2/argon2) | Missing (SHA-256 only) |
-| Brute-force protection | Missing |
-| Per-command permissions by group | Missing (groups stored but all full access) |
+| KDF for passwords (PBKDF2/argon2) | Partial (2000-round iterated SHA-256 with p2 salt, not PBKDF2/argon2) |
+| Brute-force protection | Partial (web login lockout 5 failures / 60 s; console has none) |
+| Per-command permissions by group | Partial (read-only enforced; write == full) |
+| Security headers / CSRF origin check | Implemented (CSP, X-Frame-Options DENY, Referrer-Policy, Permissions-Policy; same-origin POST check) |
 | print where with and/or expressions | Missing (single condition only) |
 | move in menus other than firewall | Missing |
 | print detail for all menus (e.g. ARP) | Partial |

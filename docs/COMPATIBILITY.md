@@ -72,9 +72,15 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
   configurable, VLAN filtering ni `hw=yes`.
 - **Login**: consola y web propia. Sin SSH, Telnet ni HTTPS. La API HTTP es
   mínima y no sustituye a una API REST completa de RouterOS.
-- **Contraseñas**: SHA-256 con sal. Falta un KDF lento y bloqueo por intentos.
-- **Grupos**: se guardan (`full`, `read`, `write`) pero todos tienen acceso
-  completo; no hay permisos por comando.
+- **Contraseñas**: sal de 48 bits con prefijo `p2` y cadena SHA-256 iterada
+  2000 veces, comparación en tiempo constante; los hashes antiguos (sal de
+  16 hex y una sola ronda) siguen funcionando y se migran al cambiar la
+  contraseña. El login web bloquea 60 s tras 5 fallos (HTTP 429) y hay aviso
+  visible y en log si una cuenta `full` está sin contraseña. Sigue siendo
+  SHA-256 iterado, no PBKDF2/Argon2.
+- **Grupos**: `read` está aplicado (web devuelve 403 en `/api/exec` y la CLI
+  solo permite print, monitor, export, ping, info, help y quit). `write` y
+  `full` aún se comportan igual (sin permisos por comando).
 - **DHCP servidor**: una red por subred (gana la habilitada de prefijo más
   específico), DNS múltiple/dominio/NTP vía opciones 6/15/42, un pool por
   servidor; sin relay, sin option sets ni bootfile/PXE.
@@ -86,11 +92,15 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 - **Reordenar**: `move` solo está en `/ip firewall filter` y `/ip firewall nat`;
   no existe en otros menús ni con `destination` por nombre.
 - **Web**: la capa visual es copia exacta de WebFig 7.17 (CSS, fuentes e
-  iconos/logo reales de CHR); la lógica, el HTML y el JS son propios. La
+  iconos reales de CHR; logo y título propios de RouterWR); la lógica, el HTML y el JS son propios. La
   interfaz muestra solo las funciones con backend; no hay menús, pestañas ni
   campos inventados. Las tasas Rx/Tx se actualizan al refrescar el estado; no
   hay auto-refresco periódico. Ping solo soporta dirección IPv4 y número de
-  paquetes. La contraseña se envía por HTTP sin cifrar, igual que el login.
+  paquetes. La contraseña se envía por HTTP sin cifrar, igual que el login
+  (no hay TLS). Las respuestas llevan `X-Frame-Options: DENY`,
+  `Content-Security-Policy`, `Referrer-Policy: no-referrer`,
+  `Permissions-Policy` y `X-Content-Type-Options: nosniff`; los POST con
+  `Origin`/`Referer` de otro origen se rechazan con 403.
 - **DNS**: reenvío, caché y registros estáticos A (y wildcard `*.` simple),
   sin otros tipos de registro, DoH/DoT ni DNSSEC. `allow-remote-requests` se
   guarda, pero el socket escucha siempre; el filtro de origen queda pendiente.
