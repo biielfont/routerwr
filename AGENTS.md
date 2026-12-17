@@ -5,6 +5,12 @@
 
 ## Estado
 
+- **v0.13.5 — Sin comodín `hw=any`**: `license_verify_text()` exige 16 hex en
+  `hw` (cualquier otro valor es `malformed`) y `hw_ok` compara exactamente con
+  `g_hwid`; `tools/license.py` ya no genera ni acepta `any`. Probado: host 129
+  PASS, `selftest ok`, QEMU en vivo con `licencias/` regenerado atado a
+  `4722a11205d01502` (01–04 válidas, 05 hardware-mismatch, 06 expired, 07
+  `hw=any` firmada → malformed). Router sin licencia.
 - **v0.13.4 — Licencia desde fichero y claves largas**: `license_verify_text()`
   usaba `payload[512]` para `"<b64 payload>.<b64 firma>"` (hasta 1023), así que
   claves > ~515 caracteres fallaban con `invalid-signature`/`malformed`; ahora

@@ -363,11 +363,12 @@ obtenidos por DHCP cliente son dinámicos y no se exportan.
 ## Licencias y actualizaciones
 
 La clave de licencia tiene la forma `RW1.<payload>.<firma>`: payload ASCII en
-base64url (`v=1;id=...;holder=...;hw=<16 hex|any>;level=<basic|pro>;features=update,multiwan;issued=<unix>;expires=<unix|0>`)
+base64url (`v=1;id=...;holder=...;hw=<16 hex>;level=<basic|pro>;features=update,multiwan;issued=<unix>;expires=<unix|0>`)
 y firma RSA-2048 PKCS#1 v1.5 SHA-256 en base64url. RouterWR verifica la firma en
 C puro (`src/rsa.c` con big-int propio y `src/sha256.c`), comprueba `hw` contra
 su hardware-id (`software-id`, SHA-256 v2 de placa/modelo/serie/todas las
-MAC/arquitectura) y la caducidad. El nivel `pro` incluye `update` y `multiwan`;
+MAC/arquitectura) y la caducidad. Cada licencia va atada a un único hardware-id:
+no existe comodín `any` (cualquier otro valor se rechaza como malformado). El nivel `pro` incluye `update` y `multiwan`;
 una licencia sin feature `update` puede usar el router pero no instalar
 actualizaciones.
 
@@ -386,7 +387,7 @@ Endurecimiento de licencias:
 ```bash
 # Firmar una licencia con la clave de test (solo builds locales/QEMU)
 python3 tools/license.py sign --key tests/keys/test-key.json \
-    --holder "Test" --hw any --level pro --expires 0
+    --holder "Test" --hw 0123456789abcdef --level pro --expires 0
 # --id es opcional (se genera RW-YYYYMMDD-XXXXXX); --hw acepta 0123-4567-89ab-cdef
 ```
 

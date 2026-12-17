@@ -5,14 +5,17 @@ License key format:
     RW1.<base64url(payload)>.<base64url(RSA-2048 PKCS#1 v1.5 SHA-256 signature)>
 
 Payload (UTF-8, fields separated by ';'):
-    v=1;id=<id>;holder=<name>;hw=<hardware-id|any>;level=<basic|pro>;
+    v=1;id=<id>;holder=<name>;hw=<hardware-id>;level=<basic|pro>;
     features=<update,multiwan>;issued=<unix>;expires=<unix|0>
+
+The hardware id is mandatory: every license is bound to one device and a
+wildcard value is rejected.
 
 Commands:
     genkey  --out keys/signing-key.json [--kid prod-1] [--bits 2048]
     mkhdr   --key keys/signing-key.json --out src/license_prod_key.h
     sign    --key keys/signing-key.json --id RW-2026-0001 --holder "Name"
-            --hw <hardware-id|any> [--level pro] [--features update,multiwan]
+            --hw <hardware-id> [--level pro] [--features update,multiwan]
             [--issued <unix>] [--expires 0] [--out license.txt]
     verify  --key keys/signing-key.json --license-file license.txt
             [--hw <hardware-id>]
@@ -203,15 +206,18 @@ def normalize_features(features):
 
 
 def normalize_hwid(value):
-    """Accept '0123456789abcdef', '0123-4567-89ab-cdef' or with spaces/colons."""
+    """Accept '0123456789abcdef', '0123-4567-89ab-cdef' or with spaces/colons.
+
+    Licenses are always bound to one device: a wildcard such as 'any' is not
+    accepted by this tool nor by the firmware.
+    """
     hw = str(value).strip().lower()
-    if hw == "any":
-        return hw
     for sep in ("-", ":", " "):
         hw = hw.replace(sep, "")
     if len(hw) != 16 or any(c not in "0123456789abcdef" for c in hw):
-        raise ValueError("hw must be 'any' or 16 hex characters "
-                         "(for example 0123-4567-89ab-cdef)")
+        raise ValueError("hw must be 16 hex characters "
+                         "(for example 0123-4567-89ab-cdef); there is no "
+                         "wildcard hardware id")
     return hw
 
 
@@ -292,6 +298,10 @@ def parse_license(text):
     for required in ("id", "holder", "hw", "level", "issued", "expires"):
         if required not in fields:
             raise ValueError("missing license field: %s" % required)
+    hw = fields["hw"].lower()
+    if len(hw) != 16 or any(c not in "0123456789abcdef" for c in hw):
+        raise ValueError("invalid hardware id (must be 16 hex characters)")
+    fields["hw"] = hw
     if fields["level"] not in ("basic", "pro"):
         raise ValueError("invalid license level")
     feats = normalize_features(fields.get("features", "").split(","))
@@ -315,7 +325,7 @@ def verify_license(pub, text, hardware_id=None, now=None):
     info = parse_license(text)
     if not verify_bytes(pub, info["payload"].encode("ascii"), info["signature"]):
         raise ValueError("invalid license signature")
-    if hardware_id is not None and info["hw"] != "any" and info["hw"] != hardware_id.lower():
+    if hardware_id is not None and info["hw"] != hardware_id.lower():
         raise ValueError("license is for another hardware id")
     if now is None:
         now = int(time.time())
@@ -410,7 +420,7 @@ def main(argv=None):
                    help="license id; generated (RW-YYYYMMDD-XXXXXX) when omitted")
     p.add_argument("--holder", required=True)
     p.add_argument("--hw", required=True,
-                   help="16 hex hardware id (dashes/spaces allowed) or 'any'")
+                   help="16 hex hardware id of the target device (dashes/spaces allowed)")
     p.add_argument("--level", default="pro")
     p.add_argument("--features", default=None)
     p.add_argument("--issued", type=int, default=None)

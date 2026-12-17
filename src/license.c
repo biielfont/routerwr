@@ -5,7 +5,7 @@
  * issued, expires. The router embeds only the RSA public key (see
  * license_prod_key.h) and verifies signatures locally; the private signing
  * key never ships in the binary. Licenses are bound to the 16-hex hardware id
- * unless the payload says hw=any.
+ * of the device; there is no wildcard ("hw=any" is rejected as malformed).
  */
 #define _GNU_SOURCE
 #include "license.h"
@@ -554,11 +554,12 @@ static int license_verify_text(const char *text, rw_license *out)
         goto malformed;
     if (strcmp(fields[4], "basic") != 0 && strcmp(fields[4], "pro") != 0)
         goto malformed;
-    if (strcmp(fields[3], "any") != 0) {
-        if (!is_hex16(fields[3]))
-            goto malformed;
-        lower_copy(fields[3], fields[3], sizeof(fields[3]));
-    }
+    /* Every license must be bound to one device: a 16-hex hardware id and
+     * nothing else. A wildcard value would let a single signed license enable
+     * every router, so it is rejected like any other malformed payload. */
+    if (!is_hex16(fields[3]))
+        goto malformed;
+    lower_copy(fields[3], fields[3], sizeof(fields[3]));
     if (have[5]) {
         if (!valid_features(fields[5]))
             goto malformed;
@@ -581,7 +582,7 @@ static int license_verify_text(const char *text, rw_license *out)
         return -1;
     }
     now = license_effective_now();
-    out->hw_ok = strcmp(fields[3], "any") == 0 || !strcmp(fields[3], g_hwid);
+    out->hw_ok = !strcmp(fields[3], g_hwid);
     out->expired = out->expires != 0 && now >= out->expires;
     rw_strlcpy(out->id, fields[1], sizeof(out->id));
     rw_strlcpy(out->holder, fields[2], sizeof(out->holder));

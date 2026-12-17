@@ -276,14 +276,33 @@ def main():
         check("mismatched license is not valid in resource",
               "license: hardware-mismatch" in out and "license-level: -" in out, out)
 
-        # hw=any license works on any board
-        anylic = L.make_license(key, "RW-ANY", "Floating", "any", "basic", None,
-                                1700000000, 0)
-        out = ok(root, "/system license import key=" + anylic)
+        # hw=any is not a wildcard: a properly signed license carrying it is
+        # rejected as malformed and never enables the router.
+        any_payload = ("v=1;id=RW-ANY;holder=Floating;hw=any;level=basic;"
+                       "features=update;issued=1700000000;expires=0")
+        anylic = "RW1.%s.%s" % (
+            L.b64url_encode(any_payload.encode("ascii")),
+            L.b64url_encode(L.sign_bytes(key, any_payload.encode("ascii"))))
+        out = fail(root, "/system license import key=" + anylic)
+        check("hw=any license rejected", "format" in out or "malformed" in out, out)
         out = ok(root, "/system license print", hwid="ffffffffffffffff")
-        check("hw=any license accepted anywhere",
-              "status: valid" in out and "level: basic" in out and
-              "features: update" in out and "licensed-hardware: any" in out, out)
+        check("hw=any leaves router without a license",
+              "status: missing" in out or "status: hardware-mismatch" in out, out)
+        try:
+            L.make_license(key, "RW-ANY2", "Floating", "any", "basic", None,
+                           1700000000, 0)
+            check("license tool refuses hw=any", False, "make_license accepted any")
+        except ValueError:
+            check("license tool refuses hw=any", True, "")
+
+        # install a basic license bound to this board so the next checks have
+        # a valid license to preserve across a bad import
+        basic_lic = L.make_license(key, "RW-BASIC-0001", "Basic Host", HWID,
+                                   "basic", None, 1700000000, 0)
+        ok(root, "/system license import key=" + basic_lic)
+        out = ok(root, "/system license print")
+        check("basic license valid", "status: valid" in out and
+              "license-id: RW-BASIC-0001" in out and "level: basic" in out, out)
 
         # whitespace/newlines around a key in a file are tolerated
         lic_txt = os.path.join(tmp, "license.txt")
@@ -294,7 +313,9 @@ def main():
         check("bad key leaves existing license in place",
               "status" in out or "format" in out, out)
         out = ok(root, "/system license print", hwid="ffffffffffffffff")
-        check("existing license survives bad import", "level: basic" in out, out)
+        check("existing license survives bad import",
+              "license-id: RW-BASIC-0001" in out and
+              "licensed-hardware: %s" % HWID in out, out)
         out = ok(root, "/system license import file=" + lic_txt)
         check("license re-imported", "imported license: id=RW-TEST-0001" in out, out)
         out = ok(root, "/system license print")

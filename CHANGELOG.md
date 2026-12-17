@@ -1,5 +1,16 @@
 # RouterWR Changelog
 
+## RouterWR 0.13.5 build (2026-12-17)
+
+RouterWR 0.13.5 build
+
+Architectures: mipsbe (static), x86_64.
+Workflow run: https://github.com/biielfont/routerwr/actions
+
+What's new in 0.13.5 (2026-12-17):
+
+*) license - removed the hw=any wildcard: every license must carry the 16-hex hardware id of one device, and a signed license with any other value is rejected as malformed; tools/license.py no longer generates or accepts wildcard licenses;
+
 ## RouterWR 0.13.4 build (2026-12-17)
 
 RouterWR 0.13.4 build

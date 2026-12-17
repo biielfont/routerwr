@@ -1,6 +1,50 @@
 # Registro de pruebas
 
+## 2026-12-17 — v0.13.5: licencias siempre atadas al software-id (sin `hw=any`)
+
+**Agujero**
+
+- El parser de licencias (`src/license.c`) aceptaba `hw=any` como comodín: un
+  único fichero firmado con la clave de producción activaba cualquier router.
+  `tools/license.py` también lo generaba y lo daba por válido. Era una facilidad
+  de pruebas con la demo `01-pro-cualquier-equipo.lic`.
+
+**Arreglo**
+
+- `src/license.c`: el campo `hw` debe ser exactamente 16 hex (`is_hex16`) o la
+  licencia es `malformed`; `out->hw_ok = !strcmp(fields[3], g_hwid)`.
+- `tools/license.py`: `normalize_hwid()`/`parse_license()` rechazan cualquier
+  valor que no sea 16 hex; `verify_license()` compara directamente con el
+  hardware-id; ayuda y README actualizados (`--hw 0123456789abcdef`).
+
+**Pruebas**
+
+```bash
+sh scripts/build.sh            # 0 warnings
+python3 tests/test_host.py     # 129 PASS
+python3 tools/license.py selftest  # selftest ok
+```
+
+- Host: licencia `hw=any` firmada con la clave de test → rechazada
+  (`format`/`malformed`) y el router queda sin licencia; `make_license(..., "any")`
+  lanza `ValueError`; el resto de pruebas (hardware-mismatch, etc.) siguen verdes.
+- QEMU en vivo (0.13.5) con el juego regenerado en `licencias/`, todas firmadas
+  con la clave de producción y atadas a `4722a11205d01502`:
+  - `01-pro-este-equipo.lic` → valid, pro, `update,multiwan`
+  - `02-basic-este-equipo.lic` → valid, basic, `update`
+  - `03-pro-sin-update.lic` → valid, pro, `multiwan`
+  - `04-pro-caduca-en-2h.lic` → valid (caduca 15:27 UTC; luego `expired`)
+  - `05-rechazo-otro-equipo.lic` → `hardware-mismatch`
+  - `06-rechazo-ya-caducada.lic` → `expired`
+  - `07-rechazo-hw-any.lic` (firmada de verdad con `hw=any`) → `malformed`,
+    `failure: invalid license payload`
+- Estado final del router: `status: missing`, `software-id: 4722a11205d01502`,
+  a la espera de que el usuario active una licencia.
+
 ## 2026-12-17 — v0.13.4: importar licencia desde fichero y claves largas
+
+> Nota: la demo `01-pro-cualquier-equipo.lic` (`hw=any`) de esta ronda se
+> eliminó en v0.13.5; ver la sección anterior.
 
 **Caso real encontrado**
 
