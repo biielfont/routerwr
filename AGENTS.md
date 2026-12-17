@@ -27,7 +27,12 @@
   `node --check web/app.js` OK, host **209 PASS**, `qemu-demo.py` **264 PASS /
   0 FAIL** (`out/qemu-demo-run.log`), QEMU en vivo por `127.0.0.1:18080`
   **14 PASS** (`live_v16.py`, `docs/TESTING.md`), QEMU detenido (0 procesos
-  `qemu-system`). Release `v0.16.0` pendiente de publicar desde el tag.
+  `qemu-system`). Release `v0.16.0` publicado desde el tag (commits
+  `aa3f614` código y `b1ad988` docs; run CI `50106430165` en `success`):
+  assets `routerwr-mips` (1370144 B, sha256 `6c09aaf5…`), `routerwr-x86_64`
+  (544000 B, sha256 `dfa998a5…`), `SHA256SUMS` y `SHA256SUMS.sig` verificados
+  (hash de cada binario coincide con el manifiesto y firma RSA válida con
+  `keys/update-signing-key.json`).
 - **v0.15.0 — Firewall con `connection-state` y reservas DHCP estáticas**:
   `rw_filter.conn_state` (`src/config.h`) acepta
   `new,established,related,invalid,untracked` normalizado a minúsculas por

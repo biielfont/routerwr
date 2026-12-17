@@ -84,6 +84,16 @@ python3 scripts/qemu-demo.py            # ver resultado abajo
   seguidos → 429 con `Retry-After`.
 - QEMU detenido al final (`pgrep -af qemu-system` sin resultados).
 
+**Release v0.16.0**
+
+- Commit de código `aa3f614`, tag `v0.16.0`, commit de docs `b1ad988`;
+  run CI `50106430165` (push main) en `success`.
+- Release `v0.16.0` publicada desde el tag con assets `routerwr-mips`
+  (1370144 B), `routerwr-x86_64` (544000 B), `SHA256SUMS` (162 B) y
+  `SHA256SUMS.sig` (513 B). Descargados y verificados: hash de cada binario
+  coincide con `SHA256SUMS` y la firma RSA-2048 (512 hex) valida con
+  `keys/update-signing-key.json`.
+
 ## 2026-12-17 — v0.15.0: firewall con `connection-state` y reservas DHCP estáticas
 
 **Cambios probados**
