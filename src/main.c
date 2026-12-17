@@ -127,6 +127,9 @@ int main(int argc, char **argv)
     rw_log_set_console(0);
     config_load();
     rw_log_set_console(1);
+    /* Keep the libc resolver (/etc/resolv.conf) in sync with /ip dns so tools
+     * such as BusyBox wget can resolve update hostnames. */
+    services_dns_write_resolv_conf();
     if (g_cfg.nusers == 0)
         config_add_user("admin", "", "full", NULL);
     if (g_cfg.identity[0] == '\0')

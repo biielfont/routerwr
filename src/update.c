@@ -17,6 +17,7 @@
 #include "board.h"
 #include "license.h"
 #include "rsa.h"
+#include "services.h"
 #include "sha256.h"
 #include "update_prod_key.h"
 #include "util.h"
@@ -546,6 +547,9 @@ static int fetch(const char *url, const char *dest, char *err, size_t errn)
         if (dir[0] != '\0')
             rw_mkdir_p(dir, 0755);
     }
+    /* wget resolves hostnames through /etc/resolv.conf: make sure it matches
+     * the router's DNS configuration right before downloading. */
+    services_dns_write_resolv_conf();
     argv[0] = (char *)wget;
     argv[1] = "-q";
     argv[2] = "-T";
@@ -559,6 +563,11 @@ static int fetch(const char *url, const char *dest, char *err, size_t errn)
         rw_trim(out);
         snprintf(err, errn, "download failed (wget exit %d)%s%s", rc,
                  out[0] ? ": " : "", out);
+        if (strstr(out, "404") != NULL)
+            snprintf(err + strlen(err),
+                     errn > strlen(err) ? errn - strlen(err) : 0,
+                     "%s", " (404: not found; the release repository may be "
+                     "private or the asset may not exist)");
         return -1;
     }
     return 0;

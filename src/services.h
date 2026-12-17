@@ -14,5 +14,9 @@ typedef struct {
 int services_dns_cache_count(void);
 int services_dns_cache_snapshot(rw_dns_cache_entry *out, int max);
 void services_dhcp_client_stop(const char *iface);
+/* Regenerate /etc/resolv.conf from the configured DNS servers (static servers
+ * first, then DHCP-provided ones) so tools like BusyBox wget can resolve
+ * names. Respects ROUTERWR_ROOT in test builds. */
+void services_dns_write_resolv_conf(void);
 
 #endif

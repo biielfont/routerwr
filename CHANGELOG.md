@@ -1,5 +1,18 @@
 # RouterWR Changelog
 
+## RouterWR 0.13.2 build (2026-12-17)
+
+RouterWR 0.13.2 build
+
+Architectures: mipsbe (static), x86_64.
+Workflow run: https://github.com/biielfont/routerwr/actions
+
+What's new in 0.13.2 (2026-12-17):
+
+*) update - check-for-updates could not resolve api.github.com because the initramfs has no /etc/resolv.conf; RouterWR now generates /etc/resolv.conf from /ip dns (static servers plus DHCP-client servers) at boot, on /ip dns set and on every DHCP lease, so BusyBox wget resolves names;
+*) update - a 404 from the release feed now explains that the repository may be private or the asset may be missing;
+*) tests - host checks for /etc/resolv.conf generation and rewrite when DNS servers change;
+
 ## RouterWR 0.13.1 build (2026-12-17)
 
 RouterWR 0.13.1 build

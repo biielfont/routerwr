@@ -234,6 +234,20 @@ def main():
         check("license persisted", os.path.exists(lic_file) and
               open(lic_file, encoding="utf-8").read().strip() == valid, lic_file)
 
+        # /etc/resolv.conf mirrors /ip dns so wget can resolve update hosts
+        rc = os.path.join(root, "etc", "resolv.conf")
+        if os.path.exists(rc):
+            os.remove(rc)
+        ok(root, "/ip dns set servers=10.0.2.3,1.1.1.1")
+        txt = open(rc, encoding="utf-8").read() if os.path.exists(rc) else ""
+        check("resolv.conf written from static dns servers",
+              "nameserver 10.0.2.3" in txt and "nameserver 1.1.1.1" in txt, txt)
+        ok(root, "/ip dns set servers=192.0.2.53")
+        txt = open(rc, encoding="utf-8").read() if os.path.exists(rc) else ""
+        check("resolv.conf rewritten when dns servers change",
+              "nameserver 192.0.2.53" in txt and "1.1.1.1" not in txt, txt)
+        ok(root, "/ip dns set servers=")
+
         # restart with same hardware -> loaded from file
         out = ok(root, "/system license print")
         check("license persists across restart", "status: valid" in out, out)

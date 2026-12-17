@@ -3458,6 +3458,7 @@ static int set_dns(Args *a)
         }
         g_cfg.dns.cache_size = (int)n;
     }
+    services_dns_write_resolv_conf();
     maybe_save();
     return 0;
 }

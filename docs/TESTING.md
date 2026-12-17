@@ -1,5 +1,55 @@
 # Registro de pruebas
 
+## 2026-12-17 — v0.13.2: `check-for-updates` real contra GitHub
+
+**Caso real encontrado**
+
+- En el QEMU en vivo, `/system package update check-for-updates` fallaba con
+  `download failed (wget exit 1): wget: bad address 'api.github.com'`: la
+  initramfs no tiene `/etc/resolv.conf` y RouterWR no lo generaba, así que
+  `wget` (libc `getaddrinfo`) no podía resolver aunque `/ip dns` tuviera
+  servidores (estáticos o del DHCP cliente). La demo de updates usaba un feed
+  local por IP (`10.0.2.2`) y no lo detectaba.
+
+**Arreglo**
+
+- `services_dns_write_resolv_conf()` (`src/services.c`, declarada en
+  `services.h`) escribe `/etc/resolv.conf` (vía `rw_path`, así que respeta
+  `ROUTERWR_ROOT` en builds de test) con los servidores de `/ip dns` y del
+  cliente DHCP, sin duplicados. Se llama al arrancar (`src/main.c`), en
+  `/ip dns set` (`src/commands.c`), al aplicar un lease DHCP
+  (`dhcp_client_apply`) y justo antes de cada descarga de `update.c` (`fetch`).
+- `fetch()` añade al error de wget una pista cuando ve un 404: el repositorio
+  puede ser privado o faltar el asset.
+
+**Pruebas**
+
+```bash
+sh scripts/build.sh                 # host + MIPS + initramfs (0 warnings)
+python3 tests/test_host.py          # 116 PASS (2 nuevos de resolv.conf)
+```
+
+- Host: `/ip dns set servers=10.0.2.3,1.1.1.1` escribe ambas líneas
+  `nameserver`; cambiar a `192.0.2.53` reescribe el fichero sin la anterior.
+- QEMU en vivo (build 0.13.2): `check-for-updates` ya resuelve y completa TLS
+  contra `api.github.com`; el repo `biielfont/routerwr` devuelve
+  `HTTP/1.1 404 Not Found` porque es privado (comprobado con `curl`: 404 sin y
+  con `User-Agent`; un repo público como `cli/cli` devuelve 200). El error
+  ahora termina en `(404: not found; the release repository may be private or
+  the asset may not exist)`.
+- Instancia temporal con `rw.update_url=https://api.github.com/repos/cli/cli/releases/latest`
+  (solo build de test): `update check: current=0.13.1 latest=2.108.0
+  available=yes`, `status: new version available`, `upgradable: yes`; demuestra
+  DNS → TLS → JSON → parseo de GitHub de extremo a extremo con el feed real.
+- `ping 8.8.8.8` → `received=3`; web `http://127.0.0.1:18080/login` → HTTP 200.
+
+**Pendiente de decisión**
+
+- Para que el router pueda consultar los releases reales de
+  `biielfont/routerwr`, el repositorio debe ser público (o publicar el feed en
+  una URL pública, o autenticar con un token, que sería extraíble del router y
+  por tanto peor opción de seguridad).
+
 ## 2026-12-17 — v0.13.1: cliente DHCP en WAN y re-aplicación de rutas
 
 **Caso real encontrado**

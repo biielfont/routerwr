@@ -5,6 +5,18 @@
 
 ## Estado
 
+- **v0.13.2 — `check-for-updates` resolviendo DNS**: `services_dns_write_resolv_conf()`
+  (`src/services.c`) escribe `/etc/resolv.conf` desde `/ip dns` (servidores
+  estáticos + dinámicos del DHCP, sin duplicados; respeta `ROUTERWR_ROOT` vía
+  `rw_path`) al arrancar, en `/ip dns set`, al aplicar lease DHCP y antes de
+  cada descarga (`update.c fetch`). Antes la initramfs no tenía
+  `/etc/resolv.conf` y `wget` fallaba con `bad address 'api.github.com'`.
+  `fetch()` añade pista en 404 (repo privado/asset inexistente). Probado: host
+  116 PASS, QEMU en vivo resuelve y hace TLS contra `api.github.com`; con
+  `cli/cli` (público) y `rw.update_url=` de test: `latest=2.108.0
+  available=yes`. **El repo `biielfont/routerwr` es privado y la API de GitHub
+  devuelve 404 sin token**, así que el feed por defecto solo funcionará si el
+  repo pasa a público (decisión pendiente del usuario).
 - **v0.13.1 — Cliente DHCP en WAN y rutas re-aplicadas**: `config_apply_routes()`
   (`src/config.c`) emite siempre `net_route_add` (`CREATE|REPLACE`) para cada
   ruta deseada en vez de fiarse de la caché `g_route_applied`; así se recuperan
