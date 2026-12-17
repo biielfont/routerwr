@@ -5,6 +5,12 @@
 
 ## Estado
 
+- **v0.13.3 — Tx/Rx de la barra de estado**: `web/app.js` no sondeaba
+  `/api/state`, así que Tx/Rx bps se quedaba en 0; `pollTraffic()` cada 2 s
+  (oculto si `document.hidden`) actualiza tasas y celdas `data-rate-iface` sin
+  re-render. Probado con `node --check`, app.js servido con el código nuevo y
+  dos lecturas de `/api/state` a 2,2 s con ping en marcha (ether1 Tx 25 815 bps,
+  Rx 4 225 bps). Pendiente verificación visual en navegador.
 - **Web del laboratorio en la LAN**: WSL está en `networkingMode=mirrored` y
   la política de entrada Hyper-V bloquea la LAN (requiere admin), así que la
   exposición se hace con `scripts/web-lan-relay.py` en Windows (`0.0.0.0:80`

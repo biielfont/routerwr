@@ -1,5 +1,16 @@
 # RouterWR Changelog
 
+## RouterWR 0.13.3 build (2026-12-17)
+
+RouterWR 0.13.3 build
+
+Architectures: mipsbe (static), x86_64.
+Workflow run: https://github.com/biielfont/routerwr/actions
+
+What's new in 0.13.3 (2026-12-17):
+
+*) web - the status bar Tx/Rx indicator and the interface Tx/Rx columns stayed at 0 bps because the UI only fetched /api/state on load or Refresh; a lightweight poll every 2 s now refreshes the traffic counters and rate cells without re-rendering the page (inputs, forms and terminal keep their state);
+
 ## RouterWR 0.13.2 build (2026-12-17)
 
 RouterWR 0.13.2 build

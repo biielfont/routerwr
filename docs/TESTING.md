@@ -1,5 +1,39 @@
 # Registro de pruebas
 
+## 2026-12-17 — v0.13.3: Tx/Rx bps en la barra de estado
+
+**Causa**
+
+- `web/app.js` solo llamaba a `/api/state` al cargar y al pulsar Refresh; el
+  indicador Tx/Rx de la barra de estado calcula la tasa entre dos muestras, así
+  que la primera (sin muestra previa) quedaba en 0 bps y nunca se actualizaba.
+  Los contadores del router sí se movían: `/api/state` daba para `ether1`
+  `rxBytes=124652`, `txBytes=493350` con la sesión en vivo.
+
+**Arreglo**
+
+- `pollTraffic()` en `web/app.js` sondea `/api/state` cada 2 s (pausado si
+  `document.hidden`), actualiza `updateIfaceRates`/`updateTraffic` y solo
+  reescribe los `span[data-rate-iface]` de las tablas de interfaces/ethernet/
+  bridge; no re-renderiza la página, así que inputs, formularios y terminal no
+  pierden foco ni estado.
+
+**Pruebas**
+
+- `node --check web/app.js` → sin errores.
+- Tras reconstruir (`scripts/build.sh`, 0 warnings; host 116 PASS) y reiniciar
+  el QEMU en vivo, `http://192.168.31.187/app.js` sirve el nuevo código
+  (`pollTraffic=True`, `data-rate-iface=True`).
+- Con un `ping 8.8.8.8 count=40 size=1400` en marcha, dos lecturas de
+  `/api/state` separadas 2,2 s dieron `ether1`: rxBytes 26260→27407, txBytes
+  304208→311217 ⇒ Tx 25 815 bps, Rx 4 225 bps; `ether2`/`br1` quietos (0 bps).
+  Es exactamente la entrada que usa `pollTraffic()`.
+- No se pudo ver el render en navegador real (Chrome sin sesión de depuración
+  remota en ese momento); la comprobación visual del indicador queda pendiente
+  de abrir `http://192.168.31.187` y ver moverse Tx/Rx.
+- `software-id` `4722a11205d01502`, licencia `RW-LAB-0001` válida, DHCP
+  `bound`, web `http://192.168.31.187/login` HTTP 200.
+
 ## 2026-12-17 — Web del laboratorio accesible desde la LAN
 
 **Problema**

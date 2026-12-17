@@ -11,6 +11,7 @@ let logFilter = "";
 let prevIfaceBytes = {};
 let prevIfaceTime = 0;
 let prevTraffic = null;
+let trafficTimer = null;
 let addMode = null;
 let exportText = null;
 let exportLoading = false;
@@ -576,6 +577,10 @@ function ifaceType(i) {
   return i.type || "";
 }
 
+function rateSpan(kind, name, value) {
+  return '<span data-rate-iface="' + esc(name) + '" data-rate-kind="' + kind + '">' + esc(fmtBps(value)) + "</span>";
+}
+
 function renderInterfaces(tab) {
   const all = S.interfaces || [];
   const eth = all.filter((i) => /ether/i.test(String(i.type || "")) || /^ether/i.test(i.name));
@@ -595,7 +600,7 @@ function renderInterfaces(tab) {
     headers = ["Select", "Status", "Name", "Type", "Actual MTU", "Tx", "Rx", ""];
     rowsHtml = all.map((i, n) => rowHtml([
       '<span class="icon icon-tbl ' + ifaceIcon(i) + '"></span>' + esc(i.name),
-      esc(ifaceType(i)), esc(i.mtu || ""), esc(fmtBps(i.txRate)), esc(fmtBps(i.rxRate))
+      esc(ifaceType(i)), esc(i.mtu || ""), rateSpan("tx", i.name, i.txRate), rateSpan("rx", i.name, i.rxRate)
     ], {
       index: i.i !== undefined ? i.i : n, disabled: !!i.disabled, noComment: true,
       flags: i.disabled ? "X" : (i.up ? "R" : ""),
@@ -606,7 +611,7 @@ function renderInterfaces(tab) {
     rowsHtml = eth.map((i, n) => rowHtml([
       '<span class="icon icon-tbl icon-Ethernet_12x12"></span>' + esc(i.name),
       esc(i.mac || ""), esc(fmtSpeed(i.speed)), esc(i.speed > 0 ? (i.duplex ? "full" : "half") : "-"),
-      esc(fmtBps(i.txRate)), esc(fmtBps(i.rxRate))
+      rateSpan("tx", i.name, i.txRate), rateSpan("rx", i.name, i.rxRate)
     ], {
       index: i.i !== undefined ? i.i : n, disabled: !!i.disabled, noComment: true,
       flags: i.disabled ? "X" : (i.up ? "R" : ""),
@@ -653,7 +658,7 @@ function renderBridges(tab) {
     headers = ["Select", "Status", "Name", "L2 MTU", "Tx", "Rx", "MAC Address", ""];
     rowsHtml = bridges.map((b, n) => rowHtml([
       '<span class="icon icon-tbl icon-Bridge_12x12"></span>' + esc(b.name),
-      esc(b.mtu || ""), esc(fmtBps(b.txRate)), esc(fmtBps(b.rxRate)), esc(b.mac || "")
+      esc(b.mtu || ""), rateSpan("tx", b.name, b.txRate), rateSpan("rx", b.name, b.rxRate), esc(b.mac || "")
     ], {
       index: b.i !== undefined ? b.i : n, disabled: !!b.disabled, noComment: true,
       flags: b.disabled ? "X" : (b.up ? "R" : ""),
@@ -1662,6 +1667,28 @@ async function load() {
   render();
 }
 
+// Lightweight periodic refresh: the traffic counters only change when
+// /api/state is polled, so without this the Tx/Rx readouts stay at 0 bps.
+// Only the counters and rate cells are touched, never a full re-render, so
+// focused inputs, forms and the terminal keep their state.
+async function pollTraffic() {
+  if (!S || document.hidden) return;
+  try {
+    const st = await api("/api/state");
+    S.interfaces = st.interfaces || [];
+    updateIfaceRates(S.interfaces);
+    updateTraffic(S.interfaces);
+    document.querySelectorAll("[data-rate-iface]").forEach((el) => {
+      const name = el.getAttribute("data-rate-iface");
+      const i = S.interfaces.find((x) => x.name === name);
+      if (!i) return;
+      el.textContent = fmtBps(el.getAttribute("data-rate-kind") === "tx" ? i.txRate : i.rxRate);
+    });
+  } catch (e) {
+    // keep the last known values; 401 is handled inside api()
+  }
+}
+
 function init() {
   renderMenu();
   const menuSwitch = $("#MenuSwitch");
@@ -1741,7 +1768,9 @@ function init() {
     }
   });
   window.addEventListener("hashchange", () => { addMode = null; if (S) render(); });
-  load().catch((e) => {
+  load().then(() => {
+    if (!trafficTimer) trafficTimer = setInterval(pollTraffic, 2000);
+  }).catch((e) => {
     $("#content").innerHTML = '<div class="wndw"><div class="wndw--titlebar bg-medium"><h1 id="title" class="wndw--titlebar--title"><span>RouterWR</span></h1></div><div class="content"><div class="panel"><div class="unsupported">Cannot load state: ' + esc(e.message) + "</div></div></div></div>";
     const startup = $("#startup");
     if (startup) startup.hidden = true;
