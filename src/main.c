@@ -134,6 +134,17 @@ int main(int argc, char **argv)
         config_add_user("admin", "", "full", NULL);
     if (g_cfg.identity[0] == '\0')
         rw_strlcpy(g_cfg.identity, RW_NAME, sizeof(g_cfg.identity));
+    if (is_pid1 && config_has_default_password()) {
+        int u;
+        for (u = 0; u < g_cfg.nusers; u++) {
+            rw_user *usr = &g_cfg.users[u];
+            if (!usr->disabled && !strcmp(usr->group, "full") &&
+                usr->hash[0] == '\0')
+                rw_log(1, "system",
+                       "warning: user %s has no password; set one with /user set %s password=...",
+                       usr->name, usr->name);
+        }
+    }
     if (is_pid1) {
         config_apply_firewall();
         config_bringup();

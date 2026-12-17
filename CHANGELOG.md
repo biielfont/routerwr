@@ -1,5 +1,21 @@
 # RouterWR Changelog
 
+## RouterWR 0.16.0 build (2026-12-17)
+
+RouterWR 0.16.0 build
+
+Architectures: mipsbe (static), x86_64.
+Workflow run: https://github.com/biielfont/routerwr/actions
+
+What's new in 0.16.0 (2026-12-17):
+
+*) branding - the web login page and header now use the RouterWR logo and title instead of MikroTik/RouterOS trademarks, and /export starts with a RouterWR configuration header;
+*) security - every web response carries X-Frame-Options DENY, Content-Security-Policy, Referrer-Policy and Permissions-Policy headers; POST requests whose Origin/Referer does not match the router Host are rejected with 403, including /api/exec;
+*) security - web login is throttled: 5 failed attempts lock further logins for 60 seconds (HTTP 429 with Retry-After) and failed attempts are written to the system log;
+*) security - password hashes use a per-user 48-bit salt (p2 prefix) and a 2000-round SHA-256 chain verified in constant time; legacy 16-hex salted single-hash entries still verify and are upgraded on the next password change;
+*) users - read-only users (group=read) are enforced: the web terminal/API refuses commands with 403 and the CLI only allows print, monitor, export, ping, info, help and quit for them;
+*) system - an enabled full-access account without a password is reported as defaultPassword in /api/state, shown as a red warning banner with a direct link in the web UI and logged as a warning at boot;
+
 ## RouterWR 0.15.0 build (2026-12-17)
 
 RouterWR 0.15.0 build

@@ -264,16 +264,27 @@ def run_web_tests(port, version, newer):
         urllib.request.HTTPCookieProcessor(jar),
     )
     page = None
+    login_hdr = {}
     for _ in range(20):
         try:
-            page = opener.open(base + "/", timeout=3).read().decode("utf-8", "replace")
+            resp = opener.open(base + "/", timeout=3)
+            login_hdr = resp.headers
+            page = resp.read().decode("utf-8", "replace")
             break
         except Exception:
             time.sleep(0.5)
     if page is None:
         raise RuntimeError("web server did not start on %s" % base)
-    check("web login page", "RouterOS" in page and "MikroTik" in page and
+    check("web login page", "RouterWR" in page and "Router management" in page and
+          "MikroTik" not in page and "RouterOS" not in page and
           'class="login"' in page and 'name="username"' in page, page)
+    check("web security headers",
+          login_hdr.get("X-Frame-Options") == "DENY" and
+          login_hdr.get("X-Content-Type-Options") == "nosniff" and
+          login_hdr.get("Referrer-Policy") == "no-referrer" and
+          "default-src 'self'" in (login_hdr.get("Content-Security-Policy") or "") and
+          "frame-ancestors 'none'" in (login_hdr.get("Content-Security-Policy") or ""),
+          str(login_hdr))
     css = opener.open(base + "/app.css", timeout=5).read().decode("utf-8", "replace")
     check("web assets", ".wndw" in css and ".sidenav" in css and
           ".form--item-width" in css and ".login" in css, css)
@@ -292,8 +303,18 @@ def run_web_tests(port, version, newer):
 
     state = json.loads(opener.open(base + "/api/state", timeout=5).read())
     check("web state",
-          state.get("identity") == "RouterWR" and len(state.get("interfaces", [])) >= 2,
+          state.get("identity") == "RouterWR" and len(state.get("interfaces", [])) >= 2 and
+          state.get("defaultPassword") is True,
           str(state))
+    bad_cmd = urllib.parse.urlencode({"cmd": "/system identity set name=CrossSite"}).encode()
+    try:
+        opener.open(urllib.request.Request(base + "/api/exec", data=bad_cmd, method="POST",
+                                           headers={"Origin": "http://evil.example"}),
+                    timeout=5).read()
+        xorigin_ok = False
+    except urllib.error.HTTPError as exc:
+        xorigin_ok = exc.code == 403
+    check("web cross-origin POST rejected", xorigin_ok, "")
     lic = state.get("license", {})
     upd = state.get("update", {})
     check("web state license/update",
@@ -474,6 +495,7 @@ def run_web_tests(port, version, newer):
     pwidx = pwuser[0].get("i") if pwuser else None
     r2 = exec_cmd("/user set %d password=newpass2" % pwidx) if pwidx is not None else {"ok": False}
     login_ok = False
+    ro_denied = False
     try:
         jar2 = http.cookiejar.CookieJar()
         opener2 = urllib.request.build_opener(
@@ -485,11 +507,18 @@ def run_web_tests(port, version, newer):
                      timeout=5).read()
         state2 = json.loads(opener2.open(base + "/api/state", timeout=5).read())
         login_ok = state2.get("user") == "webpw"
+        ro_cmd = urllib.parse.urlencode({"cmd": "/system identity set name=Hacked"}).encode()
+        try:
+            opener2.open(urllib.request.Request(base + "/api/exec", data=ro_cmd, method="POST"),
+                         timeout=5).read()
+        except urllib.error.HTTPError as exc:
+            ro_denied = exc.code == 403
     except Exception:
         login_ok = False
     r3 = exec_cmd("/user remove %d" % pwidx) if pwidx is not None else {"ok": False}
     check("web password change", r.get("ok") is True and r2.get("ok") is True and
-          login_ok and r3.get("ok") is True, "%s %s %s" % (r2, login_ok, r3))
+          login_ok and ro_denied and r3.get("ok") is True,
+          "%s %s %s %s" % (r2, login_ok, ro_denied, r3))
 
     r = exec_cmd("/ip dhcp-server network add address=192.168.91.0/24 gateway=192.168.91.1 dns-server=192.168.91.1 domain=weblan")
     state = json.loads(opener.open(base + "/api/state", timeout=5).read())
@@ -576,6 +605,21 @@ def run_web_tests(port, version, newer):
     except urllib.error.HTTPError as exc:
         logged_out = exc.code == 401
     check("web logout", logged_out, "API state still reachable")
+
+    bad_form = urllib.parse.urlencode({"username": "admin", "password": "wrong-password"}).encode()
+    for _ in range(5):
+        try:
+            opener.open(urllib.request.Request(base + "/login", data=bad_form, method="POST"),
+                        timeout=5).read()
+        except urllib.error.HTTPError:
+            pass
+    throttled = False
+    try:
+        opener.open(urllib.request.Request(base + "/login", data=form, method="POST"),
+                    timeout=5).read()
+    except urllib.error.HTTPError as exc:
+        throttled = exc.code == 429
+    check("web login throttled after failures", throttled, "login not rate limited")
 
 
 def run_network_tests(mode):

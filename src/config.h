@@ -308,6 +308,7 @@ int config_add_user(const char *name, const char *password, const char *group,
 int config_del_user(rw_user *u);
 int config_set_password(rw_user *u, const char *password);
 int config_check_password(const char *name, const char *password);
+int config_has_default_password(void);
 
 void config_apply_firewall(void);
 int config_apply_routes(void);

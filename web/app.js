@@ -1359,6 +1359,9 @@ function render() {
       case "terminal": html = renderTerminal(); break;
       default: html = renderQuickSet();
     }
+    if (S && S.defaultPassword) {
+      html = '<div class="alert" role="alert" style="margin:0.5rem">Security warning: an administrator account has no password. <a href="#system/password" style="color:#fff;text-decoration:underline">Set a password</a>.</div>' + html;
+    }
     c.innerHTML = html;
   }
   const startup = $("#startup");

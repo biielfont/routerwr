@@ -66,6 +66,7 @@ static int g_hist_count = 0;
 static int g_hist_pos = 0;
 static Menu *g_current = &g_menus[M_ROOT];
 int g_cli_replaying = 0;
+static char g_cli_group[16] = "";
 
 static const char *command_names[] = {
     "print", "add", "set", "remove", "move", "enable", "disable", "monitor",
@@ -463,8 +464,20 @@ static void substitute_brackets(Menu *m, char *tok)
         tok[len - 1] = ']';
 }
 
+static int read_only_allows(const char *cmd)
+{
+    return !strcmp(cmd, "print") || !strcmp(cmd, "monitor") ||
+           !strcmp(cmd, "export") || !strcmp(cmd, "ping") ||
+           !strcmp(cmd, "info") || !strcmp(cmd, "help") ||
+           !strcmp(cmd, "quit");
+}
+
 static int dispatch_unlocked(Menu *m, const char *cmd, Args *a)
 {
+    if (!strcmp(g_cli_group, "read") && !read_only_allows(cmd)) {
+        cli_fail("permission denied: read-only user");
+        return -1;
+    }
     if (!strcmp(cmd, "print"))
         return cmd_print(m, a);
     if (!strcmp(cmd, "add"))
@@ -850,10 +863,15 @@ int cli_run(const char *user)
 {
     char prompt[256];
     char line[1024];
+    rw_user *u;
 
     term_raw();
     g_quit = 0;
     g_current = &g_menus[M_ROOT];
+    config_lock();
+    u = config_find_user(user);
+    rw_strlcpy(g_cli_group, u ? u->group : "", sizeof(g_cli_group));
+    config_unlock();
     for (;;) {
         int n;
         build_prompt(user, prompt, sizeof(prompt));
@@ -868,6 +886,7 @@ int cli_run(const char *user)
         if (g_quit)
             break;
     }
+    g_cli_group[0] = '\0';
     term_cooked();
     return 0;
 }

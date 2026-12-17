@@ -230,17 +230,48 @@ rw_user *config_find_user(const char *name)
     return NULL;
 }
 
+/* Password hashes: current format uses salt "p2" + 12 hex chars and an
+ * iterated SHA-256 chain (RW_KDF_ITER rounds). Legacy configurations store a
+ * 16-hex salt with a single SHA-256 round; they still verify and are upgraded
+ * the next time the password is set. */
+#define RW_KDF_ITER 2000
+#define RW_SALT_NEW_LEN 14
+
+static int salt_is_current(const char *salt)
+{
+    size_t i;
+
+    if (strlen(salt) != RW_SALT_NEW_LEN || salt[0] != 'p' || salt[1] != '2')
+        return 0;
+    for (i = 2; i < RW_SALT_NEW_LEN; i++) {
+        if (!isxdigit((unsigned char)salt[i]))
+            return 0;
+    }
+    return 1;
+}
+
 static void hash_password(const char *salt, const char *password, char out[65])
 {
     char buf[256];
+    char prev[65];
+    int i;
 
     snprintf(buf, sizeof(buf), "%s%s", salt, password ? password : "");
-    rw_sha256_hex(buf, strlen(buf), out);
+    rw_sha256_hex(buf, strlen(buf), prev);
+    if (!salt_is_current(salt)) {
+        memcpy(out, prev, 65);
+        return;
+    }
+    for (i = 1; i < RW_KDF_ITER; i++) {
+        snprintf(buf, sizeof(buf), "%s%s", prev, salt);
+        rw_sha256_hex(buf, strlen(buf), prev);
+    }
+    memcpy(out, prev, 65);
 }
 
 int config_set_password(rw_user *u, const char *password)
 {
-    unsigned char rnd[8];
+    unsigned char rnd[6];
     static const char hex[] = "0123456789abcdef";
     int i;
 
@@ -255,11 +286,13 @@ int config_set_password(rw_user *u, const char *password)
         for (i = 0; i < (int)sizeof(rnd); i++)
             rnd[i] = (unsigned char)(rand() & 0xff);
     }
+    u->salt[0] = 'p';
+    u->salt[1] = '2';
     for (i = 0; i < (int)sizeof(rnd); i++) {
-        u->salt[i * 2] = hex[rnd[i] >> 4];
-        u->salt[i * 2 + 1] = hex[rnd[i] & 0x0f];
+        u->salt[2 + i * 2] = hex[rnd[i] >> 4];
+        u->salt[2 + i * 2 + 1] = hex[rnd[i] & 0x0f];
     }
-    u->salt[sizeof(rnd) * 2] = '\0';
+    u->salt[2 + sizeof(rnd) * 2] = '\0';
     hash_password(u->salt, password, u->hash);
     return 0;
 }
@@ -313,13 +346,29 @@ int config_check_password(const char *name, const char *password)
 {
     rw_user *u = config_find_user(name);
     char hash[65];
+    unsigned char diff = 0;
+    size_t i;
 
     if (u == NULL || u->disabled)
         return 0;
     if (u->hash[0] == '\0')
         return password == NULL || password[0] == '\0';
     hash_password(u->salt, password, hash);
-    return strcmp(hash, u->hash) == 0;
+    for (i = 0; i < 64; i++)
+        diff |= (unsigned char)(hash[i] ^ u->hash[i]);
+    return diff == 0;
+}
+
+int config_has_default_password(void)
+{
+    int i;
+
+    for (i = 0; i < g_cfg.nusers; i++) {
+        rw_user *u = &g_cfg.users[i];
+        if (!u->disabled && !strcmp(u->group, "full") && u->hash[0] == '\0')
+            return 1;
+    }
+    return 0;
 }
 
 static void reset_keep_physical(void)
@@ -739,7 +788,7 @@ void config_export(FILE *out)
 
     rw_fmt_date_time(when, sizeof(when));
     fprintf(out, "# %s by %s %s\n", when, RW_NAME, RW_VERSION);
-    fprintf(out, "# Portable RouterOS-style configuration\n");
+    fprintf(out, "# Portable RouterWR configuration\n");
     fprintf(out, "/system identity set name=\"%s\"\n", g_cfg.identity);
 
     for (i = 0; i < g_cfg.nusers; i++) {

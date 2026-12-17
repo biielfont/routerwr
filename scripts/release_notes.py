@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build RouterOS-style release notes for a RouterWR version from CHANGELOG.md.
+"""Build release notes for a RouterWR version from CHANGELOG.md.
 
 Usage: release_notes.py <version>
 

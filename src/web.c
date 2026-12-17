@@ -33,6 +33,13 @@
 #define WEB_BODY_MAX 4096
 #define WEB_SESSIONS 16
 #define WEB_SESSION_TTL 3600
+#define WEB_LOGIN_MAX_FAILS 5
+#define WEB_LOGIN_LOCK_SECS 60
+
+/* Login throttling state. The web server handles one connection at a time,
+ * so plain statics are enough. */
+static int g_login_fails;
+static time_t g_login_lock_until;
 
 typedef struct {
     int used;
@@ -154,7 +161,7 @@ static void send_response(int fd, int code, const char *reason,
                           const char *ctype, const char *extra,
                           const void *body, size_t body_len)
 {
-    char hdr[1024];
+    char hdr[2048];
     int n;
 
     n = snprintf(hdr, sizeof(hdr),
@@ -164,6 +171,13 @@ static void send_response(int fd, int code, const char *reason,
                  "Content-Length: %zu\r\n"
                  "Connection: close\r\n"
                  "X-Content-Type-Options: nosniff\r\n"
+                 "X-Frame-Options: DENY\r\n"
+                 "Referrer-Policy: no-referrer\r\n"
+                 "Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n"
+                 "Content-Security-Policy: default-src 'self'; img-src 'self' data:; "
+                 "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+                 "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+                 "form-action 'self'\r\n"
                  "%s"
                  "\r\n",
                  code, reason, ctype, body_len, extra ? extra : "");
@@ -203,7 +217,12 @@ static void send_json_error(int fd, int code, const char *message)
                   "{\"ok\":false}", extra);
         return;
     }
-    send_response(fd, code, code == 401 ? "Unauthorized" : "Bad Request",
+    send_response(fd, code,
+                  code == 401 ? "Unauthorized" :
+                  code == 403 ? "Forbidden" :
+                  code == 404 ? "Not Found" :
+                  code == 429 ? "Too Many Requests" :
+                  code == 500 ? "Internal Server Error" : "Bad Request",
                   "application/json", extra, b.p, b.len);
     free(b.p);
 }
@@ -991,6 +1010,10 @@ static int state_json(jbuf *b, const char *user)
     jbuf_add(b, "{", 1);
     json_key(b, "identity"); json_str(b, g_cfg.identity); jbuf_add(b, ",", 1);
     json_key(b, "user"); json_str(b, user ? user : ""); jbuf_add(b, ",", 1);
+    json_key(b, "defaultPassword");
+    jbuf_add(b, config_has_default_password() ? "true" : "false",
+             config_has_default_password() ? 4 : 5);
+    jbuf_add(b, ",", 1);
     json_key(b, "board"); json_str(b, g_board.model); jbuf_add(b, ",", 1);
     json_key(b, "version"); json_str(b, RW_VERSION); jbuf_add(b, ",", 1);
     json_key(b, "uptime"); jbuf_printf(b, "%llu", (unsigned long long)rw_uptime_sec()); jbuf_add(b, ",", 1);
@@ -1033,14 +1056,23 @@ static void handle_state(int fd, const char *user)
     free(b.p);
 }
 
-static void handle_exec(int fd, const char *body)
+static void handle_exec(int fd, const char *body, const char *user)
 {
     char cmd[WEB_BODY_MAX];
     jbuf b = { 0 };
     int rc, capfd = -1, saved = -1;
     char *out = NULL;
     char extra[] = "Cache-Control: no-store\r\n";
+    rw_user *u;
 
+    config_lock();
+    u = config_find_user(user);
+    if (u == NULL || u->disabled || !strcmp(u->group, "read")) {
+        config_unlock();
+        send_json_error(fd, 403, "read-only user cannot execute commands");
+        return;
+    }
+    config_unlock();
     if (!form_get(body, "cmd", cmd, sizeof(cmd)) || cmd[0] == '\0') {
         send_json_error(fd, 400, "missing cmd");
         return;
@@ -1120,11 +1152,31 @@ static void handle_export(int fd)
     free(buf);
 }
 
+static void login_log_name(const char *in, char *out, size_t outn)
+{
+    size_t i = 0;
+
+    for (; in[i] != '\0' && i + 1 < outn; i++) {
+        unsigned char c = (unsigned char)in[i];
+        out[i] = (c >= 0x20 && c < 0x7f && c != '"' && c != '\\') ? (char)c : '?';
+    }
+    out[i] = '\0';
+}
+
 static void handle_login(int fd, const char *body)
 {
-    char user[64], pass[128], token[33], cookie[256];
+    char user[64], pass[128], safe[65], token[33], cookie[256];
+    time_t now = time(NULL);
     int ok;
 
+    if (g_login_lock_until > now) {
+        char extra[64];
+        snprintf(extra, sizeof(extra), "Retry-After: %ld\r\nCache-Control: no-store\r\n",
+                 (long)(g_login_lock_until - now));
+        send_text(fd, 429, "Too Many Requests", "text/plain",
+                  "too many failed attempts; try again later\n", extra);
+        return;
+    }
     if (!form_get(body, "username", user, sizeof(user)) ||
         !form_get(body, "password", pass, sizeof(pass))) {
         send_redirect(fd, "/login?error=1", NULL);
@@ -1134,9 +1186,21 @@ static void handle_login(int fd, const char *body)
     ok = config_check_password(user, pass);
     config_unlock();
     if (!ok) {
+        login_log_name(user, safe, sizeof(safe));
+        g_login_fails++;
+        if (g_login_fails >= WEB_LOGIN_MAX_FAILS) {
+            g_login_fails = 0;
+            g_login_lock_until = now + WEB_LOGIN_LOCK_SECS;
+            rw_log(1, "web", "too many failed logins for user %s; locked for %d seconds",
+                   safe, WEB_LOGIN_LOCK_SECS);
+        } else {
+            rw_log(1, "web", "failed login from web for user %s", safe);
+        }
         send_redirect(fd, "/login?error=1", NULL);
         return;
     }
+    g_login_fails = 0;
+    g_login_lock_until = 0;
     if (!session_new(user, token)) {
         send_text(fd, 503, "Service Unavailable", "text/plain",
                   "too many sessions\n", NULL);
@@ -1165,6 +1229,7 @@ static void web_handle(int fd)
     char *body;
     char method[8] = "", rawpath[512] = "", path[512] = "";
     char cookie[512] = "";
+    char host[256] = "", origin[512] = "", referer[512] = "";
     char user[32] = "";
     int content_length = 0;
     char *p;
@@ -1216,6 +1281,57 @@ static void web_handle(int fd)
             cookie[vlen] = '\0';
         } else if (!strncasecmp(h, "Content-Length:", 15)) {
             content_length = atoi(h + 15);
+        } else if (!strncasecmp(h, "Host:", 5)) {
+            h += 5;
+            while (*h == ' ' || *h == '\t')
+                h++;
+            end = h;
+            while (*end && *end != '\r' && *end != '\n')
+                end++;
+            vlen = (size_t)(end - h);
+            if (vlen >= sizeof(host))
+                vlen = sizeof(host) - 1;
+            memcpy(host, h, vlen);
+            host[vlen] = '\0';
+        } else if (!strncasecmp(h, "Origin:", 7)) {
+            h += 7;
+            while (*h == ' ' || *h == '\t')
+                h++;
+            end = h;
+            while (*end && *end != '\r' && *end != '\n')
+                end++;
+            vlen = (size_t)(end - h);
+            if (vlen >= sizeof(origin))
+                vlen = sizeof(origin) - 1;
+            memcpy(origin, h, vlen);
+            origin[vlen] = '\0';
+        } else if (!strncasecmp(h, "Referer:", 8)) {
+            h += 8;
+            while (*h == ' ' || *h == '\t')
+                h++;
+            end = h;
+            while (*end && *end != '\r' && *end != '\n')
+                end++;
+            vlen = (size_t)(end - h);
+            if (vlen >= sizeof(referer))
+                vlen = sizeof(referer) - 1;
+            memcpy(referer, h, vlen);
+            referer[vlen] = '\0';
+        }
+    }
+    if (!strcmp(method, "POST") && host[0] != '\0') {
+        /* Browsers always send Origin (or Referer) on cross-site POSTs.
+         * Reject anything that does not point at this router. */
+        const char *src = origin[0] ? origin : referer;
+        if (src[0] != '\0') {
+            size_t hl = strlen(host);
+            int same = !strncasecmp(src, "http://", 7) &&
+                       !strncasecmp(src + 7, host, hl) &&
+                       (src[7 + hl] == '\0' || src[7 + hl] == '/');
+            if (!same) {
+                send_json_error(fd, 403, "cross-origin request rejected");
+                return;
+            }
         }
     }
     if (content_length < 0 || content_length > WEB_BODY_MAX) {
@@ -1255,7 +1371,7 @@ static void web_handle(int fd)
         if (cookie_get(cookie, "rw_sid", token, sizeof(token)))
             session_drop(token);
         send_redirect(fd, "/login",
-                      "Set-Cookie: rw_sid=; Path=/; Max-Age=0; HttpOnly\r\n");
+                      "Set-Cookie: rw_sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax\r\n");
         return;
     }
     if (!strcmp(method, "POST") && !strcmp(path, "/login")) {
@@ -1280,7 +1396,7 @@ static void web_handle(int fd)
         return;
     }
     if (!strcmp(method, "POST") && !strcmp(path, "/api/exec")) {
-        handle_exec(fd, body);
+        handle_exec(fd, body, user);
         return;
     }
     if (!strcmp(method, "GET") && !strcmp(path, "/api/export")) {

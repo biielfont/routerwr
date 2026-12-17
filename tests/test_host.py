@@ -684,6 +684,19 @@ def main():
                          "mac-address=52:54:00:aa:bb:cc")
         check("static lease reserves its address", "already used" in out, out)
 
+        # --- hardened credentials, export branding -------------------------
+        out = ok(root, "/user add name=kdfuser password=Secret123")
+        out = ok(root, "/export")
+        kdf = re.search(r'/user add name="kdfuser" group="full" '
+                        r'password-hash="(p2[0-9a-f]{12})\$([0-9a-f]{64})"', out)
+        check("password stored with iterated KDF and p2 salt", kdf is not None, out)
+        legacy = re.search(r'/user add name="kdfuser"[^\n]*password-hash="([0-9a-f]{16})\$', out)
+        check("new password is not stored in legacy single-hash format",
+              legacy is None, out)
+        check("export header uses RouterWR branding",
+              "# Portable RouterWR configuration" in out and "RouterOS" not in out,
+              out[:300])
+
         print("\nHost license/update tests: %d PASS" % PASSES)
         return 0
     finally:
