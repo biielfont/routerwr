@@ -7,7 +7,7 @@ RouterWR es un sistema de router **propio**, con una consola y un modelo de
 configuración inspirados en RouterOS. No contiene código de MikroTik y no
 necesita licencia de MikroTik.
 
-> **Estado real:** es una **base funcional v0.13**, no un clon completo de
+> **Estado real:** es una **base funcional v0.14**, no un clon completo de
 > RouterOS. La consola, la configuración, las interfaces, las direcciones IPv4,
 > el enrutamiento IPv4 real con multi-WAN y failover automático
 > (`check-gateway=ping`), los puentes, las VLAN, los usuarios, el firewall con
@@ -112,16 +112,20 @@ usa el proyecto del ED500. El ED500 físico no se toca en esta fase.
 - **Terminal web real**: ejecuta comandos de RouterWR y muestra la salida en la
   propia página, con historial con flechas; los errores salen en rojo.
 - `/ip arp`: tabla ARP real del kernel, en modo lectura.
-- `/system license`: `print` (estado, id, titular, nivel, features, hardware
-  licenciado, `software-id` y caducidad), `import key=...|file=...|<posición>` y
-  `remove`. La clave se guarda en `routerwr.lic` junto a la configuración; una
-  clave inválida conserva el archivo pero no concede ninguna feature.
+- `/system license`: `print` (estado, id, titular, nivel, `access`,
+  `effective-level`, features efectivas, hardware licenciado, `software-id`,
+  `trial-remaining` y caducidad), `import key=...|file=...|<posición>`,
+  `remove` y `revoke key=...|file=...|<posición>` (token de revocación offline).
+  La clave se guarda en `routerwr.lic` junto a la configuración; una clave
+  inválida conserva el archivo pero no concede ninguna feature. Sin licencia hay
+  24 h de prueba completa y después el router queda bloqueado.
 - `/system package update`: `print`, `print detail`, `check-for-updates` e
   `install`. Consulta el último release de GitHub, descarga el binario de la
   arquitectura y `SHA256SUMS` con `wget`, verifica el SHA-256, deja el binario
   en staging (`staged-status: installed`) y en el siguiente arranque lo aplica
-  al destino (`staged-status: active`). `install` exige una licencia válida con
-  la feature `update`.
+  al destino (`staged-status: active`). Las actualizaciones son **gratis para
+  todo el mundo**: `check-for-updates` e `install` no dependen de la licencia
+  (funcionan sin licencia, con licencia revocada o caducada).
 - `/system identity`, `resource`, `clock`, `routerboard`, `logging`, `backup`.
 - `/user`: alta, cambio de contraseña, grupos, habilitar/deshabilitar.
 - Configuración de texto en `/etc/routerwr.conf` (en el ED500, si existe
@@ -186,10 +190,10 @@ python3 scripts/qemu-demo.py
 
 El registro de la consola queda en `out/qemu-demo.log`; las pruebas de red
 escriben `out/qemu-net-demo-tap.log`, `out/qemu-net-demo-socket.log` y
-`out/qemu-multiwan-demo.log`. Resultado actual: **206 PASS, 0 FAIL**
-(2026-12-16): 73 PASS de consola y web, 56 PASS de red con TAP, 19 PASS de
-multi-WAN con dos TAP, 54 PASS de red con fallback socket y 4 PASS finales.
-Registro: `out/demo-v11-routes.log`.
+`out/qemu-multiwan-demo.log`. Resultado actual: **252 PASS, 0 FAIL**
+(v0.14.0, 2026-12-17), incluyendo niveles free/basic/pro, trial de 24 h,
+revocación offline y actualizaciones sin licencia. Registro:
+`out/qemu-demo-run.log`.
 
 La prueba de red crea un puente temporal en el host con dos TAP y conecta dos
 QEMU Malta: RouterWR y un cliente BusyBox real (`udhcpc`, `ping`, `nslookup`,
@@ -268,10 +272,12 @@ reflejan el estado real del router:
 - **Tools → Ping**: solo Ping To y Packet Count; envía ICMP real y muestra la
   salida.
 - **System**: Export (descarga), Identity, License (estado, id, titular, nivel,
-  features, hardware, caducidad; importar clave y quitar), NTP Client (Enabled,
-  Servers, Status, Synced, Synced Server, Synced Stratum, Last Sync), Password
-  (New/Confirm), Resources (uptime, memoria, CPU, disco, arquitectura, placa,
-  versión) y Update (versión instalada, última disponible, estado, staged y
+  Access, Effective Level, Trial Remaining, features, hardware, caducidad;
+  importar clave, quitar y Revocation Token con Load from file / Apply
+  Revocation), NTP Client (Enabled, Servers, Status, Synced, Synced Server,
+  Synced Stratum, Last Sync), Password (New/Confirm), Resources (uptime,
+  memoria, CPU, disco, arquitectura, placa, versión) y Update (versión
+  instalada, última disponible, estado, staged, "Updates: Free for everyone" y
   check-for-updates / install).
 - **Terminal**: consola web con salida real de comandos e historial.
 
@@ -363,32 +369,65 @@ obtenidos por DHCP cliente son dinámicos y no se exportan.
 ## Licencias y actualizaciones
 
 La clave de licencia tiene la forma `RW1.<payload>.<firma>`: payload ASCII en
-base64url (`v=1;id=...;holder=...;hw=<16 hex>;level=<basic|pro>;features=update,multiwan;issued=<unix>;expires=<unix|0>`)
+base64url (`v=1;id=...;holder=...;hw=<16 hex>;level=<free|basic|pro>;[features=...;]issued=<unix>;expires=<unix|0>`)
 y firma RSA-2048 PKCS#1 v1.5 SHA-256 en base64url. RouterWR verifica la firma en
 C puro (`src/rsa.c` con big-int propio y `src/sha256.c`), comprueba `hw` contra
 su hardware-id (`software-id`, SHA-256 v2 de placa/modelo/serie/todas las
 MAC/arquitectura) y la caducidad. Cada licencia va atada a un único hardware-id:
-no existe comodín `any` (cualquier otro valor se rechaza como malformado). El nivel `pro` incluye `update` y `multiwan`;
-una licencia sin feature `update` puede usar el router pero no instalar
-actualizaciones.
+no existe comodín `any` (cualquier otro valor se rechaza como malformado).
+
+Niveles y features (aplicadas de verdad por el backend):
+
+- `free`: router base (interfaces, direcciones IPv4, rutas, IPv6, ARP, ping,
+  web/CLI, export/import). Ninguna feature opcional.
+- `basic`: añade `dhcp-server`, `dns-server`, `firewall` y `nat`.
+- `pro`: añade `bridge`, `vlan` y `multiwan` (sondeo `check-gateway` y
+  failover). Es el nivel completo.
+- Una lista explícita `features=` solo puede **añadir** features conocidas
+  encima del nivel; `update` se acepta en payloads antiguos pero no limita
+  nada.
+- **Actualizaciones gratis para todo el mundo**: `check-for-updates` e
+  `install` no dependen de la licencia (funcionan sin licencia o con una
+  licencia revocada/caducada).
+
+Sin licencia: el router arranca con **24 h de prueba completa** (todas las
+features, como `pro`), guardadas en `routerwr.trial`. Pasadas las 24 h queda
+`access: locked`: `ip_forward` a 0, todas las features a 0, firewall/NAT se
+vacían, DHCP/DNS dejan de responder y `check-gateway` se ignora. CLI y web
+siguen accesibles para importar una licencia o una revocación.
 
 Endurecimiento de licencias:
 
-- La licencia se reverifica desde disco en cada acción privilegiada
-  (`install`), no se confía en la copia en memoria.
+- La licencia se reverifica desde disco en cada acción privilegiada y un hilo
+  (`license_monitor_thread`) recarga y reaplica el enforcement cada 2 s, así que
+  un cambio de licencia/revocación se nota en caliente.
 - Anti-rollback de reloj: `routerwr.seen` guarda el último instante visto y la
-  caducidad nunca se evalúa con un reloj anterior.
-- Revocación: las líneas `revoke <license-id>` de un manifiesto de
-  actualización firmado se aplican a `routerwr.revoked`; la licencia pasa a
+  caducidad y el trial nunca se evalúan con un reloj anterior (margen 300 s).
+- Revocación offline: tokens `RW-REV1.<payload>.<firma>` firmados con la clave
+  de licencias. El payload es `v=1;before=<unix>` (todo lo emitido hasta esa
+  fecha) y/o `v=1;id=<license-id>`. Se aplican con
+  `/system license revoke key=...|file=...` o desde System → License
+  (Revocation Token / Apply Revocation), se guardan en `routerwr.revoked`
+  (ids) y `routerwr.revoked-before` (unix) y no necesitan red. Una licencia con
+  `issued <= revoked-before` o cuyo id esté en la lista pasa a
   `status: revoked` y pierde nivel y features.
+- Las líneas `revoke <license-id>` y `revoke-before <unix>` de un manifiesto de
+  actualización firmado (`SHA256SUMS`) se aplican igualmente al comprobar,
+  instalar o aplicar en arranque.
 - En builds `RW_RELEASE=1` no existen overrides de entorno (`ROUTERWR_HWID`,
-  `ROUTERWR_ROOT`, URL/asset/target de update, `rw.update_url=`).
+  `ROUTERWR_ROOT`, URL/asset/target de update, `rw.update_url=`,
+  `ROUTERWR_TRIAL_START`, `rw.trial_start=`).
 
 ```bash
 # Firmar una licencia con la clave de test (solo builds locales/QEMU)
 python3 tools/license.py sign --key tests/keys/test-key.json \
     --holder "Test" --hw 0123456789abcdef --level pro --expires 0
-# --id es opcional (se genera RW-YYYYMMDD-XXXXXX); --hw acepta 0123-4567-89ab-cdef
+# --level free|basic|pro; --id es opcional (RW-YYYYMMDD-XXXXXX);
+# --hw acepta 0123-4567-89ab-cdef
+# Revocar sin red (id concreto o todo lo emitido hasta una fecha):
+python3 tools/license.py revoke --key keys/signing-key.json --id RW-2026-0001
+python3 tools/license.py revoke-all --key keys/signing-key.json --before 1797516274
+python3 tools/license.py verify-revocation --key keys/signing-key.json --file revoke.rev
 ```
 
 Claves privadas offline (no versionadas, en `keys/`, ignorada por git):
@@ -403,6 +442,7 @@ locales y de test también aceptan `tests/keys/test-key.json` y
 /system license print
 /system license import key=RW1....      # CLI; or web: System > License > Load from file... / paste
 /system license remove
+/system license revoke key=RW-REV1....   # web: System > License > Revocation Token
 /system package update print
 /system package update check-for-updates
 /system package update install
@@ -420,8 +460,9 @@ Integridad de actualizaciones (no depende de TLS): cada release debe publicar
 con `src/update_prod_key.h` antes de leer los checksums; después compara el
 SHA-256 del binario descargado y, al arrancar, `update_boot_apply()` vuelve a
 verificar el manifiesto firmado y el hash del binario staged antes de
-reemplazar el ejecutable. Las líneas `revoke <license-id>` del manifiesto
-firmado se aplican a la lista de revocación. Un release sin `.sig` o con firma
+reemplazar el ejecutable. Las líneas `revoke <license-id>` y
+`revoke-before <unix>` del manifiesto firmado se aplican a la lista de
+revocación. Un release sin `.sig` o con firma
 inválida no se instala (TLS solo protege la confidencialidad, no la
 autenticidad).
 

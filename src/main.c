@@ -138,7 +138,8 @@ int main(int argc, char **argv)
         config_apply_firewall();
         config_bringup();
         config_apply_routes();
-        net_ip_forward_enable();
+        license_enforce();
+        license_monitor_start();
         services_start();
         web_start();
     }

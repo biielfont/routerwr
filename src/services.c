@@ -2,6 +2,7 @@
 #include "services.h"
 #include "board.h"
 #include "config.h"
+#include "license.h"
 #include "net.h"
 #include "util.h"
 
@@ -592,6 +593,9 @@ static int dns_process(const unsigned char *query, int qlen,
     if (dns_parse_question(query, qlen, name, sizeof(name), &qtype, &qclass,
                            &qend) != 0)
         return -1;
+    /* DNS server is a licensed feature (basic and above, or during trial). */
+    if (!license_has_feature("dns-server"))
+        return dns_servfail(query, qlen, out, outn);
 
     config_lock();
     if (!g_cfg.dns.enabled) {
@@ -1247,6 +1251,9 @@ static void *dhcp_server_thread(void *arg)
         config_lock();
         for (i = 0; i < g_cfg.ndhcp_servers && n < RW_MAX_DHCP_SERVER; i++) {
             rw_iface *ifp;
+            /* DHCP server is a licensed feature (basic and above, or trial). */
+            if (!license_has_feature("dhcp-server"))
+                break;
             if (g_cfg.dhcp_servers[i].disabled)
                 continue;
             ifp = config_find_if(g_cfg.dhcp_servers[i].interface);

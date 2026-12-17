@@ -971,11 +971,16 @@ int net_ping_gateway(const char *ifname, const char *gateway, int timeout_ms)
     return -1;
 }
 
-int net_ip_forward_enable(void)
+int net_ip_forward_set(int enabled)
 {
     if (!rw_hw_allowed())
         return -1;
-    return rw_write_file("/proc/sys/net/ipv4/ip_forward", "1");
+    return rw_write_file("/proc/sys/net/ipv4/ip_forward", enabled ? "1" : "0");
+}
+
+int net_ip_forward_enable(void)
+{
+    return net_ip_forward_set(1);
 }
 
 /* ------------------------------------------------------------------ */

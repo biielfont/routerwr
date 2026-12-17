@@ -5,18 +5,32 @@ License key format:
     RW1.<base64url(payload)>.<base64url(RSA-2048 PKCS#1 v1.5 SHA-256 signature)>
 
 Payload (UTF-8, fields separated by ';'):
-    v=1;id=<id>;holder=<name>;hw=<hardware-id>;level=<basic|pro>;
-    features=<update,multiwan>;issued=<unix>;expires=<unix|0>
+    v=1;id=<id>;holder=<name>;hw=<hardware-id>;level=<free|basic|pro>;
+    [features=<extra,features>];issued=<unix>;expires=<unix|0>
+
+The level selects the feature bundle:
+    free   base router only (interfaces, addresses, routes, IPv6, ARP, ping)
+    basic  adds dhcp-server, dns-server, firewall and nat
+    pro    adds bridge, vlan and multiwan (check-gateway failover)
+An explicit features list may add extra capabilities on top of the level.
+Updates are free for everyone and are not a licensed feature.
 
 The hardware id is mandatory: every license is bound to one device and a
 wildcard value is rejected.
+
+Offline revocation tokens (signed with the license key):
+    RW-REV1.<base64url(v=1;before=<unix>|id=<license-id>)>.<signature>
+    "before" revokes every license issued at or before that unix time.
 
 Commands:
     genkey  --out keys/signing-key.json [--kid prod-1] [--bits 2048]
     mkhdr   --key keys/signing-key.json --out src/license_prod_key.h
     sign    --key keys/signing-key.json --id RW-2026-0001 --holder "Name"
-            --hw <hardware-id> [--level pro] [--features update,multiwan]
+            --hw <hardware-id> [--level free|basic|pro] [--features ...]
             [--issued <unix>] [--expires 0] [--out license.txt]
+    revoke  --key keys/signing-key.json --id <license-id> [--out revoke.txt]
+    revoke-all --key keys/signing-key.json [--before <unix>] [--out revoke.txt]
+    verify-revocation --key keys/signing-key.json --token ... [--file ...]
     verify  --key keys/signing-key.json --license-file license.txt
             [--hw <hardware-id>]
     inspect --license-file license.txt
@@ -34,6 +48,10 @@ import time
 DIGEST_INFO_SHA256 = bytes.fromhex("3031300d060960864801650304020105000420")
 E_DEFAULT = 65537
 KEY_FORMAT = "RW1"
+REV_FORMAT = "RW-REV1"
+GATE_FEATURES = ["dhcp-server", "dns-server", "firewall", "nat",
+                 "bridge", "vlan", "multiwan"]
+LEVELS = {"free": [], "basic": GATE_FEATURES[:4], "pro": GATE_FEATURES[:]}
 
 _SMALL_PRIMES = []
 for _n in range(2, 2000):
@@ -182,26 +200,29 @@ def _text_field(value, name, maxlen):
 
 
 def default_features(level):
-    if level == "pro":
-        return ["update", "multiwan"]
-    return ["update"]
+    if level not in LEVELS:
+        raise ValueError("level must be free, basic or pro")
+    return list(LEVELS[level])
 
 
 def normalize_features(features):
-    valid = {"update", "multiwan", "all"}
+    # "update" is accepted for backwards compatibility but gates nothing.
     out = []
     for f in features:
         f = f.strip()
         if not f:
             continue
-        if f not in valid:
-            raise ValueError("unknown feature: %s" % f)
         if f == "all":
-            for x in ("update", "multiwan"):
+            for x in GATE_FEATURES:
                 if x not in out:
                     out.append(x)
-        elif f not in out:
-            out.append(f)
+        elif f == "update":
+            continue
+        elif f in GATE_FEATURES:
+            if f not in out:
+                out.append(f)
+        else:
+            raise ValueError("unknown feature: %s" % f)
     return out
 
 
@@ -234,8 +255,8 @@ def make_payload(lic_id, holder, hw, level="pro", features=None, issued=None,
     lic_id = _text_field(lic_id, "id", 48)
     holder = _text_field(holder, "holder", 96)
     hw = normalize_hwid(hw)
-    if level not in ("basic", "pro"):
-        raise ValueError("level must be basic or pro")
+    if level not in LEVELS:
+        raise ValueError("level must be free, basic or pro")
     if features is None:
         feats = default_features(level)
     elif isinstance(features, str):
@@ -258,10 +279,10 @@ def make_payload(lic_id, holder, hw, level="pro", features=None, issued=None,
         "holder=%s" % holder,
         "hw=%s" % hw,
         "level=%s" % level,
-        "features=%s" % ",".join(feats),
-        "issued=%d" % issued,
-        "expires=%d" % expires,
     ]
+    if feats:
+        fields.append("features=%s" % ",".join(feats))
+    fields += ["issued=%d" % issued, "expires=%d" % expires]
     return ";".join(fields)
 
 
@@ -271,6 +292,39 @@ def make_license(key, lic_id, holder, hw, level="pro", features=None,
     sig = sign_bytes(key, payload.encode("ascii"))
     return "%s.%s.%s" % (KEY_FORMAT, b64url_encode(payload.encode("ascii")),
                          b64url_encode(sig))
+
+
+def revocation_payload(rev_id=None, before=None):
+    fields = ["v=1"]
+    if before is not None:
+        before = int(before)
+        if before <= 0:
+            raise ValueError("before must be a positive unix time")
+        fields.append("before=%d" % before)
+    if rev_id:
+        fields.append("id=%s" % _text_field(rev_id, "id", 48))
+    if len(fields) == 1:
+        raise ValueError("a license id or a before time is required")
+    return ";".join(fields)
+
+
+def make_revocation(key, rev_id=None, before=None):
+    payload = revocation_payload(rev_id, before)
+    sig = sign_bytes(key, payload.encode("ascii"))
+    return "%s.%s.%s" % (REV_FORMAT, b64url_encode(payload.encode("ascii")),
+                         b64url_encode(sig))
+
+
+def verify_revocation(pub, text):
+    raw = (text or "").strip()
+    parts = raw.split(".")
+    if len(parts) != 3 or parts[0] != REV_FORMAT:
+        raise ValueError("invalid revocation format")
+    payload = b64url_decode(parts[1]).decode("ascii")
+    sig = b64url_decode(parts[2])
+    if not verify_bytes(pub, payload.encode("ascii"), sig):
+        raise ValueError("invalid revocation signature")
+    return payload
 
 
 def parse_license(text):
@@ -302,7 +356,7 @@ def parse_license(text):
     if len(hw) != 16 or any(c not in "0123456789abcdef" for c in hw):
         raise ValueError("invalid hardware id (must be 16 hex characters)")
     fields["hw"] = hw
-    if fields["level"] not in ("basic", "pro"):
+    if fields["level"] not in LEVELS:
         raise ValueError("invalid license level")
     feats = normalize_features(fields.get("features", "").split(","))
     if not feats:
@@ -390,6 +444,19 @@ def selftest():
     payload = make_payload("SELFTEST", "Selftest", "0123456789abcdef", "pro",
                            issued=1, expires=0)
     assert payload.startswith("v=1;id=SELFTEST;holder=Selftest;hw=0123456789abcdef;")
+    free_payload = make_payload("SELFTEST", "Selftest", "0123456789abcdef",
+                                "free", issued=1, expires=0)
+    assert "features=" not in free_payload and "level=free" in free_payload
+    basic_payload = make_payload("SELFTEST", "Selftest", "0123456789abcdef",
+                                 "basic", issued=1, expires=0)
+    assert "dhcp-server" in basic_payload and "bridge" not in basic_payload
+    assert revocation_payload(before=100) == "v=1;before=100"
+    assert revocation_payload("RW-X", 100) == "v=1;before=100;id=RW-X"
+    try:
+        revocation_payload()
+        raise AssertionError("empty revocation accepted")
+    except ValueError:
+        pass
     assert b64url_decode(b64url_encode(b"abc")).decode() == "abc"
     try:
         parse_license("RW1.bad")
@@ -438,6 +505,24 @@ def main(argv=None):
     p.add_argument("--key", required=True)
     p.add_argument("--in", dest="src", required=True)
     p.add_argument("--sig-file", required=True)
+
+    p = sub.add_parser("revoke")
+    p.add_argument("--key", required=True)
+    p.add_argument("--id", dest="rev_id", required=True,
+                   help="license id to revoke")
+    p.add_argument("--out", default=None)
+
+    p = sub.add_parser("revoke-all")
+    p.add_argument("--key", required=True)
+    p.add_argument("--before", type=int, default=None,
+                   help="unix cutoff; licenses issued at or before it are "
+                        "revoked (default: now)")
+    p.add_argument("--out", default=None)
+
+    p = sub.add_parser("verify-revocation")
+    p.add_argument("--key", required=True)
+    p.add_argument("--token", default=None)
+    p.add_argument("--file", default=None)
 
     p = sub.add_parser("verify")
     p.add_argument("--key", required=True)
@@ -498,6 +583,36 @@ def main(argv=None):
         if not verify_bytes(public_key(key), data, sig):
             raise ValueError("invalid file signature")
         print("signature valid: %s" % args.src)
+    elif args.cmd == "revoke":
+        key = load_key(args.key)
+        tok = make_revocation(key, rev_id=args.rev_id)
+        if args.out:
+            with open(args.out, "w", encoding="utf-8", newline="\n") as f:
+                f.write(tok + "\n")
+            print("revocation token for %s written to %s" % (args.rev_id, args.out))
+        else:
+            print(tok)
+    elif args.cmd == "revoke-all":
+        key = load_key(args.key)
+        before = int(time.time()) if args.before is None else args.before
+        tok = make_revocation(key, before=before)
+        if args.out:
+            with open(args.out, "w", encoding="utf-8", newline="\n") as f:
+                f.write(tok + "\n")
+            print("revoke-all token (issued <= %d) written to %s" %
+                  (before, args.out))
+        else:
+            print(tok)
+    elif args.cmd == "verify-revocation":
+        key = load_key(args.key)
+        if args.file:
+            text = open(args.file, encoding="utf-8").read()
+        elif args.token:
+            text = args.token
+        else:
+            raise ValueError("--token or --file is required")
+        payload = verify_revocation(public_key(key), text)
+        print("valid revocation: %s" % payload)
     elif args.cmd == "verify":
         text = open(args.license_file, encoding="utf-8").read() if args.license_file else args.license
         key = load_key(args.key)

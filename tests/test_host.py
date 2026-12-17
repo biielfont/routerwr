@@ -112,13 +112,15 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def serve_release(version, binary, base, sums_override=None, tag=None,
-                  revokes=None, signed=True, update_key=None):
+                  revokes=None, revoke_before=None, signed=True, update_key=None):
     """Publish a fixture release. The manifest is signed with the update test
     key unless signed=False (missing asset) or update_key is given."""
     h = hashlib.sha256(binary).hexdigest()
     sums = sums_override if sums_override is not None else "%s  routerwr-mips\n" % h
     for lic_id in (revokes or []):
         sums += "revoke %s\n" % lic_id
+    if revoke_before is not None:
+        sums += "revoke-before %d\n" % revoke_before
     notes = "What's new in %s (2026-12-16):\n\n*) update - fixture release;\n" % version
     assets = [
         {
@@ -217,12 +219,15 @@ def main():
         out = ok(root, "/system license import key=" + valid)
         check("license imported output",
               "imported license: id=RW-TEST-0001" in out and "level=pro" in out and
-              "update,multiwan" in out, out)
+              "dhcp-server" in out and "multiwan" in out and
+              "update" not in out.split("features=")[1], out)
         out = ok(root, "/system license print")
         check("license print valid",
               all(x in out for x in ("status: valid", "license-id: RW-TEST-0001",
                                      "holder: Host Test", "level: pro",
-                                     "features: update,multiwan",
+                                     "access: licensed",
+                                     "effective-level: pro",
+                                     "features: dhcp-server,dns-server,firewall,nat,bridge,vlan,multiwan",
                                      "licensed-hardware: " + HWID,
                                      "software-id: " + HWID, "expires: never")), out)
         out = ok(root, "/system license print detail")
@@ -349,20 +354,24 @@ def main():
         check("update print detail",
               all(x in out for x in ("download-url: %s/download/routerwr-mips" % base,
                                      "sha256-url: %s/download/SHA256SUMS" % base,
-                                     "update-feature: no",
+                                     "updates: free",
                                      "What's new in %s" % newer)), out)
 
-        # install without license must fail
+        # updates are free for everyone: install works with no license at all
         target_dir = os.path.join(tmp, "firmware")
         os.makedirs(target_dir)
         target = os.path.join(target_dir, "routerwr")
         apply_env = dict(env)
         apply_env["ROUTERWR_UPGRADE_TARGET"] = target
-        out = fail(root, "/system package update install", extra=apply_env)
-        check("install requires update license", "license" in out, out)
+        out = ok(root, "/system package update install", extra=apply_env)
+        check("update installs without a license (free updates)",
+              all(x in out for x in ("staged-update: yes",
+                                     "staged-version: %s" % newer)), out)
         staged = os.path.join(root, "etc", "routerwr", "upgrade",
                               "routerwr-%s" % newer)
-        check("nothing staged without license", not os.path.exists(staged), staged)
+        check("binary staged without license",
+              os.path.exists(staged) and open(staged, "rb").read() == binary,
+              staged)
 
         # install with a valid license
         ok(root, "/system license import key=" + valid)
@@ -454,10 +463,23 @@ def main():
         out = ok(root, "/system resource print")
         check("revoked license gives no features",
               "license: revoked" in out and "license-level: -" in out, out)
-        out = fail(root, "/system package update install", extra=apply_env)
-        check("revoked license cannot install", "license" in out, out)
+        # updates stay free even when the license was revoked
+        out = ok(root, "/system package update install", extra=apply_env)
+        check("revoked license still gets free updates",
+              "staged-update: yes" in out and
+              "staged-version: %s" % newer in out, out)
         out = fail(root, "/system license import key=" + valid)
         check("revoked license cannot be re-imported", "revoked" in out, out)
+
+        # signed "revoke-before <unix>" lines are applied too (cutoff 1 keeps
+        # the issued=1700000000 fixtures valid for the remaining checks)
+        serve_release(newer, binary, base, revoke_before=1)
+        out = ok(root, "/system package update check-for-updates", extra=env)
+        before_file = os.path.join(root, "etc", "routerwr.revoked-before")
+        check("manifest revoke-before persisted",
+              os.path.exists(before_file) and
+              open(before_file, encoding="utf-8").read().strip() == "1",
+              before_file)
 
         fresh = L.make_license(key, "RW-TEST-0002", "Host Test 2", HWID, "pro",
                                None, 1700000000, 0)
@@ -509,6 +531,102 @@ def main():
 
         srv.shutdown()
         srv.server_close()
+
+        # --- levels, 24h trial and locked state on a fresh root ------------
+        root2 = os.path.join(tmp, "root2")
+        os.makedirs(root2)
+        now = int(time.time())
+        out = ok(root2, "/system license print",
+                 extra={"ROUTERWR_TRIAL_START": str(now)})
+        check("unlicensed router starts 24h full trial",
+              all(x in out for x in ("status: missing", "access: trial",
+                                     "effective-level: pro", "trial-remaining:",
+                                     "dhcp-server,", "multiwan")), out)
+        locked_env = {"ROUTERWR_TRIAL_START": "1"}
+        out = ok(root2, "/system license print", extra=locked_env)
+        check("expired trial locks the router",
+              all(x in out for x in ("access: locked", "effective-level: locked",
+                                     "features: -")), out)
+
+        free_lic = L.make_license(key, "RW-FREE-0001", "Free Host", HWID,
+                                  "free", None, 1700000000, 0)
+        out = ok(root2, "/system license import key=" + free_lic)
+        check("free license imports", "level=free" in out, out)
+        out = ok(root2, "/system license print", extra=locked_env)
+        check("free level has no optional features",
+              all(x in out for x in ("status: valid", "access: licensed",
+                                     "level: free", "effective-level: free",
+                                     "features: -")), out)
+        out = fail(root2, "/interface bridge add name=br0")
+        check("bridge refused on free level", "bridge feature" in out, out)
+        out = fail(root2, "/interface vlan add name=vlan10 interface=ether1 vlan-id=10")
+        check("vlan refused on free level", "vlan feature" in out, out)
+
+        basic2 = L.make_license(key, "RW-BASIC-0002", "Basic Host", HWID,
+                                "basic", None, 1700000000, 0)
+        ok(root2, "/system license import key=" + basic2)
+        out = ok(root2, "/system license print")
+        check("basic level unlocks dhcp/dns/firewall/nat only",
+              "features: dhcp-server,dns-server,firewall,nat\n" in out and
+              "bridge" not in out and "vlan" not in out, out)
+        out = fail(root2, "/interface bridge add name=br0", extra=locked_env)
+        check("bridge refused on basic level", "bridge feature" in out, out)
+        out = fail(root2, "/interface vlan add name=vlan10 interface=ether1 vlan-id=10",
+                   extra=locked_env)
+        check("vlan refused on basic level", "vlan feature" in out, out)
+
+        pro2 = L.make_license(key, "RW-PRO-0002", "Pro Host", HWID, "pro",
+                              None, 1700000000, 0)
+        ok(root2, "/system license import key=" + pro2)
+        out = ok(root2, "/system license print")
+        check("pro level unlocks bridge/vlan/multiwan",
+              "features: dhcp-server,dns-server,firewall,nat,bridge,vlan,multiwan" in out,
+              out)
+
+        # --- offline revocation tokens -------------------------------------
+        tok = L.make_revocation(key, rev_id="RW-PRO-0002")
+        check("revocation token signed", tok.startswith("RW-REV1."), tok[:40])
+        check("revocation tool verifies token",
+              L.verify_revocation(L.public_key(key), tok) == "v=1;id=RW-PRO-0002",
+              tok)
+        out = fail(root2, "/system license revoke key=garbage")
+        check("garbage revocation token rejected", "format" in out, out)
+        out = ok(root2, "/system license revoke key=" + tok, extra=locked_env)
+        check("offline revocation token applied",
+              "status=revoked" in out and "access=locked" in out, out)
+        out = ok(root2, "/system license print")
+        check("offline-revoked license reported",
+              "status: revoked" in out and "license-id: RW-PRO-0002" in out, out)
+        out = fail(root2, "/system license import key=" + pro2,
+                   extra=locked_env)
+        check("offline-revoked license cannot be re-imported",
+              "revoked" in out, out)
+
+        later = L.make_license(key, "RW-PRO-0003", "Pro Host", HWID, "pro",
+                               None, int(time.time()) + 20, 0)
+        ok(root2, "/system license import key=" + later, extra=locked_env)
+        out = ok(root2, "/system license print", extra=locked_env)
+        check("new license after individual revocation is valid",
+              "status: valid" in out and "license-id: RW-PRO-0003" in out, out)
+        cutoff = int(time.time()) + 100
+        tok_all = L.make_revocation(key, before=cutoff)
+        check("revoke-all token created",
+              L.verify_revocation(L.public_key(key), tok_all).startswith("v=1;before="),
+              tok_all)
+        out = ok(root2, "/system license revoke key=" + tok_all,
+                 extra=locked_env)
+        check("revoke-all locks the current license",
+              "status=revoked" in out and "access=locked" in out, out)
+        out = ok(root2, "/system license print", extra=locked_env)
+        check("license issued before cutoff is revoked",
+              "status: revoked" in out and "access: locked" in out, out)
+        after = L.make_license(key, "RW-PRO-0004", "Pro Host Later", HWID,
+                               "pro", None, cutoff + 1000, 0)
+        out = ok(root2, "/system license import key=" + after,
+                 extra=locked_env)
+        out = ok(root2, "/system license print", extra=locked_env)
+        check("license issued after cutoff survives revoke-all",
+              "status: valid" in out and "license-id: RW-PRO-0004" in out, out)
 
         print("\nHost license/update tests: %d PASS" % PASSES)
         return 0

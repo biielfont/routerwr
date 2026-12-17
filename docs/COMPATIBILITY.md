@@ -10,8 +10,8 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 |---|---|---|
 | Consola | navegación, `?`, `help`, historial, login | Funciona |
 | Sistema | `/system identity`, `resource`, `clock`, `routerboard`, `logging` | Funciona |
-| Licencia | `/system license print`, `import key=...|file=...|<posición>`, `remove` | Funciona: clave `RW1.<payload>.<firma>` RSA-2048 SHA-256 ligada al hardware-id, caducidad y features (`update`, `multiwan`); persiste en `routerwr.lic` |
-| Actualizaciones | `/system package update print`, `check-for-updates`, `install` | Funciona: release de GitHub, asset por arquitectura, verificación SHA-256 contra `SHA256SUMS`, staging y aplicación en el arranque; `install` exige licencia con feature `update` |
+| Licencia | `/system license print`, `import key=...|file=...|<posición>`, `remove`, `revoke key=...|file=...|<posición>` | Funciona: clave `RW1.<payload>.<firma>` RSA-2048 SHA-256 ligada al hardware-id, caducidad, niveles `free`/`basic`/`pro` con features aplicadas por el backend (`dhcp-server,dns-server,firewall,nat,bridge,vlan,multiwan`), trial de 24 h sin licencia y bloqueo después; revocación offline con tokens `RW-REV1` (por id o `before`); persiste en `routerwr.lic` |
+| Actualizaciones | `/system package update print`, `check-for-updates`, `install` | Funciona: release de GitHub, asset por arquitectura, verificación SHA-256 contra `SHA256SUMS`, staging y aplicación en el arranque; gratis para todo el mundo (no depende de la licencia); aplica líneas `revoke <id>` y `revoke-before <unix>` del manifiesto firmado |
 | Sistema | `reboot`, `shutdown`, `reset-configuration` | Funciona como PID 1 |
 | Copias | `/system backup save` | Funciona |
 | Config | `export`, `import`, guardado atómico | Funciona |

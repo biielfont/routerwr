@@ -908,6 +908,14 @@ static void state_license(jbuf *b)
     json_key(b, "valid");
     jbuf_add(b, g_license.valid ? "true" : "false", g_license.valid ? 4 : 5);
     jbuf_add(b, ",", 1);
+    json_key(b, "access");
+    json_str(b, g_license.access[0] ? g_license.access : "locked");
+    jbuf_add(b, ",", 1);
+    json_key(b, "effectiveLevel"); json_str(b, license_effective_level());
+    jbuf_add(b, ",", 1);
+    json_key(b, "trialRemaining");
+    jbuf_printf(b, "%lld", (long long)license_trial_remaining());
+    jbuf_add(b, ",", 1);
     json_key(b, "id"); json_str(b, g_license.id); jbuf_add(b, ",", 1);
     json_key(b, "holder"); json_str(b, g_license.holder); jbuf_add(b, ",", 1);
     json_key(b, "level"); json_str(b, g_license.level); jbuf_add(b, ",", 1);
@@ -919,7 +927,7 @@ static void state_license(jbuf *b)
     json_key(b, "key"); json_str(b, g_license.key); jbuf_add(b, ",", 1);
     json_key(b, "features");
     jbuf_add(b, "[", 1);
-    rw_strlcpy(feats, g_license.features, sizeof(feats));
+    license_display_features(feats, sizeof(feats));
     for (tok = strtok_r(feats, ",", &save); tok != NULL;
          tok = strtok_r(NULL, ",", &save)) {
         if (!first)
@@ -963,12 +971,15 @@ static void state_update(jbuf *b)
     json_key(b, "stagedFile"); json_str(b, g_update.staged_file); jbuf_add(b, ",", 1);
     json_key(b, "stagedStatus"); json_str(b, g_update.staged_status); jbuf_add(b, ",", 1);
     json_key(b, "canInstall");
-    jbuf_add(b, (g_update.available && license_update_allowed()) ? "true" : "false",
-             (g_update.available && license_update_allowed()) ? 4 : 5);
+    jbuf_add(b, g_update.available ? "true" : "false",
+             g_update.available ? 4 : 5);
     jbuf_add(b, ",", 1);
+    /* Updates are free for everyone: kept for UI compatibility. */
     json_key(b, "licenseOk");
-    jbuf_add(b, license_update_allowed() ? "true" : "false",
-             license_update_allowed() ? 4 : 5);
+    jbuf_add(b, "true", 4);
+    jbuf_add(b, ",", 1);
+    json_key(b, "updatesFree");
+    jbuf_add(b, "true", 4);
     jlit(b, "},");
 }
 

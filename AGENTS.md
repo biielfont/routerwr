@@ -5,6 +5,36 @@
 
 ## Estado
 
+- **v0.14.0 — Rediseño de licencias: niveles, trial 24 h, updates gratis y
+  revocación offline**: `src/license.c`/`license.h` aplican niveles
+  `free` (sin features opcionales), `basic` (`dhcp-server,dns-server,firewall,nat`)
+  y `pro` (las 7: + `bridge,vlan,multiwan`); `features=` solo añade conocidas y
+  `update` se acepta pero no limita. Sin licencia: 24 h de prueba completa
+  (`routerwr.trial`, `access: trial`, `effective-level: pro`) y después
+  `access: locked` (`ip_forward=0` vía `net_ip_forward_set`, features 0,
+  firewall/NAT vaciados, DHCP/DNS sin responder, `check-gateway` ignorado);
+  `license_enforce()` + `license_monitor_thread` cada 2 s lo aplican en
+  caliente y `license_has_feature()` gatea firewall/NAT (`config.c`),
+  DHCP/DNS (`services.c`) y bridge/VLAN (`commands.c`). Updates gratis: fuera
+  los gates `license_update_allowed()` de `update_install()` (y la función ya no
+  existe); `print update detail` y la web muestran `updates: free` /
+  "Updates: Free for everyone". Revocación offline: token
+  `RW-REV1.<b64url(v=1;before=<unix>|id=<id>)>.<firma>` aplicado con
+  `/system license revoke key=|file=|posicional` o web (System → License →
+  Revocation Token → Apply Revocation), persistido en `routerwr.revoked` y
+  `routerwr.revoked-before`; `SHA256SUMS` firmado acepta `revoke <id>` y
+  `revoke-before <unix>` (`apply_revocations`, `update_boot_apply`).
+  `tools/license.py`: niveles nuevos, `normalize_features` nuevo, subcomandos
+  `revoke`, `revoke-all`, `verify-revocation`; `selftest` ampliado. Overrides
+  de trial (`ROUTERWR_TRIAL_START` / `rw.trial_start=`) solo con
+  `-DRW_LICENSE_TEST_KEY`. Probado: build `sh scripts/build.sh` 0 warnings,
+  `node --check web/app.js` OK, host **174 PASS**, `selftest ok`,
+  `qemu-demo.py` **252 PASS** (`out/qemu-demo-run.log`), QEMU en vivo 0.14.0
+  con `licencias/` regenerado (free/basic/pro, caduca 2 h, 3 rechazos y tokens
+  `08-revocacion-individual.rev` / `09-revocacion-todas.rev` firmados con la
+  clave de producción para `4722a11205d01502`): 21 PASS por `/api/exec` y
+  `/api/state` (ver `docs/TESTING.md`). Pendiente verificación visual en
+  navegador de la UI nueva. Router en vivo dejado **sin licencia** (trial).
 - **v0.13.5 — Sin comodín `hw=any`**: `license_verify_text()` exige 16 hex en
   `hw` (cualquier otro valor es `malformed`) y `hw_ok` compara exactamente con
   `g_hwid`; `tools/license.py` ya no genera ni acepta `any`. Probado: host 129
@@ -147,10 +177,11 @@
   export/import, usuarios, DHCP servidor, DHCP cliente, DNS UDP/TCP con caché,
   pools nombrados, registros DNS estáticos, cliente NTP/SNTP, redes DHCP con
   gateway/DNS/dominio/NTP por subred e interfaz web en TCP 80 copia visual exacta de WebFig 7.17.
-- Prueba automática: `python3 scripts/qemu-demo.py` → 206 PASS (73 consola/web,
-  56 TAP, 19 multi-WAN con dos TAP, 54 fallback socket y 4 finales; el fallback
-  omite 2 checks TCP de dst-nat por tramas cortas de `-netdev socket` con
-  `pcnet`, el modo TAP los valida). Registro: `out/demo-v11-routes.log`.
+- Prueba automática: `python3 scripts/qemu-demo.py` → 252 PASS (consola/web con
+  licencias/niveles/trial/revocación offline, TAP, multi-WAN con dos TAP,
+  fallback socket y bloqueo con trial vencido; el fallback omite 2 checks TCP de
+  dst-nat por tramas cortas de `-netdev socket` con `pcnet`, el modo TAP los
+  valida). Registro: `out/qemu-demo-run.log`.
 - La web cubre todo el estado actual y **solo lo que RouterWR permite**: Search,
   Interfaces (Interface/Ethernet/VLAN), Bridge (Bridge/Ports), IP (ARP,
   Addresses, DHCP Client, DHCP Server con DHCP/Networks/Leases, DNS con
@@ -193,8 +224,8 @@ python scripts\web-lan-relay.py      # en Windows: 0.0.0.0:80 -> 127.0.0.1:18080
 python scripts\web-lan-relay.py --stop
 sh scripts/build.sh          # host + MIPS + initramfs router y cliente
 sh scripts/qemu-run.sh       # consola interactiva
-python3 scripts/qemu-demo.py # 239 PASS, incluye licencia/update firmado, web, TAP, multi-WAN y fallback
-python3 tests/test_host.py   # 111 PASS, licencias, update firmado, revocación y reloj en host
+python3 scripts/qemu-demo.py # 252 PASS, incluye niveles/trial/revocación offline, update firmado sin licencia, web, TAP, multi-WAN y fallback
+python3 tests/test_host.py   # 174 PASS, licencias, niveles, trial/bloqueo, revocación offline, update firmado y reloj en host
 python3 scripts/qemu-net-demo.py # 57 PASS, DHCP cliente/servidor, DNS y export en QEMU
 python3 scripts/qemu-web-live.py # QEMU con web en 127.0.0.1:18080 para navegador
 python3 scripts/qemu-web-live.py --stop

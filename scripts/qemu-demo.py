@@ -89,11 +89,13 @@ class ReleaseServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def serve_release(version, binary, base, sums_override=None, revokes=None,
-                  signed=True, update_key=None):
+                  revoke_before=None, signed=True, update_key=None):
     digest = hashlib.sha256(binary).hexdigest()
     sums = sums_override if sums_override is not None else "%s  routerwr-mips\n" % digest
     for lic_id in (revokes or []):
         sums += "revoke %s\n" % lic_id
+    if revoke_before is not None:
+        sums += "revoke-before %d\n" % revoke_before
     notes = "What's new in %s (2026-12-16):\n\n*) update - fixture release;\n" % version
     assets = [
         {
@@ -296,12 +298,15 @@ def run_web_tests(port, version, newer):
     upd = state.get("update", {})
     check("web state license/update",
           lic.get("status") == "valid" and lic.get("valid") is True and
-          lic.get("level") == "pro" and
-          "update" in (lic.get("features") or []) and
+          lic.get("level") == "pro" and lic.get("access") == "licensed" and
+          lic.get("effectiveLevel") == "pro" and
+          "dhcp-server" in (lic.get("features") or []) and
           "multiwan" in (lic.get("features") or []) and
+          "update" not in (lic.get("features") or []) and
           upd.get("current") == version and upd.get("latest") == newer and
           upd.get("available") is True and upd.get("canInstall") is True and
-          upd.get("licenseOk") is True, str(state)[:2000])
+          upd.get("licenseOk") is True and upd.get("updatesFree") is True,
+          str(state)[:2000])
 
     cmd = urllib.parse.urlencode({"cmd": "/system identity set name=WebFigTest"}).encode()
     req = urllib.request.Request(base + "/api/exec", data=cmd, method="POST")
@@ -737,6 +742,9 @@ def main():
         m = re.search(r"software-id: ([0-9a-f]{16})", out)
         check("license print missing",
               "status: missing" in out and "licensed-hardware: -" in out, out)
+        check("unlicensed router starts 24h trial",
+              "access: trial" in out and "effective-level: pro" in out and
+              "trial-remaining:" in out and "dhcp-server" in out, out)
         hwid = m.group(1) if m else ""
 
         L = load_license_tool()
@@ -765,12 +773,13 @@ def main():
         out = s.command("/system license import key=" + valid)
         check("license import",
               "imported license: id=RW-QEMU-0001" in out and "level=pro" in out and
-              "update,multiwan" in out, out)
+              "dhcp-server" in out and "multiwan" in out, out)
         out = s.command("/system license print")
         check("license valid",
               all(x in out for x in ("status: valid", "license-id: RW-QEMU-0001",
                                      "holder: QEMU Board", "level: pro",
-                                     "features: update,multiwan",
+                                     "access: licensed", "effective-level: pro",
+                                     "features: dhcp-server,dns-server,firewall,nat,bridge,vlan,multiwan",
                                      "licensed-hardware: " + hwid,
                                      "software-id: " + hwid, "expires: never")), out)
         out = s.command("/system license print detail")
@@ -797,18 +806,19 @@ def main():
               ("sha256-url: %s/download/SHA256SUMS" % feed_base) in out and
               ("signature-url: %s/download/SHA256SUMS.sig" % feed_base) in out and
               "signed-manifest: yes" in out and
-              "update-feature: yes" in out and
+              "updates: free" in out and
               ("What's new in %s" % newer) in out, out)
 
         s.command("/system license remove")
         out = s.command("/system license print")
         check("license removed", "status: missing" in out, out)
-        txt = s.command_expect_fail("/system package update install", timeout=45)
-        check("update install requires license",
-              "failure:" in txt and "license" in txt, txt)
+        out = s.command("/system package update install", timeout=60)
+        check("update installs without a license (free updates)",
+              "staged-update: yes" in out and
+              "staged-version: %s" % newer in out, out)
         s.command("/system license import key=" + valid)
         out = s.command("/system package update install", timeout=60)
-        check("update install",
+        check("update install with license",
               "staged-update: yes" in out and
               "staged-version: %s" % newer in out, out)
         digest = hashlib.sha256(fixture_binary).hexdigest()
@@ -853,13 +863,47 @@ def main():
         out = s.command("/system license print")
         check("license revoked from signed manifest",
               "status: revoked" in out, out)
-        txt = s.command_expect_fail("/system package update install", timeout=45)
-        check("revoked license blocks install",
-              "failure:" in txt and "license" in txt, txt)
+        out = s.command("/system package update install", timeout=60)
+        check("revoked license still gets free updates",
+              "staged-update: yes" in out and
+              "staged-version: %s" % newer in out, out)
         s.command("/system license import key=" + valid)
         out = s.command("/system license print")
         check("other license still valid after revocation",
               "status: valid" in out and "license-id: RW-QEMU-0001" in out, out)
+
+        # --- offline revocation tokens (no network) -----------------------
+        rev_tok = L.make_revocation(key, rev_id="RW-QEMU-0001")
+        check("revocation token signed", rev_tok.startswith("RW-REV1."), rev_tok[:40])
+        out = s.command("/system license revoke key=" + rev_tok)
+        check("offline token revokes current license",
+              "status=revoked" in out, out)
+        out = s.command("/system license print")
+        check("offline-revoked license reported",
+              "status: revoked" in out and "license-id: RW-QEMU-0001" in out, out)
+        cutoff = int(time.time()) + 50
+        tok_all = L.make_revocation(key, before=cutoff)
+        before_lic = L.make_license(key, "RW-QEMU-BEFORE", "Before Cutoff",
+                                    hwid, "pro", None, 1700000000, 0)
+        out = s.command("/system license import key=" + before_lic)
+        check("license issued before cutoff imports", "level=pro" in out, out)
+        out = s.command("/system license revoke key=" + tok_all)
+        check("revoke-all token applies", "status=revoked" in out, out)
+        out = s.command("/system license print")
+        check("revoke-all leaves no valid license",
+              "status: revoked" in out and "access: trial" in out, out)
+        after = L.make_license(key, "RW-QEMU-AFTER", "After Cutoff", hwid,
+                               "pro", None, cutoff + 1000, 0)
+        out = s.command("/system license import key=" + after)
+        out = s.command("/system license print")
+        check("license issued after cutoff survives revoke-all",
+              "status: valid" in out and "license-id: RW-QEMU-AFTER" in out, out)
+        fresh = L.make_license(key, "RW-QEMU-0002", "Fresh Board", hwid, "pro",
+                               None, cutoff + 2000, 0)
+        out = s.command("/system license import key=" + fresh)
+        out = s.command("/system license print")
+        check("fresh license valid after revoke-all",
+              "status: valid" in out and "license-id: RW-QEMU-0002" in out, out)
         serve_release(newer, fixture_binary, feed_base, signed=False)
         txt = s.command_expect_fail("/system package update install", timeout=60)
         check("unsigned release rejected in qemu",
@@ -1008,6 +1052,27 @@ def main():
         s.close()
         srv.shutdown()
         srv.server_close()
+
+    # --- fresh boot with an already expired trial: router is locked --------
+    s2 = Serial(extra_append="rw.trial_start=1")
+    try:
+        s2.login("")
+        out = s2.command("/system license print")
+        check("expired trial boots locked",
+              all(x in out for x in ("status: missing", "access: locked",
+                                     "effective-level: locked", "features: -")),
+              out)
+        txt = s2.command_expect_fail("/interface bridge add name=br0")
+        check("locked router refuses bridge feature",
+              "failure:" in txt and "bridge feature" in txt, txt)
+        txt = s2.command_expect_fail("/interface vlan add name=vlan20 interface=ether1 vlan-id=20")
+        check("locked router refuses vlan feature",
+              "failure:" in txt and "vlan feature" in txt, txt)
+        out = s2.command("/system resource print")
+        check("locked router still shows resources", "board-name: MIPS Malta" in out, out)
+        s2.logout()
+    finally:
+        s2.close()
 
     tap_passes = run_network_tests("tap")
     mw_passes = run_multiwan_test()

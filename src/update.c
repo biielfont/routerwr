@@ -8,9 +8,9 @@
  *
  * SHA256SUMS is trusted only after its RSA-2048 signature verifies against
  * the update public key embedded in the binary; TLS is not relied upon.
- * Signed "revoke <license-id>" lines in the manifest are applied to the
- * persistent revocation list. Installing requires a valid, non-revoked
- * license with the "update" feature.
+ * Signed "revoke <license-id>" and "revoke-before <unix>" lines in the
+ * manifest are applied to the persistent revocation list. Updates are free
+ * for everyone: installing is never gated by a license.
  */
 #define _GNU_SOURCE
 #include "update.h"
@@ -728,10 +728,12 @@ static int verify_manifest(const char *sums, size_t sums_len,
     return 0;
 }
 
-/* Apply "revoke <license-id>" lines from an already-verified manifest. */
+/* Apply "revoke <license-id>" and "revoke-before <unix>" lines from an
+ * already-verified manifest, then re-verify the installed license. */
 static void apply_revocations(const char *sums)
 {
     const char *p = sums;
+    int changed = 0;
 
     while (p != NULL && *p != '\0') {
         const char *eol = strchr(p, '\n');
@@ -739,7 +741,37 @@ static void apply_revocations(const char *sums)
 
         while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' '))
             len--;
-        if (len > 7 && strncmp(p, "revoke ", 7) == 0) {
+        if (len > 14 && strncmp(p, "revoke-before ", 14) == 0) {
+            char num[32];
+            size_t nlen = len - 14;
+            const char *s = p + 14;
+            int64_t when = 0;
+
+            while (nlen > 0 && *s == ' ') {
+                s++;
+                nlen--;
+            }
+            if (nlen > 0 && nlen < sizeof(num)) {
+                char *endp = NULL;
+                long long lv;
+
+                memcpy(num, s, nlen);
+                num[nlen] = '\0';
+                lv = strtoll(num, &endp, 10);
+                if (endp != num && *endp == '\0' && lv > 0) {
+                    when = (int64_t)lv;
+                    if (license_add_revoked_before(when) > 0) {
+                        rw_log(1, "update",
+                               "applied revoke-before %lld from signed manifest",
+                               (long long)when);
+                        changed = 1;
+                    }
+                } else {
+                    rw_log(1, "update",
+                           "ignoring invalid revoke-before in manifest");
+                }
+            }
+        } else if (len > 7 && strncmp(p, "revoke ", 7) == 0) {
             char id[64];
             size_t ilen = len - 7;
             char *s = (char *)p + 7;
@@ -751,15 +783,21 @@ static void apply_revocations(const char *sums)
             if (ilen > 0 && ilen < sizeof(id)) {
                 memcpy(id, s, ilen);
                 id[ilen] = '\0';
-                if (license_add_revoked(id) > 0)
+                if (license_add_revoked(id) > 0) {
                     rw_log(1, "update",
                            "applied license revocation %s from signed manifest",
                            id);
+                    changed = 1;
+                }
             }
         }
         if (eol == NULL)
             break;
         p = eol + 1;
+    }
+    if (changed) {
+        license_load();
+        license_enforce();
     }
 }
 
@@ -969,6 +1007,7 @@ void update_boot_apply(void)
                g_update.staged_version);
         return;
     }
+    apply_revocations(sums);
     free(sums);
     free(sig);
     if (strcmp(wanted, g_update.staged_sha256) != 0) {
@@ -1021,12 +1060,7 @@ int update_install(char *err, size_t errn)
     size_t sums_len = 0, sig_len = 0;
     char wanted[65], got[65];
 
-    if (!license_update_allowed()) {
-        snprintf(err, errn,
-                 "a valid license with the update feature is required "
-                 "(import one with /system license import)");
-        return -1;
-    }
+    /* Updates are free for everyone: no license check gates an install. */
     /* Always refresh the release feed before downloading: a cached check may
      * be from an older boot. */
     if (update_check(err, errn) != 0)
@@ -1091,16 +1125,8 @@ int update_install(char *err, size_t errn)
     /* sums_path and sig_path are kept on storage: update_boot_apply()
      * verifies them again before replacing the running binary. */
     /* A validly signed manifest can revoke licenses; apply that before
-     * checking the update feature and refuse to continue if our license was
-     * just revoked. */
+     * downloading the new binary. */
     apply_revocations(sums);
-    if (!license_update_allowed()) {
-        free(sums);
-        snprintf(err, errn,
-                 "a valid license with the update feature is required "
-                 "(import one with /system license import)");
-        return -1;
-    }
     if (parse_sums(sums, asset, wanted) != 0) {
         free(sums);
         snprintf(err, errn, "%s has no checksum for %s", RW_UPDATE_SUMS,

@@ -2,6 +2,7 @@
 #include "config.h"
 #include "board.h"
 #include "cli.h"
+#include "license.h"
 #include "net.h"
 #include "sha256.h"
 #include "util.h"
@@ -518,9 +519,15 @@ void config_apply_firewall(void)
     char path[128];
     int i;
     int failed = 0;
+    int allow_fw, allow_nat;
 
     if (getpid() != 1 && getenv("ROUTERWR_FW") == NULL)
         return;
+    /* Firewall and NAT are licensed features. Without them the chains are
+     * flushed and left at ACCEPT, so removing a license or a trial expiry
+     * takes effect on the running router too. */
+    allow_fw = license_has_feature("firewall");
+    allow_nat = license_has_feature("nat");
     if (!has_firewall_backend(path, sizeof(path))) {
         if (!warned) {
             rw_log(1, "firewall",
@@ -540,7 +547,7 @@ void config_apply_firewall(void)
             failed = 1;
     }
 
-    for (i = 0; i < g_cfg.nfilters && !failed; i++) {
+    for (i = 0; i < g_cfg.nfilters && !failed && allow_fw; i++) {
         rw_filter *r = &g_cfg.filters[i];
         char srcs[FW_LIST_EXPAND][64], dsts[FW_LIST_EXPAND][64];
         int nsrc, ndst, src_active, dst_active, trunc = 0;
@@ -602,7 +609,7 @@ void config_apply_firewall(void)
         }
     }
 
-    if (g_cfg.nnats > 0 || nat_active) {
+    if ((allow_nat && g_cfg.nnats > 0) || nat_active) {
         char *flush_nat[] = { "-t", "nat", "-F", NULL };
         int nat_failed = 0;
 
@@ -616,7 +623,7 @@ void config_apply_firewall(void)
         } else {
             nat_active = 1;
             nat_warned = 0;
-            for (i = 0; i < g_cfg.nnats && !nat_failed; i++) {
+            for (i = 0; i < g_cfg.nnats && !nat_failed && allow_nat; i++) {
                 rw_nat *r = &g_cfg.nats[i];
                 char srcs[FW_LIST_EXPAND][64], dsts[FW_LIST_EXPAND][64];
                 int nsrc, ndst, src_active, dst_active, trunc = 0;
@@ -1315,6 +1322,7 @@ void config_route_health_tick(void)
     } probes[RW_MAX_ROUTE];
     int nprobes = 0;
     int i, p;
+    int multiwan = license_has_feature("multiwan");
 
     config_lock();
     for (i = 0; i < g_cfg.nroutes; i++) {
@@ -1326,6 +1334,15 @@ void config_route_health_tick(void)
             continue;
         if (strcmp(r->check_gateway, "ping") != 0)
             continue;
+        if (!multiwan) {
+            /* Without the multiwan feature (free/basic/locked) check-gateway
+             * routes are treated as always reachable: no probing/failover. */
+            if (!r->reachable) {
+                r->reachable = 1;
+                r->probe_fail = 0;
+            }
+            continue;
+        }
         if (!route_is_ipv4(r->gateway))
             continue;
         if (nprobes >= RW_MAX_ROUTE)

@@ -1,5 +1,20 @@
 # RouterWR Changelog
 
+## RouterWR 0.14.0 build (2026-12-17)
+
+RouterWR 0.14.0 build
+
+Architectures: mipsbe (static), x86_64.
+Workflow run: https://github.com/biielfont/routerwr/actions
+
+What's new in 0.14.0 (2026-12-17):
+
+*) license - redesigned licensing with free/basic/pro levels and explicit feature bundles applied by the backend: free is the base router (interfaces, addresses, routes, IPv6, ARP, ping), basic adds dhcp-server, dns-server, firewall and nat, pro adds bridge, vlan and multiwan; an explicit features list can only add known capabilities on top of the level and legacy update entries are accepted but gate nothing;
+*) license - an unlicensed router now starts a full 24-hour trial (all features, tracked in routerwr.trial with clock rollback protection in routerwr.seen) and is locked afterwards: IP forwarding off, every optional feature disabled, firewall and NAT emptied, DHCP/DNS stop answering and check-gateway probes are ignored, while CLI and web stay reachable to import a license; /system license print shows access, effective-level and trial-remaining;
+*) update - updates are free for everyone: check-for-updates and install no longer require a license (they work unlicensed or with a revoked license) and the update screen shows "Updates: Free for everyone";
+*) license - offline revocation tokens RW-REV1.<payload>.<signature> (by license id or by "before" unix cutoff for everything issued up to that date) applied with /system license revoke or from System > License, persisted in routerwr.revoked and routerwr.revoked-before and enforced at runtime by a license monitor every 2 s; signed update manifests also accept "revoke-before <unix>" lines;
+*) web - System > License shows access, effective level, trial remaining and effective features, and adds a Revocation Token box with file loader and Apply Revocation; tools/license.py signs revocations (revoke / revoke-all) and verifies them (verify-revocation);
+
 ## RouterWR 0.13.5 build (2026-12-17)
 
 RouterWR 0.13.5 build

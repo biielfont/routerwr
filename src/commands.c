@@ -815,20 +815,27 @@ static void print_date_or_never(int64_t when, char *out, size_t n)
 
 void print_license(void)
 {
-    char issued[32], expires[32];
+    char issued[32], expires[32], feats[160];
 
     print_date_or_never(g_license.issued, issued, sizeof(issued));
     print_date_or_never(g_license.expires, expires, sizeof(expires));
+    license_display_features(feats, sizeof(feats));
     printf("status: %s\n", g_license.status);
     printf("software-id: %s\n", g_hwid);
+    printf("access: %s\n", g_license.access[0] ? g_license.access : "-");
     printf("license-id: %s\n", g_license.id[0] ? g_license.id : "-");
     printf("holder: %s\n", g_license.holder[0] ? g_license.holder : "-");
     printf("level: %s\n", g_license.level[0] ? g_license.level : "-");
-    printf("features: %s\n",
-           g_license.features[0] ? g_license.features : "-");
+    printf("effective-level: %s\n", license_effective_level());
+    printf("features: %s\n", feats[0] ? feats : "-");
     printf("licensed-hardware: %s\n", g_license.hw[0] ? g_license.hw : "-");
     printf("issued: %s\n", g_license.issued > 0 ? issued : "-");
     printf("expires: %s\n", expires);
+    if (license_trial()) {
+        printf("trial-remaining: %lld\n",
+               (long long)license_trial_remaining());
+        printf("trial-ends-unix: %lld\n", (long long)g_license.trial_end);
+    }
     if (g_license.error[0] != '\0')
         printf("error: %s\n", g_license.error);
     if (g_print_detail)
@@ -870,8 +877,7 @@ void print_update(void)
                g_update.sha256_sig_url : "-");
         printf("signed-manifest: %s\n",
                g_update.sha256_sig_url[0] ? "yes" : "no");
-        printf("update-feature: %s\n",
-               license_update_allowed() ? "yes" : "no");
+        printf("updates: free\n");
         if (g_update.notes[0] != '\0')
             printf("notes:\n%s\n", g_update.notes);
     }
@@ -1311,6 +1317,12 @@ static int add_bridge(Args *a)
     int ok, disabled;
     rw_iface *ifp;
 
+    if (!license_has_feature("bridge")) {
+        cli_fail("bridge requires a license with the bridge feature "
+                 "(current access: %s, level: %s)",
+                 g_license.access, license_effective_level());
+        return -1;
+    }
     if (name == NULL || !is_valid_name(name, 15)) {
         cli_fail("name is required and must have 1-15 characters (a-z, 0-9, _-.)");
         return -1;
@@ -1365,6 +1377,12 @@ static int add_bridge_port(Args *a)
     rw_iface *br, *ifp;
     int ok, disabled, i;
 
+    if (!license_has_feature("bridge")) {
+        cli_fail("bridge requires a license with the bridge feature "
+                 "(current access: %s, level: %s)",
+                 g_license.access, license_effective_level());
+        return -1;
+    }
     if (bridge == NULL || iface == NULL) {
         cli_fail("bridge and interface are required");
         return -1;
@@ -1420,6 +1438,12 @@ static int add_vlan(Args *a)
     int ok, vid, disabled;
     rw_iface *ifp, *par;
 
+    if (!license_has_feature("vlan")) {
+        cli_fail("vlan requires a license with the vlan feature "
+                 "(current access: %s, level: %s)",
+                 g_license.access, license_effective_level());
+        return -1;
+    }
     if (name == NULL || !is_valid_name(name, 15)) {
         cli_fail("name is required and must have 1-15 characters");
         return -1;
@@ -4421,6 +4445,43 @@ int cmd_import(Menu *m, Args *a)
     if (!g_cli_replaying)
         printf("imported %d command(s), %d error(s)\n", count, errors);
     return errors ? -1 : 0;
+}
+
+int cmd_license_revoke(Menu *m, Args *a)
+{
+    const char *key = arg_get(a, "key");
+    const char *file = arg_get(a, "file");
+    const char *name = arg_get(a, "file-name");
+    char buf[RW_LICENSE_MAX];
+    char err[160];
+
+    if (m->id != M_SYSTEM_LICENSE) {
+        cli_fail("revoke is only available in /system license");
+        return -1;
+    }
+    if (name == NULL || name[0] == '\0')
+        name = file;
+    if (key != NULL && key[0] != '\0') {
+        rw_strlcpy(buf, key, sizeof(buf));
+    } else if (name != NULL && name[0] != '\0') {
+        if (rw_read_file(name, buf, sizeof(buf)) < 0) {
+            cli_fail("cannot open %s: %s", name, strerror(errno));
+            return -1;
+        }
+    } else if (a->npos > 0) {
+        rw_strlcpy(buf, a->pos[0], sizeof(buf));
+    } else {
+        cli_fail("key or file is required");
+        return -1;
+    }
+    if (license_apply_revocation(buf, err, sizeof(err)) != 0) {
+        cli_fail("%s", err);
+        return -1;
+    }
+    if (!g_cli_replaying)
+        printf("revocation applied: access=%s status=%s\n",
+               g_license.access, g_license.status);
+    return 0;
 }
 
 int cmd_ping(Menu *m, Args *a)

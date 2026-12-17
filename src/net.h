@@ -65,6 +65,7 @@ int net_neigh_add(const char *ifname, const char *ip,
 
 int net_ping(const char *host, int count, int timeout_ms);
 int net_ip_forward_enable(void);
+int net_ip_forward_set(int enabled);
 void net_module_init(void);
 
 #endif

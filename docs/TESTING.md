@@ -1,5 +1,108 @@
 # Registro de pruebas
 
+## 2026-12-17 — v0.14.0: niveles free/basic/pro, trial 24 h, updates gratis y revocación offline
+
+**Cambios probados**
+
+- `src/license.c`/`license.h`: `build_effective_features()` aplica el bundle del
+  nivel (`free` = nada opcional, `basic` = `dhcp-server,dns-server,firewall,nat`,
+  `pro` = las 7 con `bridge,vlan,multiwan`) y la lista explícita `features=`
+  solo añade conocidas (`update` se acepta pero no limita nada). Sin licencia:
+  `routerwr.trial` guarda el primer arranque; 24 h con `access: trial` y todas
+  las features; después `access: locked` (`ip_forward=0`, features a 0,
+  firewall/NAT vaciados, DHCP/DNS no responden, `check-gateway` ignorado).
+  `license_enforce()` + `license_monitor_thread` (cada 2 s) aplican el cambio en
+  caliente. Revocación offline: token
+  `RW-REV1.<b64url(v=1;before=<unix>|id=<id>)>.<firma>` persistido en
+  `routerwr.revoked`/`routerwr.revoked-before`. `license_update_allowed()`
+  eliminada: `update_install()` ya no pide licencia.
+- `tools/license.py`: niveles nuevos, `normalize_features()` nuevo, subcomandos
+  `revoke`, `revoke-all`, `verify-revocation`, `selftest` ampliado.
+- `web/app.js`: System → License con Access/Effective Level/Trial Remaining y
+  Revocation Token (`revkey`, `#revoke-file`, `#license-revoke-btn` → `/api/exec`
+  `/system license revoke key=...`); System → Update con
+  "Updates: Free for everyone".
+
+**Comandos**
+
+```bash
+sh scripts/build.sh                     # 0 warnings (host + MIPS + initramfs)
+node --check web/app.js                 # rc=0
+python3 tools/license.py selftest       # selftest ok
+python3 tests/test_host.py              # 174 PASS
+python3 scripts/qemu-demo.py            # 252 PASS
+```
+
+**Resultado QEMU (`out/qemu-demo-run.log`)**
+
+- Licencia/trial/revocación en consola: `unlicensed router starts 24h trial`,
+  `license valid` (pro con las 7 features, `access: licensed`,
+  `effective-level: pro`), `update detail` con `updates: free`,
+  `update installs without a license (free updates)`,
+  `update install with license`, `license revoked from signed manifest`,
+  `revoked license still gets free updates`,
+  `offline token revokes current license`, `offline-revoked license reported`,
+  `revoke-all token applies`, `revoke-all leaves no valid license`,
+  `license issued after cutoff survives revoke-all`,
+  `fresh license valid after revoke-all`.
+- Arranque con `rw.trial_start=1` (trial vencido): `expired trial boots locked`
+  (`access: locked`, `effective-level: locked`, `features: -`),
+  `locked router refuses bridge feature`, `locked router refuses vlan feature`,
+  `locked router still shows resources`.
+- Red TAP, multi-WAN y fallback socket siguen verdes con el gating nuevo
+  (funcionan dentro del trial de 24 h de un arranque fresco).
+- Total: **252 PASS, 0 FAIL**.
+
+**Resultado host (`tests/test_host.py`, 174 PASS)**
+
+- Actualizaciones gratis: `update print detail` muestra `updates: free`;
+  `install` sin licencia deja `staged-update: yes`; con licencia revocada
+  también instala.
+- Niveles: `free` importa y queda `features: -`, `bridge` y `vlan` rechazados
+  (`bridge feature`/`vlan feature`); `basic` → `dhcp-server,dns-server,firewall,nat`
+  y sigue sin bridge/vlan; `pro` → las 7.
+- Trial/bloqueo con `ROUTERWR_ROOT` nuevo: al arrancar `access: trial`,
+  `effective-level: pro`, `trial-remaining:`; con `ROUTERWR_TRIAL_START=1`
+  queda `access: locked`, `features: -`.
+- Revocación offline: token `RW-REV1.` verificado por `tools/license.py`;
+  token basura rechazado (`format`); revocar `RW-PRO-0002` → `status=revoked`,
+  `access=locked`, no reimportable; una licencia posterior importa válida;
+  `revoke-all` con `before` futuro revoca la actual y una licencia emitida
+  después del corte sobrevive.
+- Manifiesto firmado: `revoke-before 1` persiste `routerwr.revoked-before`.
+
+**QEMU en vivo (0.14.0, web por `/api/exec` y `/api/state`, 21 PASS)**
+
+- Build de test (`sh scripts/build.sh`); QEMU con `scripts/qemu-web-live.py`
+  (web en `127.0.0.1:18080`, `admin` / contraseña de laboratorio, MACs fijas →
+  `software-id: 4722a11205d01502`).
+- `licencias/` regenerado con `keys/signing-key.json` (clave de producción):
+  `01-free-este-equipo.lic`, `02-basic-este-equipo.lic`,
+  `03-pro-este-equipo.lic`, `04-pro-caduca-en-2h.lic`,
+  `05-rechazo-otro-equipo.lic`, `06-rechazo-ya-caducada.lic`,
+  `07-rechazo-hw-any.lic`, `08-revocacion-individual.rev` (id `RW-LAB-PRO-03`),
+  `09-revocacion-todas.rev` (`before` = instante de generación) y `LEEME.txt`.
+- Comprobaciones: `/app.js` servido contiene "Revocation Token",
+  "Apply Revocation", "Trial Remaining", "Effective Level", "Free for
+  everyone"; estado inicial `status: missing`, `access: trial`,
+  `effectiveLevel: pro`, `trialRemaining > 80000`, 7 features; update
+  `licenseOk: true`, `updatesFree: true`.
+- Rechazos por `/api/exec`: 05 → `hardware-mismatch`, 06 → `expired`,
+  07 (`hw=any` firmada de verdad) → `failure: invalid license payload`.
+- 01 → `valid`, `access: licensed`, `level: free`, `effectiveLevel: free`,
+  `features: []`; `features: -` en print; `/interface bridge add` rechazado con
+  `bridge feature`. 02 → `features: [dhcp-server, dns-server, firewall, nat]`.
+  03 → las 7 features.
+- `08-revocacion-individual.rev` vía `/system license revoke key=...` →
+  `status=revoked`, `access=locked`, `RW-LAB-PRO-03` y no reimportable.
+- 04 importa válida; `09-revocacion-todas.rev` → `status=revoked` para
+  `RW-LAB-EXP-04`; `print detail` de update sigue diciendo `updates: free`.
+- `remove` → vuelve a `status: missing`, `access: trial`.
+- Estado final del router en vivo: **sin licencia** (trial de 24 h activo),
+  `software-id: 4722a11205d01502`; el QEMU en vivo sigue arrancado para la web.
+- Pendiente: verificación visual en navegador de la UI nueva (Chrome de la
+  sesión sin debugging remoto; se validó el HTML/JS servido y `node --check`).
+
 ## 2026-12-17 — v0.13.5: licencias siempre atadas al software-id (sin `hw=any`)
 
 **Agujero**
