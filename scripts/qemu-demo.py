@@ -447,6 +447,17 @@ def run_web_tests(port, version, newer):
     check("web firewall move", ok_move and
           any(x.get("action") == "drop" for x in state.get("firewall", [])), str(rules2))
 
+    r = exec_cmd("/ip firewall filter add chain=forward action=accept protocol=tcp "
+                 "dst-port=443 connection-state=established,related")
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    wst = [x for x in state.get("firewall", [])
+           if x.get("chain") == "forward" and x.get("dstPort") == "443"]
+    rm_st = exec_cmd("/ip firewall filter remove %d" % wst[0].get("i")) if wst else {"ok": False}
+    check("web firewall connection-state",
+          r.get("ok") is True and len(wst) == 1 and
+          wst[0].get("connState") == "established,related" and
+          rm_st.get("ok") is True, str(wst))
+
     r = exec_cmd("/ip firewall filter add chain=input action=accept protocol=icmp")
     state = json.loads(opener.open(base + "/api/state", timeout=5).read())
     accept_rules = [x for x in state.get("firewall", []) if x.get("action") == "accept"]
@@ -920,6 +931,31 @@ def main():
         s.command("/ip firewall filter remove 0")
         out = s.command("/ping address=10.0.2.2 count=1", timeout=20)
         check("firewall remove restores ping", "received=1" in out, out)
+
+        # connection-state= is applied with iptables -m state. A ping started
+        # by the router leaves via OUTPUT as NEW and its echo-reply enters
+        # INPUT as ESTABLISHED: dropping only "new" in input must not break
+        # it, while dropping "established" in input must.
+        s.command("/ip firewall filter add chain=input action=drop protocol=icmp connection-state=new")
+        out = s.command("/ip firewall filter print detail")
+        check("firewall connection-state detail", 'connection-state="new"' in out, out)
+        out = s.command("/ping address=10.0.2.2 count=1", timeout=20)
+        check("firewall connection-state new does not drop established reply",
+              "received=1" in out, out)
+        out = s.command("/log print")
+        check("firewall state match accepted by backend",
+              "backend rejected" not in out, out)
+        out = s.command("/ip firewall filter print")
+        idx = next((l.split()[0] for l in out.splitlines()
+                    if "drop" in l and "icmp" in l and l.split()[0].isdigit()), None)
+        check("firewall connection-state rule index", idx is not None, out)
+        s.command("/ip firewall filter set %s connection-state=established" % idx)
+        out = s.command("/ping address=10.0.2.2 count=1", timeout=20)
+        check("firewall connection-state established blocks ping reply",
+              "received=0" in out, out)
+        s.command("/ip firewall filter remove %s" % idx)
+        out = s.command("/ping address=10.0.2.2 count=1", timeout=20)
+        check("firewall connection-state remove restores ping", "received=1" in out, out)
 
         s.command("/ip firewall address-list add list=gwlist address=10.0.2.2 comment=gateway")
         out = s.command("/ip firewall address-list print")

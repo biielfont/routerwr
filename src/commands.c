@@ -639,30 +639,30 @@ static void print_filter_table(void)
 
     printf("Flags: X - disabled\n");
     if (!g_print_detail) {
-        printf("Columns: CHAIN, ACTION, SRC-ADDRESS, DST-ADDRESS, SRC-ADDRESS-LIST, DST-ADDRESS-LIST, PROTOCOL, DST-PORT, IN-INTERFACE, OUT-INTERFACE\n");
-        printf("%-3s %-8s %-8s %-18s %-18s %-16s %-16s %-8s %-8s %-12s %s\n", "#",
+        printf("Columns: CHAIN, ACTION, SRC-ADDRESS, DST-ADDRESS, SRC-ADDRESS-LIST, DST-ADDRESS-LIST, PROTOCOL, DST-PORT, IN-INTERFACE, OUT-INTERFACE, CONNECTION-STATE\n");
+        printf("%-3s %-8s %-8s %-18s %-18s %-16s %-16s %-8s %-8s %-12s %-14s %s\n", "#",
                "CHAIN", "ACTION", "SRC-ADDRESS", "DST-ADDRESS",
                "SRC-ADDRESS-LIST", "DST-ADDRESS-LIST", "PROTOCOL", "DST-PORT",
-               "IN-INTERFACE", "OUT-INTERFACE");
+               "IN-INTERFACE", "OUT-INTERFACE", "CONNECTION-STATE");
     }
     for (i = 0; i < g_cfg.nfilters; i++) {
         rw_filter *r = &g_cfg.filters[i];
         char det[768];
         snprintf(det, sizeof(det),
-                 "chain=\"%s\" action=\"%s\" protocol=\"%s\" src-address=\"%s\" dst-address=\"%s\" src-address-list=\"%s\" dst-address-list=\"%s\" dst-port=\"%s\" in-interface=\"%s\" out-interface=\"%s\" disabled=%s",
+                 "chain=\"%s\" action=\"%s\" protocol=\"%s\" src-address=\"%s\" dst-address=\"%s\" src-address-list=\"%s\" dst-address-list=\"%s\" dst-port=\"%s\" in-interface=\"%s\" out-interface=\"%s\" connection-state=\"%s\" disabled=%s",
                  r->chain, r->action, r->proto, r->src, r->dst,
                  r->src_list, r->dst_list, r->dst_port, r->in_if, r->out_if,
-                 r->disabled ? "yes" : "no");
+                 r->conn_state, r->disabled ? "yes" : "no");
         if (!detail_match(det))
             continue;
         if (g_print_detail) {
             printf("%-3d %-3s %s\n", i, r->disabled ? "X" : " ", det);
             continue;
         }
-        printf("%-3d %-3s %-8s %-8s %-18s %-18s %-16s %-16s %-8s %-8s %-12s %s\n", i,
+        printf("%-3d %-3s %-8s %-8s %-18s %-18s %-16s %-16s %-8s %-8s %-12s %-14s %s\n", i,
                r->disabled ? "X" : " ", r->chain, r->action, r->src, r->dst,
                r->src_list, r->dst_list, r->proto, r->dst_port, r->in_if,
-               r->out_if);
+               r->out_if, r->conn_state);
     }
 }
 
@@ -1012,7 +1012,7 @@ static void print_dhcp_lease_table(void)
 {
     int i;
 
-    printf("Flags: D - dynamic, X - expired\n");
+    printf("Flags: S - static, D - dynamic, X - expired\n");
     if (!g_print_detail) {
         printf("Columns: ADDRESS, MAC-ADDRESS, HOSTNAME, STATUS, EXPIRES-AFTER\n");
         printf("%-3s %-3s %-16s %-19s %-20s %-10s %s\n", "#", "", "ADDRESS",
@@ -1022,27 +1022,33 @@ static void print_dhcp_lease_table(void)
         rw_lease *l = &g_cfg.leases[i];
         char ip[32], mac[32], left[32];
         char det[512];
-        int expired;
+        int expired, is_static;
+        const char *flag, *status;
 
         if (!l->used)
             continue;
         ip4str(l->address, ip, sizeof(ip));
         rw_format_mac(l->mac, mac, sizeof(mac));
-        fmt_remaining(l->expires, left, sizeof(left));
-        expired = l->expires <= time(NULL);
+        is_static = l->expires == 0;
+        expired = !is_static && l->expires <= time(NULL);
+        if (is_static)
+            rw_strlcpy(left, "never", sizeof(left));
+        else
+            fmt_remaining(l->expires, left, sizeof(left));
+        flag = is_static ? "S" : (expired ? "X" : "D");
+        status = is_static ? "static" : (expired ? "expired" : "bound");
         snprintf(det, sizeof(det),
-                 "address=\"%s\" mac-address=\"%s\" hostname=\"%s\" status=\"%s\" expires-after=\"%s\" dynamic=yes disabled=no",
-                 ip, mac, l->hostname, expired ? "expired" : "bound", left);
+                 "address=\"%s\" mac-address=\"%s\" hostname=\"%s\" status=\"%s\" expires-after=\"%s\" dynamic=%s disabled=no",
+                 ip, mac, l->hostname, status, left, is_static ? "no" : "yes");
         if (!detail_match(det))
             continue;
         if (g_print_detail) {
-            printf("%-3d %-3s %s\n", i, expired ? "X" : "D", det);
+            printf("%-3d %-3s %s\n", i, flag, det);
             continue;
         }
         printf("%-3d %-3s %-16s %-19s %-20s %-10s %s\n", i,
-               expired ? "X" : "D", ip, mac,
-               l->hostname[0] ? l->hostname : "-",
-               expired ? "expired" : "bound", left);
+               flag, ip, mac, l->hostname[0] ? l->hostname : "-",
+               status, left);
     }
 }
 
@@ -1702,6 +1708,51 @@ static int valid_proto(const char *p)
            !strcmp(p, "icmp") || !strcmp(p, "any");
 }
 
+/* Normalize a comma separated connection-state list to lowercase, e.g.
+ * "established,related". An empty input clears the list. Returns 0 on
+ * success and -1 on an unknown or empty token. */
+static int normalize_conn_state(const char *in, char *out, size_t outn)
+{
+    static const char *allowed[] = {
+        "new", "established", "related", "invalid", "untracked", NULL
+    };
+    char buf[64], *tok, *save = NULL;
+    size_t used = 0;
+
+    if (outn == 0)
+        return -1;
+    out[0] = '\0';
+    if (in == NULL || in[0] == '\0')
+        return 0;
+    if (strlen(in) >= sizeof(buf))
+        return -1;
+    rw_strlcpy(buf, in, sizeof(buf));
+    for (tok = strtok_r(buf, ",", &save); tok != NULL;
+         tok = strtok_r(NULL, ",", &save)) {
+        char low[16];
+        size_t i, len = strlen(tok);
+
+        if (len == 0 || len >= sizeof(low))
+            return -1;
+        for (i = 0; i <= len; i++)
+            low[i] = (char)tolower((unsigned char)tok[i]);
+        for (i = 0; allowed[i] != NULL; i++) {
+            if (!strcmp(low, allowed[i]))
+                break;
+        }
+        if (allowed[i] == NULL)
+            return -1;
+        if (used + (used ? 1u : 0u) + len + 1 > outn)
+            return -1;
+        if (used > 0)
+            out[used++] = ',';
+        memcpy(out + used, low, len);
+        used += len;
+        out[used] = '\0';
+    }
+    return used > 0 ? 0 : -1;
+}
+
 static int parse_port_number(const char *s, long *out)
 {
     long v = 0;
@@ -1858,7 +1909,9 @@ static int add_filter(Args *a)
     const char *port = arg_get(a, "dst-port");
     const char *in_if = arg_get(a, "in-interface");
     const char *out_if = arg_get(a, "out-interface");
+    const char *conn_state = arg_get(a, "connection-state");
     const char *comment = arg_get(a, "comment");
+    char state_norm[64];
     int ok, disabled;
 
     if (chain == NULL || action == NULL) {
@@ -1871,6 +1924,10 @@ static int add_filter(Args *a)
     }
     if (strcmp(action, "accept") && strcmp(action, "drop") && strcmp(action, "reject")) {
         cli_fail("bad action: %s", action);
+        return -1;
+    }
+    if (normalize_conn_state(conn_state, state_norm, sizeof(state_norm)) != 0) {
+        cli_fail("bad connection-state: %s", conn_state ? conn_state : "");
         return -1;
     }
     if (src != NULL && src[0] && !is_cidr(src)) {
@@ -1925,6 +1982,7 @@ static int add_filter(Args *a)
         if (port) rw_strlcpy(r->dst_port, port, sizeof(r->dst_port));
         if (in_if) rw_strlcpy(r->in_if, in_if, sizeof(r->in_if));
         if (out_if) rw_strlcpy(r->out_if, out_if, sizeof(r->out_if));
+        if (state_norm[0]) rw_strlcpy(r->conn_state, state_norm, sizeof(r->conn_state));
         if (comment) rw_strlcpy(r->comment, comment, sizeof(r->comment));
         r->disabled = disabled;
     }
@@ -2496,19 +2554,21 @@ static int add_lease(Args *a)
         cli_fail("bad mac: %s", mac_s);
         return -1;
     }
-    expires = time(NULL) + 3600;
+    /* A lease added by hand is a static reservation: it never expires unless
+     * expires=<unix time> is given explicitly (0 also means never). */
+    expires = 0;
     if (exp_s != NULL && exp_s[0]) {
         char *end = NULL;
         long v;
         errno = 0;
         v = strtol(exp_s, &end, 10);
-        if (errno != 0 || end == exp_s || *end != '\0') {
+        if (errno != 0 || end == exp_s || *end != '\0' || v < 0) {
             cli_fail("bad expires value");
             return -1;
         }
         expires = (time_t)v;
     }
-    if (expires <= time(NULL))
+    if (expires != 0 && expires <= time(NULL))
         return 0;
     for (i = 0; i < g_cfg.nleases; i++) {
         if (g_cfg.leases[i].used && !memcmp(g_cfg.leases[i].mac, mac, 6)) {
@@ -3060,6 +3120,14 @@ static int set_filters(Args *a)
             rw_strlcpy(r->in_if, v, sizeof(r->in_if));
         if ((v = arg_get(a, "out-interface")) != NULL)
             rw_strlcpy(r->out_if, v, sizeof(r->out_if));
+        if ((v = arg_get(a, "connection-state")) != NULL) {
+            char norm[64];
+            if (normalize_conn_state(v, norm, sizeof(norm)) != 0) {
+                cli_fail("bad connection-state: %s", v);
+                return -1;
+            }
+            rw_strlcpy(r->conn_state, norm, sizeof(r->conn_state));
+        }
         if ((v = arg_get(a, "comment")) != NULL)
             rw_strlcpy(r->comment, v, sizeof(r->comment));
         if (arg_get(a, "disabled") != NULL) {

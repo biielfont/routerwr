@@ -40,7 +40,9 @@ function fmtDuration(sec) {
 }
 
 function fmtExpires(epoch) {
-  const left = Number(epoch) - Math.floor(Date.now() / 1000);
+  const n = Number(epoch);
+  if (!n || n <= 0) return "never";
+  const left = n - Math.floor(Date.now() / 1000);
   return left > 0 ? fmtDuration(left) : "expired";
 }
 
@@ -874,7 +876,8 @@ function renderDhcpServer(tab) {
       esc(l.address), esc(l.mac), esc(l.hostname || ""), esc(l.status || ""), esc(fmtExpires(l.expires))
     ], {
       index: l.i !== undefined ? l.i : n, noComment: true,
-      flags: l.status === "bound" ? "R" : "", flagsTitle: l.status || ""
+      flags: l.status === "bound" ? "R" : (l.status === "static" ? "S" : ""),
+      flagsTitle: l.status || ""
     })).join("");
     base = "/ip dhcp-server lease";
     newOptions = [{ key: "dhcp-lease", label: "Static Lease" }];
@@ -919,10 +922,10 @@ function renderFirewall(tab) {
   let newOptions = [{ key: "firewall", label: "Filter Rule" }, { key: "nat", label: "NAT Rule" }];
   let status = filter.length + " items", actions = { enable: true, disable: true, remove: true, move: true };
   if (activeTab === "filter") {
-    headers = ["Select", "Status", "Record order", "Action", "Chain", "Src. Address", "Dst. Address", "Src. Address List", "Dst. Address List", "Protocol", "Dst. Port", "In. Interface", "Out. Interface", ""];
+    headers = ["Select", "Status", "Record order", "Action", "Chain", "Src. Address", "Dst. Address", "Src. Address List", "Dst. Address List", "Protocol", "Dst. Port", "In. Interface", "Out. Interface", "Connection State", ""];
     rowsHtml = filter.map((f, n) => rowHtml([
       esc(f.action), esc(f.chain), esc(f.src || ""), esc(f.dst || ""), esc(f.srcList || ""), esc(f.dstList || ""),
-      esc(f.proto || ""), esc(f.dstPort || ""), esc(f.inIf || ""), esc(f.outIf || "")
+      esc(f.proto || ""), esc(f.dstPort || ""), esc(f.inIf || ""), esc(f.outIf || ""), esc(f.connState || "")
     ], {
       index: f.i !== undefined ? f.i : n, disabled: !!f.disabled, noComment: true, order: n,
       flags: f.disabled ? "X" : "", flagsTitle: f.disabled ? "disabled" : ""
@@ -1252,7 +1255,8 @@ function addFormDef(key) {
       fItem("Dst. Address", '<input type="text" name="dst" placeholder="0.0.0.0/0">') +
       fItem("Src. Address List", '<input type="text" name="srcList" placeholder="lan">') +
       fItem("Dst. Address List", '<input type="text" name="dstList" placeholder="blocked">') +
-      fItem("Dst. Port", '<input type="text" name="port" placeholder="80">') },
+      fItem("Dst. Port", '<input type="text" name="port" placeholder="80">') +
+      fItem("Connection State", '<input type="text" name="connState" placeholder="established,related">') },
     "addr-list": { title: "New Address List Entry", icon: "IP", action: "addr-list-add", fields:
       fItem("List", '<input type="text" name="list" placeholder="blocked" required>') +
       fItem("Address", '<input type="text" name="address" placeholder="192.168.88.10" required>') +
@@ -1643,7 +1647,8 @@ async function handleForm(form) {
       (d.dst ? " dst-address=" + q(d.dst) : "") +
       (d.srcList ? " src-address-list=" + q(d.srcList) : "") +
       (d.dstList ? " dst-address-list=" + q(d.dstList) : "") +
-      (d.port ? " dst-port=" + q(d.port) : "");
+      (d.port ? " dst-port=" + q(d.port) : "") +
+      (d.connState ? " connection-state=" + q(d.connState) : "");
   } else if (action === "addr-list-add") {
     cmd = "/ip firewall address-list add list=" + q(d.list) + " address=" + q(d.address) +
       (d.comment ? " comment=" + q(d.comment) : "");

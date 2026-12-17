@@ -120,6 +120,7 @@ typedef struct {
     char dst_list[64];
     char in_if[64];
     char out_if[64];
+    char conn_state[64]; /* new,established,related,invalid,untracked */
     int disabled;
     char comment[128];
 } rw_filter;

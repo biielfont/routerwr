@@ -1,5 +1,83 @@
 # Registro de pruebas
 
+## 2026-12-17 — v0.15.0: firewall con `connection-state` y reservas DHCP estáticas
+
+**Cambios probados**
+
+- `src/config.h`/`src/config.c`: `rw_filter.conn_state[64]`; `config_apply_firewall()`
+  añade `-m state --state <ESTADOS>` cuando la regla fija `connection-state`
+  (lista en mayúsculas separada por comas) y lo exporta como `connection-state=`.
+- `src/commands.c`: `normalize_conn_state()` valida y normaliza a minúsculas la
+  lista `new,established,related,invalid,untracked` en `add`/`set` (rechaza
+  tokens vacíos o desconocidos); columna `CONNECTION-STATE` en
+  `/ip firewall filter print` y `connection-state="..."` en `print detail`.
+- `src/services.c`/`src/commands.c`/`src/config.c`/`src/web.c`: una lease añadida
+  a mano sin `expires=` es una **reserva estática** (`expires=0`): el servidor
+  la entrega siempre aunque esté fuera del pool (`pick_lease`), `lease_commit`
+  no la convierte en dinámica ni pisa su hostname, `lease_release` no la borra;
+  `print` la muestra con flag `S`, `status static` y `expires-after never`,
+  `print detail` con `dynamic=no`, `export` la emite sin `expires=` y la web la
+  marca con `S` y `never`. Con `expires=<unix>` explícito sigue siendo dinámica.
+- `src/web.c`/`web/app.js`: JSON `firewall[].connState`, columna
+  `Connection State` en Filter Rules y campo `Connection State` en el
+  formulario (envía `connection-state=`); `fmtExpires(0)` devuelve `never`.
+
+**Comandos**
+
+```bash
+sh scripts/build.sh                     # 0 warnings (host + MIPS + initramfs)
+node --check web/app.js                 # rc=0
+python3 tests/test_host.py              # 204 PASS
+python3 scripts/qemu-demo.py            # ver resultado abajo
+```
+
+**Resultado host (`tests/test_host.py`, 204 PASS)**
+
+- `connection-state=ESTABLISHED,Related` se guarda como
+  `connection-state="established,related"`, aparece en `print` (columna
+  `CONNECTION-STATE`) y en `export`; `established,bogus` y `nope` se rechazan
+  con `bad connection-state`; `set 0 connection-state=new` actualiza.
+- `lease add` sin `expires=` → `static`/`never`/`dynamic=no` en `print` y
+  `print detail`, se exporta sin `expires=`, persiste como estática al recargar
+  la configuración desde disco (`status="static"`), reserva su dirección
+  (`lease address ... is already used`); con `expires=<futuro>` sigue `bound`
+  dinámica; `print where status=static` filtra correctamente.
+
+**Resultado QEMU (`out/qemu-demo-run.log`)**
+
+- Consola: `connection-state="new"` en `print detail`; un ping del propio
+  router sale por OUTPUT como NEW y su reply entra por INPUT como ESTABLISHED,
+  así que `drop connection-state=new` **no** lo corta
+  (`firewall connection-state new does not drop established reply`), sin
+  `backend rejected` en `/log print`; tras `set <n> connection-state=established`
+  el mismo ping da `received=0` (`firewall connection-state established blocks
+  ping reply`) y al quitar la regla vuelve `received=1`.
+- Web: `/api/state` devuelve `connState: "established,related"` para la regla
+  `forward accept tcp 443`.
+- Red TAP y fallback socket: con la reserva `192.168.88.50` para
+  `52:54:00:aa:bb:01` fuera del pool (`.100–.150`) el cliente BusyBox recibe
+  `192.168.88.50` (`client gets static reservation outside pool`) y la lease
+  sigue siendo `static`/`never`/`staticclient` tras el handshake DHCP
+  (`static lease survives client handshake`).
+- Total: **261 PASS, 0 FAIL** (`out/qemu-demo-run.log`). El resto de la suite
+  (licencias, trial, revocación, updates, multi-WAN) sigue verde sin cambios.
+
+**QEMU en vivo (0.15.0, web por `127.0.0.1:18080`, 14 PASS)**
+
+- Build de test, `ROUTERWR_LAB_PASSWORD=... python3 scripts/qemu-web-live.py --bind 127.0.0.1`
+  (web solo local, sin relay) y script temporal `live_v15.py` por `/api/exec`
+  y `/api/state`; al terminar `qemu-web-live.py --stop`.
+- `/app.js` servido contiene `Connection State`, `connState` y `never`;
+  `version: 0.15.0` en `/system resource print`.
+- Alta `connection-state=ESTABLISHED,Related` → `ok`, `connState` en
+  `/api/state` = `established,related`, `print detail` con
+  `connection-state="established,related"`; `connection-state=bogus` rechazado
+  con `bad connection-state`; regla eliminada.
+- Lease `192.168.77.50` para `52:54:00:99:88:77` → `status: static`,
+  `expires: 0` en `/api/state`; `print` con `static`/`never`/`liveprinter`;
+  `export` sin `expires=`; lease eliminada y estado limpio.
+- QEMU detenido al final (sin procesos `qemu-system-mips` vivos).
+
 ## 2026-12-17 — v0.14.0: niveles free/basic/pro, trial 24 h, updates gratis y revocación offline
 
 **Cambios probados**

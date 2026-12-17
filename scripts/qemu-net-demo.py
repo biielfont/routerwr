@@ -237,6 +237,13 @@ def start_server_router(use_tap):
               "address-pool=lanpool lease-time=10m")
     out = q.command("/ip dhcp-server print")
     check("dhcp server configured", "lanpool" in out and "ether2" in out, out)
+    # Static reservation outside the pool: the client must always get it.
+    q.command("/ip dhcp-server lease add address=192.168.88.50 "
+              "mac-address=52:54:00:aa:bb:01 hostname=staticclient")
+    out = q.command("/ip dhcp-server lease print")
+    check("static lease configured",
+          "192.168.88.50" in out and "staticclient" in out and "static" in out and
+          "never" in out, out)
     q.command("/ip dns static add name=router.lan address=192.168.88.1 ttl=60")
     out = q.command("/ip dns static print")
     check("dns static configured", "router.lan" in out and "192.168.88.1" in out, out)
@@ -279,14 +286,8 @@ def run_server_test():
             r"dns=([0-9.]+)", text)
         check("client receives DHCP lease", m is not None, text)
         ip, subnet, gateway, dns = m.group(1), m.group(2), m.group(3), m.group(4)
-        try:
-            lease_ip = int(ipaddress.ip_address(ip))
-            pool_start = int(ipaddress.ip_address("192.168.88.100"))
-            pool_end = int(ipaddress.ip_address("192.168.88.150"))
-            pool_ok = pool_start <= lease_ip <= pool_end
-        except ValueError:
-            pool_ok = False
-        check("client lease is in pool", pool_ok, text)
+        check("client gets static reservation outside pool",
+              ip == "192.168.88.50", "ip=%s\n%s" % (ip, text))
         check("client gateway is router", gateway == "192.168.88.1", text)
         check("client DNS is router", dns == "192.168.88.1", text)
         check("client receives DHCP options",
@@ -303,7 +304,9 @@ def run_server_test():
         check("client WAN ping fails without NAT", "CLIENT_NAT_PING_RC=0" not in text, text)
 
         out = q.command("/ip dhcp-server lease print")
-        check("lease table shows client", ip in out and "bound" in out, out)
+        check("static lease survives client handshake",
+              ip in out and "static" in out and "never" in out and
+              "staticclient" in out, out)
         out = q.command("/ip dns cache print")
         check("dns cache shows query", "example.com" in out, out)
         check("dns TCP query works", tcp_dns_ok(wan_port), "hostfwd TCP DNS failed")

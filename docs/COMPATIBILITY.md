@@ -23,14 +23,14 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 | VLAN | `add`, `remove`, `print` | Funciona |
 | IPv4 | `/ip address add/remove/set/print` | Funciona (varias por interfaz) |
 | Rutas | `/ip route add/set/remove/enable/disable/print/export` | Funciona: IPv4 reales en la tabla principal del kernel con `dst-address`, `gateway`, `interface`, `distance` (métrica), `check-gateway=ping`, `blackhole`, `comment` y `disabled`; `print detail`/`print where`, rutas conectadas y dinámicas DHCP, reconciliación sin rutas huérfanas y multi-WAN con failover/retorno automático |
-| Firewall | `/ip firewall filter` | Guarda, exporta, filtra con `iptables` (incluye `src-address-list`/`dst-address-list`) y reordena con `move` |
+| Firewall | `/ip firewall filter` | Guarda, exporta, filtra con `iptables` (incluye `src-address-list`/`dst-address-list` y `connection-state=new,established,related,invalid,untracked` vía `-m state --state`) y reordena con `move` |
 | Address Lists | `/ip firewall address-list add/set/remove/enable/disable/print` | Funciona; direcciones IPv4/CIDR, comentario, exportación y aplicación real en filtros |
 | NAT | `/ip firewall nat add/set/remove/enable/disable/print/move/export` | Funciona: masquerade, src-nat y dst-nat con port forwarding (`to-ports`), direcciones, address lists, protocolo, puerto e interfaces; backend `iptables` real con módulos NAT del kernel cargados al arrancar |
 | Diagnóstico | `/ping` | Funciona (ICMP real) |
 | Pools | `/ip pool add/set/remove/enable/disable/print` | Funciona; el servidor DHCP los usa por nombre |
 | DHCP servidor | `/ip dhcp-server add/set/remove/enable/disable/print` | Funciona (UDP 67/68 real); `address-pool` y `pool` aceptados |
 | Redes DHCP | `/ip dhcp-server network add/set/remove/enable/disable/print` | Funciona; gateway, DNS múltiple, dominio y NTP por subred |
-| Leases DHCP | `/ip dhcp-server lease add/remove/print` | Funciona; acepta `mac-address=` y se exporta con `expires=` |
+| Leases DHCP | `/ip dhcp-server lease add/remove/print` | Funciona; acepta `mac-address=`. Una lease añadida a mano es una **reserva estática** que no caduca (`expires=0` = nunca, flag `S`, `status="static"`, `expires-after="never"`, se exporta sin `expires=`) y el servidor la entrega siempre, incluso fuera del pool; con `expires=<unix>` explícito se comporta como lease dinámica (`D`/`X`, `bound`/`expired`) |
 | Salida | `print detail`, `print where clave=valor`, `print where clave~texto` | Funciona en menús con tabla; una condición por consulta |
 | DHCP cliente | `/ip dhcp-client add/set/remove/enable/disable/print` | Funciona; aplica IP, ruta y DNS |
 | DNS | `/ip dns set/print`, `/ip dns cache print` | Funciona UDP/TCP 53, reenvío y caché |
@@ -44,8 +44,10 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 
 - **Firewall**: el backend ejecuta `iptables` si existe. Si no, avisa y las
   reglas no filtran. La imagen QEMU incluye un `iptables` estático y la prueba
-  demuestra que un `drop` corta el ping, también con `src-address-list` y
-  `dst-address-list`. Las listas expanden hasta 32 entradas habilitadas por
+  demuestra que un `drop` corta el ping, también con `src-address-list`,
+  `dst-address-list` y `connection-state` (`-m state --state`, módulo
+  `xt_state`). No hay `connection-nat-state`, `connection-mark`, `limit`,
+  `tcp-flags`, `jump` a cadenas propias ni `passthrough`. Las listas expanden hasta 32 entradas habilitadas por
   lado y cada combinación origen/destino genera una regla; el objetivo es un
   backend propio por netlink para no depender de un binario externo.
 - **NAT**: el backend `iptables` requiere los módulos NAT del kernel. La imagen
@@ -95,7 +97,10 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 - **NTP**: solo cliente unicast (SNTP), sin servidor NTP, modo broadcast ni
   autenticación. La sincronización se prueba contra BusyBox `ntpd` en QEMU.
 - **Leases**: se guardan como configuración, no en una base separada; no hay
-  estado `offered`, `waiting` ni liberación automática al expirar.
+  estado `offered`, `waiting` ni liberación automática al expirar. Las leases
+  estáticas (añadidas a mano o importadas sin `expires=`) no caducan, no se
+  borran con un DHCP release del cliente y se entregan aunque estén fuera del
+  pool; las dinámicas (con `expires=`) siguen el comportamiento anterior.
 
 ## Todavía no existe
 
@@ -105,7 +110,7 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 - Winbox.
 - IPv6.
 - NAT avanzado (`redirect`, `netmap`, helpers de conntrack FTP/SIP) y mangle.
-- Cortafuegos con estados, raw, queues.
+- Cortafuegos con `connection-mark`, raw, queues y cadenas propias.
 - VPN (WireGuard, IPsec, L2TP, PPTP, OpenVPN).
 - Routing dinámico (OSPF, BGP, RIP).
 - Wireless y hotspot.

@@ -49,7 +49,9 @@ usa el proyecto del ED500. El ED500 físico no se toca en esta fase.
   masquerade existente funciona en la salida activa sin cambiar reglas NAT.
 - `/ip firewall filter`: reglas persistentes, `print`, `export` y **filtrado
   real** con el backend `iptables` incluido en la imagen de prueba; acepta
-  `src-address-list` y `dst-address-list`.
+  `src-address-list`, `dst-address-list` y `connection-state`
+  (`new,established,related,invalid,untracked`, aplicado con
+  `iptables -m state --state`).
 - `/ip firewall address-list`: listas de direcciones IPv4/CIDR con `add`, `set`,
   `remove`, `enable`, `disable`, `print` y `export`; las reglas de filtro que
   usan las listas se aplican de verdad en `iptables`, expandiendo las entradas
@@ -64,6 +66,10 @@ usa el proyecto del ED500. El ED500 físico no se toca en esta fase.
   `print`, `print detail`, `move` y `export`.
 - `/ip dhcp-server`: servidor DHCP real en UDP 67/68, con `address-pool`,
   `lease-time`, leases dinámicos visibles en `print`, exportación e importación.
+  Los leases añadidos a mano (`/ip dhcp-server lease add address=... mac-address=...`)
+  son reservas estáticas que no caducan y se entregan siempre, aunque la
+  dirección quede fuera del pool; con `expires=<unix>` se comportan como lease
+  dinámico.
 - `/ip dhcp-server network`: red por subred con gateway, DNS, dominio y servidor
   NTP; el servidor DHCP elige la red más específica habilitada y entrega las
   opciones 6 (varios DNS), 15 (dominio) y 42 (NTP).
@@ -190,10 +196,10 @@ python3 scripts/qemu-demo.py
 
 El registro de la consola queda en `out/qemu-demo.log`; las pruebas de red
 escriben `out/qemu-net-demo-tap.log`, `out/qemu-net-demo-socket.log` y
-`out/qemu-multiwan-demo.log`. Resultado actual: **252 PASS, 0 FAIL**
-(v0.14.0, 2026-12-17), incluyendo niveles free/basic/pro, trial de 24 h,
-revocación offline y actualizaciones sin licencia. Registro:
-`out/qemu-demo-run.log`.
+`out/qemu-multiwan-demo.log`. Resultado actual: **261 PASS, 0 FAIL**
+(v0.15.0, 2026-12-17), incluyendo `connection-state` en filtros (bloqueo real
+de ping con `-m state`) y reserva DHCP estática entregada a un cliente real
+fuera del pool. Registro: `out/qemu-demo-run.log`.
 
 La prueba de red crea un puente temporal en el host con dos TAP y conecta dos
 QEMU Malta: RouterWR y un cliente BusyBox real (`udhcpc`, `ping`, `nslookup`,
@@ -325,6 +331,7 @@ python3 scripts/qemu-web-live.py --stop
 /interface bridge port add bridge=br1 interface=ether2
 /interface vlan add name=vlan10 interface=ether1 vlan-id=10
 /ip firewall filter add chain=input action=drop protocol=icmp
+/ip firewall filter add chain=forward action=accept protocol=tcp dst-port=443 connection-state=established,related
 /ip firewall filter move 1 destination=0
 /ip firewall nat add chain=srcnat action=masquerade out-interface=ether1
 /ip firewall nat add chain=dstnat action=dst-nat in-interface=ether1 protocol=tcp dst-port=8080 to-addresses=192.168.88.100 to-ports=8080

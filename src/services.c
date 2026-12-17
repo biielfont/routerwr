@@ -975,7 +975,9 @@ static int lease_find_ip_locked(uint32_t ip, const unsigned char mac[6])
     int i;
 
     for (i = 0; i < g_cfg.nleases; i++) {
-        if (!g_cfg.leases[i].used || g_cfg.leases[i].expires <= time(NULL))
+        if (!g_cfg.leases[i].used)
+            continue;
+        if (g_cfg.leases[i].expires != 0 && g_cfg.leases[i].expires <= time(NULL))
             continue;
         if (g_cfg.leases[i].address == ip &&
             memcmp(g_cfg.leases[i].mac, mac, 6) != 0)
@@ -1016,6 +1018,12 @@ static uint32_t pick_lease(const unsigned char mac[6], uint32_t requested,
 
     config_lock();
     idx = lease_find_mac_locked(mac);
+    if (idx >= 0 && g_cfg.leases[idx].expires == 0) {
+        /* Static reservation: always handed out, even outside the pool. */
+        uint32_t ip = g_cfg.leases[idx].address;
+        config_unlock();
+        return ip;
+    }
     if (idx >= 0 && g_cfg.leases[idx].expires > now &&
         ip_in_pool(g_cfg.leases[idx].address, start, end)) {
         uint32_t ip = g_cfg.leases[idx].address;
@@ -1064,11 +1072,14 @@ static void lease_commit(const unsigned char mac[6], uint32_t ip,
             idx = g_cfg.nleases++;
     }
     if (idx >= 0) {
+        int is_static = g_cfg.leases[idx].used && g_cfg.leases[idx].expires == 0;
         g_cfg.leases[idx].used = 1;
-        g_cfg.leases[idx].address = ip;
+        if (!is_static) {
+            g_cfg.leases[idx].address = ip;
+            g_cfg.leases[idx].expires = now + lease_time;
+        }
         memcpy(g_cfg.leases[idx].mac, mac, 6);
-        g_cfg.leases[idx].expires = now + lease_time;
-        if (hostname != NULL)
+        if (hostname != NULL && !is_static)
             rw_strlcpy(g_cfg.leases[idx].hostname, hostname,
                        sizeof(g_cfg.leases[idx].hostname));
         if (config_save() != 0)
@@ -1083,7 +1094,8 @@ static void lease_release(const unsigned char mac[6])
 
     config_lock();
     idx = lease_find_mac_locked(mac);
-    if (idx >= 0) {
+    if (idx >= 0 && g_cfg.leases[idx].expires != 0) {
+        /* Static reservations survive a DHCP release. */
         g_cfg.leases[idx].used = 0;
         if (config_save() != 0)
             rw_log(1, "dhcp", "cannot persist lease release: %s",

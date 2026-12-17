@@ -5,6 +5,28 @@
 
 ## Estado
 
+- **v0.15.0 — Firewall con `connection-state` y reservas DHCP estáticas**:
+  `rw_filter.conn_state` (`src/config.h`) acepta
+  `new,established,related,invalid,untracked` normalizado a minúsculas por
+  `normalize_conn_state()` (`src/commands.c`, en `add`/`set`, rechaza tokens
+  desconocidos); `config_apply_firewall()` añade `-m state --state <MAYÚSCULAS>`
+  y `config_export()` escribe `connection-state=`; `print` muestra columna
+  `CONNECTION-STATE`, `print detail` el campo, y la web (`connState` en
+  `/api/state`, columna Connection State y campo en el formulario) lo envía.
+  Leases DHCP: una lease añadida a mano sin `expires=` es **reserva estática**
+  (`expires=0` = nunca): `pick_lease()` la entrega siempre aunque esté fuera del
+  pool, `lease_commit()` no la convierte en dinámica ni pisa el hostname,
+  `lease_release()` no la borra; `print` (`S`, `static`, `never`), `print detail`
+  (`dynamic=no`), `export` (sin `expires=`) y la web (`fmtExpires(0)`→`never`)
+  la reflejan; con `expires=<unix>` explícito sigue siendo dinámica.
+  Probado: build `sh scripts/build.sh` 0 warnings, `node --check web/app.js` OK,
+  host **204 PASS** (`tests/test_host.py`), `qemu-demo.py` **261 PASS**
+  (`out/qemu-demo-run.log`, incluye `connection-state=new` no corta el reply
+  ESTABLISHED del ping propio, `connection-state=established` sí lo corta,
+  `connState` en `/api/state`, y cliente BusyBox real recibiendo la reserva
+  `192.168.88.50` fuera del pool en TAP y socket); QEMU en vivo 0.15.0 por
+  `/api/exec` y `/api/state` (14 PASS, `docs/TESTING.md`), QEMU detenido al
+  terminar (el router en vivo queda apagado).
 - **v0.14.0 — Rediseño de licencias: niveles, trial 24 h, updates gratis y
   revocación offline**: `src/license.c`/`license.h` aplican niveles
   `free` (sin features opcionales), `basic` (`dhcp-server,dns-server,firewall,nat`)

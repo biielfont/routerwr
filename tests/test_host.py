@@ -628,6 +628,62 @@ def main():
         check("license issued after cutoff survives revoke-all",
               "status: valid" in out and "license-id: RW-PRO-0004" in out, out)
 
+        # --- firewall connection-state and static DHCP leases --------------
+        out = ok(root, "/ip firewall filter add chain=forward action=accept "
+                       "protocol=tcp dst-port=443 connection-state=ESTABLISHED,Related")
+        out = ok(root, "/ip firewall filter print detail")
+        check("filter connection-state stored normalized",
+              'connection-state="established,related"' in out, out)
+        out = ok(root, "/ip firewall filter print")
+        check("filter table has connection-state column",
+              "CONNECTION-STATE" in out and "established,related" in out, out)
+        out = ok(root, "/export")
+        check("filter connection-state exported",
+              'connection-state="established,related"' in out, out)
+        out = fail(root, "/ip firewall filter add chain=input action=drop "
+                         "connection-state=established,bogus")
+        check("bad connection-state rejected", "bad connection-state" in out, out)
+        out = fail(root, "/ip firewall filter set 0 connection-state=nope")
+        check("bad connection-state on set rejected", "bad connection-state" in out, out)
+        out = ok(root, "/ip firewall filter set 0 connection-state=new")
+        out = ok(root, "/ip firewall filter print detail")
+        check("filter connection-state updated",
+              'connection-state="new"' in out and "established" not in out.split("connection-state=")[1][:40], out)
+
+        out = ok(root, "/ip dhcp-server lease add address=10.9.0.50 "
+                       "mac-address=52:54:00:11:22:33 hostname=printer")
+        out = ok(root, "/ip dhcp-server lease print")
+        check("static lease shown as static never",
+              "10.9.0.50" in out and "printer" in out and "static" in out and
+              "never" in out, out)
+        out = ok(root, "/ip dhcp-server lease print detail")
+        check("static lease detail not dynamic",
+              'dynamic=no' in out and 'expires-after="never"' in out and
+              'status="static"' in out, out)
+        out = ok(root, "/export")
+        lease_lines = [l for l in out.splitlines()
+                       if l.startswith("/ip dhcp-server lease add") and "10.9.0.50" in l]
+        check("static lease exported without expires",
+              len(lease_lines) == 1 and "expires=" not in lease_lines[0],
+              str(lease_lines))
+        # New process: configuration is replayed from disk, the reservation
+        # must still be there and still be static.
+        out = ok(root, "/ip dhcp-server lease print detail")
+        check("static lease persists as static",
+              "10.9.0.50" in out and 'status="static"' in out, out)
+        future = int(time.time()) + 3600
+        ok(root, "/ip dhcp-server lease add address=10.9.0.51 "
+                 "mac-address=52:54:00:11:22:44 hostname=temp expires=%d" % future)
+        out = ok(root, "/ip dhcp-server lease print")
+        check("explicit expires lease stays dynamic",
+              "10.9.0.51" in out and "bound" in out and "temp" in out, out)
+        out = ok(root, "/ip dhcp-server lease print where status=static")
+        check("lease print where status=static",
+              "10.9.0.50" in out and "10.9.0.51" not in out, out)
+        out = fail(root, "/ip dhcp-server lease add address=10.9.0.50 "
+                         "mac-address=52:54:00:aa:bb:cc")
+        check("static lease reserves its address", "already used" in out, out)
+
         print("\nHost license/update tests: %d PASS" % PASSES)
         return 0
     finally:

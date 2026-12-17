@@ -554,7 +554,8 @@ static void state_dhcp(jbuf *b)
         json_key(b, "mac"); json_str(b, mac); jbuf_add(b, ",", 1);
         json_key(b, "hostname"); json_str(b, l->hostname); jbuf_add(b, ",", 1);
         json_key(b, "expires"); jbuf_printf(b, "%lld", (long long)l->expires); jbuf_add(b, ",", 1);
-        json_key(b, "status"); json_str(b, l->expires <= time(NULL) ? "expired" : "bound");
+        json_key(b, "status"); json_str(b, l->expires == 0 ? "static" :
+                                        (l->expires <= time(NULL) ? "expired" : "bound"));
         jbuf_add(b, "}", 1);
     }
     jbuf_add(b, "],", 2);
@@ -625,6 +626,7 @@ static void state_firewall(jbuf *b)
         json_key(b, "dstPort"); json_str(b, f->dst_port); jbuf_add(b, ",", 1);
         json_key(b, "inIf"); json_str(b, f->in_if); jbuf_add(b, ",", 1);
         json_key(b, "outIf"); json_str(b, f->out_if); jbuf_add(b, ",", 1);
+        json_key(b, "connState"); json_str(b, f->conn_state); jbuf_add(b, ",", 1);
         json_key(b, "disabled"); jbuf_add(b, f->disabled ? "true" : "false", f->disabled ? 4 : 5);
         jbuf_add(b, "}", 1);
     }

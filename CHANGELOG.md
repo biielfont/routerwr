@@ -1,5 +1,17 @@
 # RouterWR Changelog
 
+## RouterWR 0.15.0 build (2026-12-17)
+
+RouterWR 0.15.0 build
+
+Architectures: mipsbe (static), x86_64.
+Workflow run: https://github.com/biielfont/routerwr/actions
+
+What's new in 0.15.0 (2026-12-17):
+
+*) firewall - filter rules accept connection-state=new,established,related,invalid,untracked (comma separated, normalized to lowercase) and are applied with iptables -m state --state, so "drop NEW but accept ESTABLISHED,RELATED" style rules work on real traffic; shown as a CONNECTION-STATE column in /ip firewall filter print, in print detail, in export and as a Connection State field in the web Filter Rules form;
+*) dhcp-server - leases added by hand are now static reservations that never expire: /ip dhcp-server lease add without expires= creates a permanent entry (expires=0 also means never), the server always hands that address out even outside the pool, and DHCP renew/release from the client no longer turns it into a dynamic lease or clears it; a lease with an explicit expires=<unix> keeps the old dynamic behaviour; the lease table shows flag S, status static and expires-after never, and the export omits expires= for static reservations;
+
 ## RouterWR 0.14.0 build (2026-12-17)
 
 RouterWR 0.14.0 build

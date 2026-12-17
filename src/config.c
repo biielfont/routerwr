@@ -8,6 +8,7 @@
 #include "util.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -418,13 +419,13 @@ static int has_firewall_backend(char *path, size_t n)
 
 static int run_iptables(const char *path, char *const args[])
 {
-    char *argv[24];
+    char *argv[32];
     char out[512];
     int i, n = 0;
     int ret;
 
     argv[n++] = (char *)path;
-    for (i = 0; args[i] != NULL && n < 22; i++)
+    for (i = 0; args[i] != NULL && n < 30; i++)
         argv[n++] = args[i];
     argv[n] = NULL;
     ret = rw_run(argv, out, sizeof(out));
@@ -553,6 +554,7 @@ void config_apply_firewall(void)
         int nsrc, ndst, src_active, dst_active, trunc = 0;
         int si, di;
         char chain[16];
+        char st_upper[64];
 
         if (r->disabled)
             continue;
@@ -568,6 +570,9 @@ void config_apply_firewall(void)
             rw_log(1, "firewall",
                    "address list has more than %d entries; extra entries ignored",
                    FW_LIST_EXPAND);
+        for (si = 0; r->conn_state[si] && si + 1 < (int)sizeof(st_upper); si++)
+            st_upper[si] = (char)toupper((unsigned char)r->conn_state[si]);
+        st_upper[si] = '\0';
         if (!strcmp(r->chain, "input"))
             rw_strlcpy(chain, "INPUT", sizeof(chain));
         else if (!strcmp(r->chain, "output"))
@@ -576,7 +581,7 @@ void config_apply_firewall(void)
             rw_strlcpy(chain, "FORWARD", sizeof(chain));
         for (si = 0; si < nsrc && !failed; si++) {
             for (di = 0; di < ndst && !failed; di++) {
-                char *args[24];
+                char *args[32];
                 int n = 0;
                 const char *os;
                 args[n++] = "-t";
@@ -590,6 +595,12 @@ void config_apply_firewall(void)
                     (!strcmp(r->proto, "tcp") || !strcmp(r->proto, "udp"))) {
                     args[n++] = "--dport";
                     args[n++] = r->dst_port;
+                }
+                if (st_upper[0]) {
+                    args[n++] = "-m";
+                    args[n++] = "state";
+                    args[n++] = "--state";
+                    args[n++] = st_upper;
                 }
                 os = r->in_if[0] ? config_if_osname(r->in_if) : NULL;
                 if (os && os[0]) { args[n++] = "-i"; args[n++] = (char *)os; }
@@ -877,6 +888,7 @@ void config_export(FILE *out)
         export_kv(out, "dst-port", r->dst_port);
         export_kv(out, "in-interface", r->in_if);
         export_kv(out, "out-interface", r->out_if);
+        export_kv(out, "connection-state", r->conn_state);
         if (r->disabled)
             fprintf(out, " disabled=yes");
         export_comment(out, r->comment);
@@ -936,14 +948,16 @@ void config_export(FILE *out)
     for (i = 0; i < g_cfg.nleases; i++) {
         rw_lease *l = &g_cfg.leases[i];
         char mac[32];
-        if (!l->used || l->expires <= time(NULL))
+        if (!l->used || (l->expires != 0 && l->expires <= time(NULL)))
             continue;
         rw_format_mac(l->mac, mac, sizeof(mac));
         fprintf(out, "/ip dhcp-server lease add address=\"%u.%u.%u.%u\" mac-address=\"%s\"",
                 (l->address >> 24) & 0xff, (l->address >> 16) & 0xff,
                 (l->address >> 8) & 0xff, l->address & 0xff, mac);
         export_kv(out, "hostname", l->hostname);
-        fprintf(out, " expires=%ld\n", (long)l->expires);
+        if (l->expires != 0)
+            fprintf(out, " expires=%ld", (long)l->expires);
+        fprintf(out, "\n");
     }
     for (i = 0; i < g_cfg.ndhcp_clients; i++) {
         rw_dhcp_client *c = &g_cfg.dhcp_clients[i];
