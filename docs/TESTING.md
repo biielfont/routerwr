@@ -1,5 +1,46 @@
 # Registro de pruebas
 
+## 2026-12-17 — Web del laboratorio accesible desde la LAN
+
+**Problema**
+
+- WSL2 está en `networkingMode=mirrored` y la política Hyper-V de entrada
+  (`DefaultInboundAction: Block`) bloquea conexiones desde la LAN a los sockets
+  de WSL; la regla necesita administrador. Además, `localhost` en Windows
+  resolvía a IPv6 y agotaba el tiempo, mientras `127.0.0.1` funcionaba.
+
+**Solución**
+
+- `scripts/qemu-web-live.py`: `--bind` (por defecto `0.0.0.0`) para el
+  `hostfwd`; con `--bind 127.0.0.1` el QEMU queda solo en loopback (necesario
+  para el reenviador) y `ROUTERWR_LAB_PASSWORD` añade
+  `/user set admin password=...` al SETUP.
+- `scripts/web-lan-relay.py` (Windows): escucha en `0.0.0.0:80` y reenvía a
+  `127.0.0.1:18080` (el puerto 18080 está ocupado en Windows por el propio
+  espejo de WSL; el 80 estaba libre). `--stop` lo para con `out/web-lan-relay.pid`.
+
+**Pruebas realizadas**
+
+```bash
+# en WSL
+ROUTERWR_LAB_PASSWORD='<pass>' python3 scripts/qemu-web-live.py --bind 127.0.0.1
+# en Windows (desde routerwr/)
+python scripts\web-lan-relay.py
+```
+
+- `http://192.168.31.187/login`, `http://192.168.30.187/login`,
+  `http://192.168.1.161/login` y `http://127.0.0.1/login` → HTTP 200
+  (5 580 bytes) desde Windows; `/` autenticado → 200; `/api/state` → 200 con
+  `RouterWR-Lab`, versión `0.13.2` y licencia `RW-LAB-0001`.
+- Contraseña incorrecta → redirección a `/login?error=1`; `/api/state` sin
+  sesión → HTTP 401.
+- `admin` tiene contraseña temporal en esta instancia (`RouterWR-Lan-7q4v`);
+  se puede cambiar en System → Users o con `/user set admin password=...`.
+  Si se reinicia con `qemu-web-live.py` sin `ROUTERWR_LAB_PASSWORD`, `admin`
+  vuelve a quedar sin contraseña (la config vive en RAM).
+- QEMU sigue con DHCP `bound` (`10.0.2.15/24`), `software-id`
+  `4722a11205d01502`, licencia válida y `ping 8.8.8.8` → `received=3`.
+
 ## 2026-12-17 — v0.13.2: `check-for-updates` real contra GitHub
 
 **Caso real encontrado**

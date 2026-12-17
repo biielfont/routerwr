@@ -5,6 +5,16 @@
 
 ## Estado
 
+- **Web del laboratorio en la LAN**: WSL está en `networkingMode=mirrored` y
+  la política de entrada Hyper-V bloquea la LAN (requiere admin), así que la
+  exposición se hace con `scripts/web-lan-relay.py` en Windows (`0.0.0.0:80`
+  → `127.0.0.1:18080`) y `qemu-web-live.py --bind 127.0.0.1` con
+  `ROUTERWR_LAB_PASSWORD` para poner contraseña a `admin` (si no se pasa, queda
+  sin contraseña). Probado: `http://192.168.31.187` (y .30/.1) → login 200,
+  `/api/state` 200 autenticado y 401 sin sesión, contraseña incorrecta →
+  `/login?error=1`. El repo `biielfont/routerwr` ya es **público** y
+  `check-for-updates` real en el QEMU en vivo da `status: up to date`
+  (`latest=0.13.2`).
 - **v0.13.2 — `check-for-updates` resolviendo DNS**: `services_dns_write_resolv_conf()`
   (`src/services.c`) escribe `/etc/resolv.conf` desde `/ip dns` (servidores
   estáticos + dinámicos del DHCP, sin duplicados; respeta `ROUTERWR_ROOT` vía
@@ -157,6 +167,9 @@
 
 ```bash
 cd routerwr
+ROUTERWR_LAB_PASSWORD='<pass>' python3 scripts/qemu-web-live.py --bind 127.0.0.1  # QEMU solo loopback, admin con contraseña
+python scripts\web-lan-relay.py      # en Windows: 0.0.0.0:80 -> 127.0.0.1:18080 para verlo en la LAN
+python scripts\web-lan-relay.py --stop
 sh scripts/build.sh          # host + MIPS + initramfs router y cliente
 sh scripts/qemu-run.sh       # consola interactiva
 python3 scripts/qemu-demo.py # 239 PASS, incluye licencia/update firmado, web, TAP, multi-WAN y fallback

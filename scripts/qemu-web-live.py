@@ -125,10 +125,14 @@ def wait_http(port, timeout=60):
     return False
 
 
-def start(web_port, serial_port):
+def start(web_port, serial_port, bind_host="0.0.0.0"):
     stop_existing()
     if not os.path.exists(INITRD):
         raise RuntimeError("missing %s; run scripts/build.sh first" % INITRD)
+    setup = list(SETUP)
+    lab_password = os.environ.get("ROUTERWR_LAB_PASSWORD", "")
+    if lab_password:
+        setup.insert(1, "/user set admin password=" + lab_password)
     try:
         os.remove(LOG)
     except OSError:
@@ -140,7 +144,7 @@ def start(web_port, serial_port):
             "-append", "console=ttyS0 panic=1",
             # Fixed MACs keep the router's software-id (hardware-id) stable
             # across restarts of this lab VM.
-            "-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:%d-:80" % web_port,
+            "-netdev", "user,id=n0,hostfwd=tcp:%s:%d-:80" % (bind_host, web_port),
             "-device", "pcnet,netdev=n0,mac=52:54:00:12:34:01",
             "-netdev", "user,id=n1", "-device", "pcnet,netdev=n1,mac=52:54:00:12:34:02",
             "-serial", "tcp:127.0.0.1:%d,server=on,wait=off" % serial_port,
@@ -157,7 +161,7 @@ def start(web_port, serial_port):
         ser.read_until(rb"Password:", timeout=10)
         ser.send("\r")
         ser.read_until(rb"\[admin@[^\]]+\][^\r\n]*> ", timeout=20)
-        for cmd in SETUP:
+        for cmd in setup:
             out = ser.command(cmd)
             if "failure:" in out:
                 print("setup warning: %s -> %s" % (cmd, out.strip()))
@@ -167,20 +171,25 @@ def start(web_port, serial_port):
         ser.close()
     if not wait_http(web_port, timeout=30):
         raise RuntimeError("web UI did not answer on 127.0.0.1:%d" % web_port)
-    print("READY http://127.0.0.1:%d/login pid=%d" % (web_port, proc.pid))
+    print("READY http://%s:%d/login pid=%d" %
+          ("127.0.0.1" if bind_host.startswith("127.") else "<this-host-ip>",
+           web_port, proc.pid))
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--web-port", type=int, default=18080)
     ap.add_argument("--serial-port", type=int, default=18081)
+    ap.add_argument("--bind", default="0.0.0.0",
+                    help="host address for the web forward (0.0.0.0 = LAN, "
+                         "127.0.0.1 = local only)")
     ap.add_argument("--stop", action="store_true")
     args = ap.parse_args()
     if args.stop:
         stop_existing()
         print("STOPPED")
         return 0
-    start(args.web_port, args.serial_port)
+    start(args.web_port, args.serial_port, args.bind)
     return 0
 
 
