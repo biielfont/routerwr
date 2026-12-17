@@ -1,5 +1,59 @@
 # Registro de pruebas
 
+## 2026-12-17 — v0.13.4: importar licencia desde fichero y claves largas
+
+**Caso real encontrado**
+
+- Al generar licencias para el QEMU de laboratorio (`software-id
+  4722a11205d01502`) con la clave de producción, las claves de más de ~515
+  caracteres se rechazaban: `invalid-signature` (clave 517) o `malformed`
+  (527/531/541/554) mientras la de 510 y la de 506 funcionaban.
+- Causa: en `license_verify_text()` (`src/license.c`) el buffer
+  `char payload[512]` guarda en realidad `"<b64 payload>.<b64 firma>"`, que
+  puede llegar a `RW_LICENSE_MAX - 1` (1023) caracteres; con un titular más
+  largo la copia se truncaba en 511 y se perdía parte de la firma o del
+  payload. `tools/license.py verify` daba las claves por válidas.
+
+**Arreglo**
+
+- `payload[512]` → `payload[RW_LICENSE_MAX]` en `license_verify_text()`.
+- `web/app.js`: en System > License, además de pegar la clave, hay un selector
+  "Load from file..." (`<input type="file" id="license-file" accept=".lic,
+  .txt,.key,.rw1,text/plain">`) que lee el `.lic` en el navegador (FileReader),
+  lo pone en la caja `name=key` y muestra "Loaded <fichero> (<bytes> bytes)";
+  Import sigue enviando `/system license import key=...` por `/api/exec`.
+
+**Pruebas**
+
+```bash
+sh scripts/build.sh            # 0 warnings
+python3 tests/test_host.py     # 124 PASS (4 nuevos: licencia con titular largo)
+node --check web/app.js        # ok
+```
+
+- Host: licencia con titular `Long Holder Name`×4 → clave > 515 caracteres,
+  importa, `status: valid`, `license-id: RW-LONG-0001`, titular impreso; luego
+  se reimporta la corta y sigue válida.
+- QEMU en vivo (0.13.4), `licencias/` generadas con `keys/signing-key.json`
+  (clave de producción) para `4722a11205d01502`:
+  - `01-pro-cualquier-equipo.lic` → valid, pro, `update,multiwan`, `hw=any`, never
+  - `02-pro-este-equipo.lic` → valid, pro, `update,multiwan`, hw correcto
+  - `03-basic-este-equipo.lic` → valid, basic, `update`
+  - `04-pro-sin-update.lic` → valid, pro, `multiwan`
+  - `05-pro-caduca-en-30min.lic` → valid, `expires: 2026-12-17` (caduca 13:45 UTC)
+  - `06-otro-equipo.lic` → rechazada (hardware id)
+  - `07-ya-caducada.lic` → rechazada (expirada)
+- Import por la web: `POST /api/exec` con `/system license import key=<02>` →
+  `ok=True`, `/api/state` `license.status=valid id=RW-LAB-0002 level=pro
+  features=update,multiwan`; `/system license remove` → `status=missing`.
+- `http://192.168.31.187/login` HTTP 200; `app.js` servido contiene
+  `license-file`. La lectura del fichero con FileReader solo se validó con
+  `node --check` y el código servido (sin navegador real conectado en ese
+  momento); el pegado/Import por `/api/exec` sí está probado.
+- Estado final: router SIN licencia (`status: missing`, `license: missing`),
+  DHCP `bound`, web HTTP 200, a la espera de que el usuario la active.
+- `licencias/LEEME.txt` describe cada fichero y las formas de activar.
+
 ## 2026-12-17 — v0.13.3: Tx/Rx bps en la barra de estado
 
 **Causa**

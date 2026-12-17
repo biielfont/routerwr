@@ -1078,7 +1078,11 @@ function renderSystem(tab) {
       roItem("Issued", l.issued) + sep() +
       roItem("Expires", l.expires) +
       (l.error ? sep() + roItem("Error", l.error) : "") + sep() +
-      fItem("License Key", '<textarea name="key" rows="4" spellcheck="false" autocomplete="off" placeholder="Paste a license key (RW1....)" style="width:100%;font-family:monospace"></textarea>'));
+      fItem("License Key", '<textarea name="key" rows="4" spellcheck="false" autocomplete="off" placeholder="Paste a license key (RW1....) or load a license file below" style="width:100%;font-family:monospace"></textarea>' +
+        '<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+        '<label for="license-file" class="btn" style="margin:0;cursor:pointer">Load from file...</label>' +
+        '<input type="file" id="license-file" accept=".lic,.txt,.key,.rw1,text/plain" style="max-width:100%">' +
+        '<span id="license-file-status" class="rovalue"></span></div>'));
     return formPage({
       title: "License", icon: "System", action: "license-import", sectionsHtml: sections,
       status: l.status || "",
@@ -1497,6 +1501,22 @@ function bindContent() {
     };
     if (!si.value) setTimeout(() => { if (document.activeElement !== si) si.focus(); }, 0);
   }
+  const lfFile = c.querySelector("#license-file");
+  if (lfFile) {
+    lfFile.onchange = () => {
+      const f = lfFile.files && lfFile.files[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const ta = c.querySelector('textarea[name="key"]');
+        const st = c.querySelector("#license-file-status");
+        if (ta) ta.value = String(reader.result || "").trim();
+        if (st) st.textContent = "Loaded " + f.name + " (" + f.size + " bytes)";
+      };
+      reader.onerror = () => showToast("Cannot read " + f.name, "error");
+      reader.readAsText(f);
+    };
+  }
   const lf = c.querySelector("#log-filter");
   if (lf) {
     lf.oninput = () => {
@@ -1597,7 +1617,7 @@ async function handleForm(form) {
     cmd = "/system identity set name=" + q(d.name);
   } else if (action === "license-import") {
     const key = String(d.key || "").replace(/\s+/g, "");
-    if (!key) throw new Error("Paste a license key first.");
+    if (!key) throw new Error("Paste a license key or load a license file first.");
     cmd = "/system license import key=" + key;
   } else if (action === "update-check") {
     cmd = "/system package update check-for-updates";

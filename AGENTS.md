@@ -5,6 +5,15 @@
 
 ## Estado
 
+- **v0.13.4 — Licencia desde fichero y claves largas**: `license_verify_text()`
+  usaba `payload[512]` para `"<b64 payload>.<b64 firma>"` (hasta 1023), así que
+  claves > ~515 caracteres fallaban con `invalid-signature`/`malformed`; ahora
+  `payload[RW_LICENSE_MAX]`. Web: System > License añade `Load from file...`
+  (`#license-file`, FileReader → textarea `key` → Import). Probado: host 124
+  PASS, QEMU en vivo con 7 licencias en `licencias/` firmadas con la clave de
+  producción para `4722a11205d01502` (01–05 válidas con sus niveles/features/
+  caducidad, 06 y 07 rechazadas), import por `/api/exec` y remove por web OK.
+  El router se deja **sin licencia** para que la active el usuario.
 - **v0.13.3 — Tx/Rx de la barra de estado**: `web/app.js` no sondeaba
   `/api/state`, así que Tx/Rx bps se quedaba en 0; `pollTraffic()` cada 2 s
   (oculto si `document.hidden`) actualiza tasas y celdas `data-rate-iface` sin

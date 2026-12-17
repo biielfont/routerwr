@@ -400,7 +400,7 @@ locales y de test también aceptan `tests/keys/test-key.json` y
 
 ```text
 /system license print
-/system license import key=RW1....
+/system license import key=RW1....      # CLI; or web: System > License > Load from file... / paste
 /system license remove
 /system package update print
 /system package update check-for-updates

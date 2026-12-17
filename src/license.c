@@ -430,7 +430,10 @@ static void license_reset(rw_license *l, const char *status, const char *error)
 static int license_verify_text(const char *text, rw_license *out)
 {
     char clean[RW_LICENSE_MAX];
-    char payload[512];
+    /* Holds "<b64 payload>.<b64 signature>" until it is split at the dot,
+     * which can be up to RW_LICENSE_MAX - 1 characters (not just the payload),
+     * so a licence with a longer holder name must not be cut here. */
+    char payload[RW_LICENSE_MAX];
     unsigned char sig[512];
     size_t used = 0;
     size_t payload_len = 0, sig_len = 0;

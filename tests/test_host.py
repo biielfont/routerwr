@@ -234,6 +234,22 @@ def main():
         check("license persisted", os.path.exists(lic_file) and
               open(lic_file, encoding="utf-8").read().strip() == valid, lic_file)
 
+        # A long holder name used to push the key past 512 characters and the
+        # C parser truncated "<b64 payload>.<b64 sig>" (payload[512]).
+        long_holder = "Long Holder Name " * 4
+        long_lic = L.make_license(key, "RW-LONG-0001", long_holder.strip(),
+                                  HWID, "pro", "update,multiwan", 1700000000, 0)
+        check("long license key exceeds 515 chars", len(long_lic) > 515,
+              "len=%d" % len(long_lic))
+        out = ok(root, "/system license import key=" + long_lic)
+        check("long license imported", "RW-LONG-0001" in out, out)
+        out = ok(root, "/system license print")
+        check("long license valid", "status: valid" in out and
+              "license-id: RW-LONG-0001" in out and long_holder.strip() in out, out)
+        ok(root, "/system license import key=" + valid)
+        out = ok(root, "/system license print")
+        check("short license re-imported", "license-id: RW-TEST-0001" in out, out)
+
         # /etc/resolv.conf mirrors /ip dns so wget can resolve update hosts
         rc = os.path.join(root, "etc", "resolv.conf")
         if os.path.exists(rc):

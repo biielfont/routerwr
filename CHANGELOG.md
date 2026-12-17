@@ -1,5 +1,17 @@
 # RouterWR Changelog
 
+## RouterWR 0.13.4 build (2026-12-17)
+
+RouterWR 0.13.4 build
+
+Architectures: mipsbe (static), x86_64.
+Workflow run: https://github.com/biielfont/routerwr/actions
+
+What's new in 0.13.4 (2026-12-17):
+
+*) license - the parser copied "<b64 payload>.<b64 signature>" into a 512-byte buffer, so a valid license key longer than about 515 characters (longer holder name, hw id plus features, expiry) was truncated and rejected as invalid-signature or malformed; the buffer now holds the full RW_LICENSE_MAX key and long keys import correctly;
+*) web - System > License can load a license from a .lic file with a "Load from file..." picker in addition to pasting the key (the file content is read locally into the key box, then Import works as before);
+
 ## RouterWR 0.13.3 build (2026-12-17)
 
 RouterWR 0.13.3 build
