@@ -73,7 +73,7 @@ jobs:
         run: |
           rm -f out/routerwr-host out/routerwr-mips out/routerwr-x86_64
           sh scripts/build-arch.sh
-          rm -f out/routerwr-host out/routerwr-mips
+          rm -f out/routerwr-host
           mkdir -p dist
           cp out/routerwr-* dist/
           rm -f dist/routerwr-host

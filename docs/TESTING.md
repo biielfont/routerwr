@@ -2513,6 +2513,16 @@ python3 scripts/qemu-demo.py
     `ipv6_selftest.py` **68/0/1**, `ipv6_phase2_selftest.py` **74/0/1**,
     `qemu-demo.py` **294 PASS / 0 FAIL**;
   - `git status` limpio (antes quedaban `etc/` y `var/` sueltos en el repo).
+- **Fix de release (routerwr-mips ausente):** tras el primer CI en verde se
+  vio que la release v0.24.0 sólo tenía `x86_64`, `arm64`, `armhf`, `i686`,
+  `riscv64`, `powerpc` + `SHA256SUMS`/`.sig`: el paso de release del workflow
+  hacía `rm -f out/routerwr-host out/routerwr-mips` antes de copiar a `dist/`
+  (v0.17.0 sí publicaba `routerwr-mips`, que es el asset que usa el ED500).
+  Se quitó `out/routerwr-mips` de ese `rm`; el release publica ahora los 7
+  binarios. Verificado en el CI: `Release build` construye los 7 (incluido
+  `routerwr-mips` con `mips-linux-gnu-gcc`), `Check release binaries contain
+  no test keys` pasa con los 7 y el job `release` sube los 8 assets
+  (7 binarios + `SHA256SUMS` + `SHA256SUMS.sig`).
 
 ## Próximas pruebas obligatorias
 
