@@ -38,7 +38,7 @@ emulación de usuario (`qemu-user`). El ED500 físico no se toca en esta fase.
 
 ```bash
 sh scripts/build-arch.sh              # x86_64, mips, arm64, armhf, i686, riscv64, powerpc
-python3 tests/arch_selftest.py        # 48 comprobaciones con qemu-user
+python3 tests/arch_selftest.py        # 48 comprobaciones con qemu-user (binarios de test)
 routerwr --service                    # router completo como servicio (root)
 routerwr --service --web-port 8080 --web-bind 127.0.0.1
 sudo sh scripts/install.sh            # /usr/sbin/routerwr + unidad systemd/OpenRC
@@ -617,7 +617,7 @@ Detalle: [docs/PORTING.md](docs/PORTING.md).
 | `scripts/build-arch.sh` | Build estático para todas las arquitecturas disponibles (x86_64, mips, arm64, armhf, i686, riscv64, powerpc). |
 | `scripts/install.sh` | Instala el binario de la arquitectura en ejecución como servicio (systemd/OpenRC). |
 | `scripts/routerwr.service` | Unidad systemd de referencia para `--service`. |
-| `tests/arch_selftest.py` | Ejecuta cada binario multiarquitectura con `qemu-user`. |
+| `tests/arch_selftest.py` | Ejecuta cada binario multiarquitectura con `qemu-user` (48 checks con binarios de test; con binarios release omite read-back de config y update ficticio). |
 | `tests/ipv6_selftest.py` | IPv6 dual-stack real en `unshare -n`: netlink, NDP, `--service`, API web e `ip6tables` si existe. |
 | `tests/ipv6_phase2_selftest.py` | IPv6 fase 2 en `unshare -n`: ping IPv6, RA real (AF_PACKET), DHCPv6 cliente, `check-gateway=ping` IPv6, NAT66 y API web. |
 | `tests/dns_selftest.py` | Registros DNS estáticos reales en `unshare -n` sobre UDP/TCP 53. |

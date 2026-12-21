@@ -81,8 +81,16 @@ jobs:
           cat dist/SHA256SUMS
 
       - name: Multi-architecture smoke test (QEMU user mode)
+        env:
+          RW_NO_INITRAMFS: "1"
+          CROSS: mips-linux-gnu-gcc
         run: |
           sudo apt-get install -y qemu-user
+          # Rebuild out/ with the test signing key so the smoke test can
+          # exercise config persistence (ROUTERWR_ROOT) and the update asset
+          # choice (ROUTERWR_UPDATE_URL), which release binaries intentionally
+          # do not honour. The release binaries are already in dist/.
+          sh scripts/build-arch.sh
           python3 tests/arch_selftest.py
 
       - name: Check release binaries contain no test keys

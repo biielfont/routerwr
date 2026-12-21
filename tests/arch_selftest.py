@@ -144,13 +144,26 @@ def main():
                   rc == 0 and ("board-name: " in res), res)
 
             # Config round trip: set, export, read back from disk.
+            # Only test builds (-DRW_LICENSE_TEST_KEY, e.g. build-arch.sh
+            # without RW_RELEASE) honour ROUTERWR_ROOT; release builds write
+            # /etc/routerwr.conf and ignore the environment override, so the
+            # on-disk read-back is skipped when the sandbox has no config file.
             rc, out = run(prefix, binary, ["--no-login", "--exec",
                                            "/system identity set name=Arch-%s" % name], root)
             rc, out = run(prefix, binary, ["--no-login", "--exec", "/export"], root)
-            saved = open(os.path.join(root, "etc", "routerwr.conf"), encoding="utf-8").read()
-            check("%s config save/export" % name,
-                  rc == 0 and (("# Portable RouterWR configuration" in saved) and
-                               ('name="Arch-%s"' % name) in saved), out[:400])
+            conf = os.path.join(root, "etc", "routerwr.conf")
+            test_build = os.path.exists(conf)
+            if test_build:
+                saved = open(conf, encoding="utf-8").read()
+                check("%s config save/export" % name,
+                      rc == 0 and (("# Portable RouterWR configuration" in saved) and
+                                   ('name="Arch-%s"' % name) in saved), out[:400])
+            else:
+                check("%s export config" % name,
+                      rc == 0 and "# Portable RouterWR configuration" in out,
+                      out[:400])
+                print("SKIP  %s config read-back from disk (release binary "
+                      "ignores ROUTERWR_ROOT; writes /etc/routerwr.conf)" % name)
 
             # Bad command must fail with the usual error and non-zero exit.
             rc, out = run(prefix, binary, ["--no-login", "--exec", "/ip pool add name=x ranges=bad"], root)
@@ -163,22 +176,28 @@ def main():
             check("%s --help lists --service" % name, rc == 0 and "--service" in out, out)
 
             # Update asset selection: fake release with only this arch's asset.
-            srv, st = serve_feed(asset)
-            try:
-                url = "http://127.0.0.1:%d/latest" % st["port"]
-                rc, out = run(prefix, binary, ["--no-login", "--exec",
-                                               "/system package update check-for-updates"],
-                              root, extra={"ROUTERWR_UPDATE_URL": url})
-                rc2, det = run(prefix, binary, ["--no-login", "--exec",
-                                                "/system package update print detail"],
-                               root, extra={"ROUTERWR_UPDATE_URL": url})
-            finally:
-                srv.shutdown()
-                srv.server_close()
-            check("%s update picks %s" % (name, asset),
-                  rc == 0 and rc2 == 0 and "latest-version: 99.0.0" in out and
-                  ("download-url: http://127.0.0.1/download/%s" % asset) in det,
-                  (out[-400:] + "\n" + det[-600:]))
+            # ROUTERWR_UPDATE_URL only exists in test-key builds; a release
+            # binary would query the real GitHub feed, so skip it there.
+            if test_build:
+                srv, st = serve_feed(asset)
+                try:
+                    url = "http://127.0.0.1:%d/latest" % st["port"]
+                    rc, out = run(prefix, binary, ["--no-login", "--exec",
+                                                   "/system package update check-for-updates"],
+                                  root, extra={"ROUTERWR_UPDATE_URL": url})
+                    rc2, det = run(prefix, binary, ["--no-login", "--exec",
+                                                    "/system package update print detail"],
+                                   root, extra={"ROUTERWR_UPDATE_URL": url})
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                check("%s update picks %s" % (name, asset),
+                      rc == 0 and rc2 == 0 and "latest-version: 99.0.0" in out and
+                      ("download-url: http://127.0.0.1/download/%s" % asset) in det,
+                      (out[-400:] + "\n" + det[-600:]))
+            else:
+                print("SKIP  %s update asset selection (needs a test-key build: "
+                      "ROUTERWR_UPDATE_URL is not honoured by release binaries)" % name)
         finally:
             shutil.rmtree(root, ignore_errors=True)
 

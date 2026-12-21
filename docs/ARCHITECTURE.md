@@ -92,7 +92,10 @@ red del host.
 
 El estado vive en memoria (`rw_config`) y se guarda en un fichero de texto
 (`/etc/routerwr.conf`; en el ED500, `/flash/rw/routerwr/routerwr.conf` si
-`/flash/rw` existe). Un mutex recursivo (`g_cfg_mutex`) protege configuración,
+`/flash/rw` existe). Todas las rutas de disco pasan por `rw_path()`
+(`src/board.c`), que antepone `ROUTERWR_ROOT` solo en builds de test y, sin
+sandbox, devuelve siempre rutas absolutas (`/etc/...`, `/var/log/...`,
+`/tmp/...`) aunque el proceso se arranque desde otro directorio. Un mutex recursivo (`g_cfg_mutex`) protege configuración,
 leases y runtime entre la consola y los hilos de servicio. Cada línea es un
 comando de la consola:
 

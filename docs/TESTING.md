@@ -2490,6 +2490,29 @@ python3 scripts/qemu-demo.py
   → `1 127.0.0.1 0% 1 0.3ms reached`, tanto como `nobody` como root.
   (`/ping` y el sondeo `check-gateway` siguen usando sockets ICMP/ICMPv6
   crudos y por tanto requieren root, como en RouterOS/iputils.)
+- **Fix de CI (rutas absolutas y smoke multi-arquitectura):** al ejecutar los
+  binarios *release* (`RW_RELEASE=1`, como hace el CI) fuera de `/`,
+  `rw_path()` devolvía rutas relativas (`etc/routerwr.conf`,
+  `var/log/routerwr.log`, `tmp/...`) porque `rw_root()` está vacío en release
+  (solo los builds de test respetan `ROUTERWR_ROOT`); la configuración, el
+  trial, el log y el estado de updates se escribían en el directorio actual.
+  Ahora `rw_path()` devuelve siempre rutas absolutas cuando no hay sandbox
+  (`/etc/routerwr.conf`, `/var/log/routerwr.log`, ...). Además
+  `tests/arch_selftest.py` detecta si el binario es de test (existe
+  `root/etc/routerwr.conf`) y con binarios release omite con `SKIP` la
+  relectura de config en disco y la elección de asset del update ficticio
+  (`ROUTERWR_UPDATE_URL` no existe en release), y el paso de smoke del
+  workflow recompila `out/` con la clave de test antes de ejecutarlo (los
+  binarios release ya están en `dist/`). Verificado:
+  - `tests/arch_selftest.py` con binarios release y usuario `nobody`
+    (equivalente al runner): **42 PASS, 12 SKIP, 0 FAIL** (6 arqs × 7 checks;
+    sin tocar `/etc`);
+  - `tests/arch_selftest.py` con binarios de test (`sh scripts/build-arch.sh`
+    sin `RW_RELEASE`): **48 PASS, 0 SKIP, 0 FAIL**;
+  - rebuildeado `sh scripts/build.sh`: `test_host.py` **351 PASS**,
+    `ipv6_selftest.py` **68/0/1**, `ipv6_phase2_selftest.py` **74/0/1**,
+    `qemu-demo.py` **294 PASS / 0 FAIL**;
+  - `git status` limpio (antes quedaban `etc/` y `var/` sueltos en el repo).
 
 ## Próximas pruebas obligatorias
 

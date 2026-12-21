@@ -29,9 +29,15 @@ void rw_path(const char *rel, char *out, size_t n)
 
     if (rel == NULL)
         rel = "";
-    if (root[0] == '\0')
-        rw_strlcpy(out, rel, n);
-    else if (rel[0] == '/')
+    if (root[0] == '\0') {
+        /* No sandbox root: resolved paths must be absolute, never relative to
+         * the current directory (the config, log and trial files live at
+         * /etc and /var/log regardless of where the binary was started). */
+        if (rel[0] == '/')
+            rw_strlcpy(out, rel, n);
+        else
+            snprintf(out, n, "/%s", rel);
+    } else if (rel[0] == '/')
         snprintf(out, n, "%s%s", root, rel);
     else
         snprintf(out, n, "%s/%s", root, rel);
