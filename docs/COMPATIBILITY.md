@@ -9,11 +9,13 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 | Área | Comandos | Estado |
 |---|---|---|
 | Consola | navegación, `?`, `help`, historial, login | Funciona |
-| Sistema | `/system identity`, `resource`, `clock`, `routerboard`, `logging` | Funciona |
-| Licencia | `/system license print`, `import key=...|file=...|<posición>`, `remove`, `revoke key=...|file=...|<posición>` | Funciona: clave `RW1.<payload>.<firma>` RSA-2048 SHA-256 ligada al hardware-id, caducidad, niveles `free`/`basic`/`pro` con features aplicadas por el backend (`dhcp-server,dns-server,firewall,nat,bridge,vlan,multiwan`), trial de 24 h sin licencia y bloqueo después; revocación offline con tokens `RW-REV1` (por id o `before`); persiste en `routerwr.lic` |
-| Actualizaciones | `/system package update print`, `check-for-updates`, `install` | Funciona: release de GitHub, asset por arquitectura, verificación SHA-256 contra `SHA256SUMS`, staging y aplicación en el arranque; gratis para todo el mundo (no depende de la licencia); aplica líneas `revoke <id>` y `revoke-before <unix>` del manifiesto firmado |
+| Sistema | `/system identity`, `resource`, `clock`, `routerboard` | Funciona |
+| Logging | `/system logging add/set/remove/enable/disable/print`, `/system logging action ...`, `/log print` | Funciona: reglas `topics` → `action` (con prefijo, `all`/`info`/`warning`/`error`/nombre de topic); acciones `memory`, `disk` y `remote` (syslog UDP RFC 3164, `remote-address=IP[:puerto]`, `syslog-facility=kern/user/daemon/local0..local7`), `print detail`/`where`, `export`/`import` y rotación del fichero a `.old` al pasar de 256 KiB. Sin reglas configuradas escribe en memoria y disco como antes |
+| Licencia | `/system license print`, `import key=...|file=...|<posición>`, `remove` | Funciona: clave `RW1.<payload>.<firma>` RSA-2048 SHA-256 ligada al hardware-id, caducidad, niveles `free`/`basic`/`pro` con features aplicadas por el backend (`dhcp-server,dns-server,firewall,nat,bridge,vlan,multiwan`), trial de 24 h sin licencia y bloqueo después; persiste en `routerwr.lic` |
+| Actualizaciones | `/system package update print`, `check-for-updates`, `install` | Funciona: release de GitHub, asset por arquitectura, verificación SHA-256 contra `SHA256SUMS` firmado, staging y aplicación en el arranque; gratis para todo el mundo (no depende de la licencia) |
 | Sistema | `reboot`, `shutdown`, `reset-configuration` | Funciona como PID 1 |
-| Copias | `/system backup save` | Funciona |
+| Plataforma | `scripts/build-arch.sh`, `--service`, `--web-port`, `--web-bind`, `scripts/install.sh` | Funciona (v0.21.0): estáticos para x86_64, MIPS BE, ARM64, ARMhf, i686, RISC-V y PowerPC; modo servicio en systemd/OpenRC/contenedor/VM y web en puerto y dirección configurables |
+| Copias | `/system backup save/load/remove/print` | Funciona: `routerwr-<name>.conf` junto a la configuración; `load` restaura en caliente (reconcilia direcciones, bridges, VLANs, firewall, rutas y servicios) y guarda el resultado |
 | Config | `export`, `import`, guardado atómico | Funciona |
 | Usuarios | `add`, `set`, `remove`, `enable`, `disable`, `print` | Funciona |
 | Interfaces | `print`, `set`, `enable`, `disable`, `monitor` | Funciona |
@@ -23,10 +25,17 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 | VLAN | `add`, `remove`, `print` | Funciona |
 | IPv4 | `/ip address add/remove/set/print` | Funciona (varias por interfaz) |
 | Rutas | `/ip route add/set/remove/enable/disable/print/export` | Funciona: IPv4 reales en la tabla principal del kernel con `dst-address`, `gateway`, `interface`, `distance` (métrica), `check-gateway=ping`, `blackhole`, `comment` y `disabled`; `print detail`/`print where`, rutas conectadas y dinámicas DHCP, reconciliación sin rutas huérfanas y multi-WAN con failover/retorno automático |
+| IPv6 | `/ipv6 address`, `/ipv6 route`, `/ipv6 neighbor`, `/ipv6 nd`, `/ipv6 dhcp-client`, `/ipv6 firewall filter`, `/ipv6 firewall nat` | Funciona (v0.24.0): dual-stack real; direcciones y rutas IPv6 aplicadas en el kernel por netlink `AF_INET6` y reconciliadas sin estado (quitar/deshabilitar una entrada la retira del kernel), `forwarding` IPv6 activado mientras hay IPv6 configurado, vecinos NDP leídos en vivo (`print`), `check-gateway=ping` IPv6 con sondeo ICMPv6 real y retirada tras 2 fallos (feature `multiwan`), `ping` IPv6 desde CLI y web, `print detail`/`print where`/`export`/`import`/`move` |
+| IPv6 ND / RA (SLAAC) | `/ipv6 nd add/set/remove/enable/disable/print/print detail/export` | Funciona (v0.24.0): Router Advertisements ICMPv6 134 reales por interfaz con `prefix` (PIO `/64`, on-link, autónomo, vidas útil/preferida), `ra-interval`, `ra-lifetime`, `hop-limit`, `mtu`, `managed-address-configuration`, `other-configuration`, `reachable-time`, `retransmit-time`, `ra-preference=low/medium/high`, `comment` y `disabled`; SLLA con la MAC de la interfaz; si `prefix` está vacío anuncia el `/64` delegado por `/ipv6 dhcp-client` en esa interfaz; hilo propio que respeta el intervalo |
+| IPv6 DHCPv6 cliente | `/ipv6 dhcp-client add/set/remove/enable/disable/print/print detail/export` | Funciona (v0.24.0): cliente DHCPv6 real sobre UDP 546/547 con DUID-LL, `request=address`/`prefix`/`address,prefix`, IA_NA e IA_PD, Rapid Commit, Solicit/Advertise/Request/Reply, `prefix-interface`; instala la dirección `/128` y el `/64` del prefijo delegado como direcciones dinámicas del kernel, DNS de la opción 23 y caducidad; deshabilitar o borrar retira las direcciones; estado visible en `print` y en la web |
+| IPv6 firewall | `/ipv6 firewall filter add/set/remove/enable/disable/print/move/export` | Funciona (v0.23.0): `chain=input/forward/output`, `action=accept/drop/reject/…`, `src-address`/`dst-address` IPv6/CIDR, `protocol=tcp/udp/icmpv6`, `dst-port` (tcp/udp), `in-interface`/`out-interface`, `connection-state`, `comment` y `disabled`; aplica con `ip6tables` (binario multi-call `iptables`/`ip6tables`) y degrada con aviso si el host no tiene backend legacy |
+| IPv6 NAT (NAT66) | `/ipv6 firewall nat add/set/remove/enable/disable/print/move/export` | Funciona (v0.24.0): `chain=dstnat/srcnat`, `action=masquerade/src-nat/dst-nat` (dst-nat exige `to-addresses`; `to-ports` no soportado en IPv6), `src-address`/`dst-address` IPv6/CIDR, `protocol`, `dst-port`, `in-interface`/`out-interface`, `to-addresses`, `comment` y `disabled`; aplica en la tabla `nat` de `ip6tables` (dstnat → PREROUTING, srcnat → POSTROUTING) con features `firewall` y `nat`; sin backend legacy o sin tabla `nat` avisa una vez y conserva las reglas guardadas |
 | Firewall | `/ip firewall filter` | Guarda, exporta, filtra con `iptables` (incluye `src-address-list`/`dst-address-list` y `connection-state=new,established,related,invalid,untracked` vía `-m state --state`) y reordena con `move` |
 | Address Lists | `/ip firewall address-list add/set/remove/enable/disable/print` | Funciona; direcciones IPv4/CIDR, comentario, exportación y aplicación real en filtros |
 | NAT | `/ip firewall nat add/set/remove/enable/disable/print/move/export` | Funciona: masquerade, src-nat y dst-nat con port forwarding (`to-ports`), direcciones, address lists, protocolo, puerto e interfaces; backend `iptables` real con módulos NAT del kernel cargados al arrancar |
-| Diagnóstico | `/ping` | Funciona (ICMP real) |
+| Diagnóstico | `/ping` | Funciona: ICMP real (IPv4) e ICMPv6 real cuando la dirección contiene `:` (`::1`, globales); Tools → Ping y `/api/exec` usan la misma detección |
+| Herramientas | `/tool traceroute`, `/tool dns-lookup`, `/tool wol` | Funciona: traceroute UDP+ICMP por saltos, consultas DNS A/AAAA/CNAME/MX/NS/PTR/SRV/TXT/ANY contra los servidores configurados o `server=IP[:puerto]`, y Wake-on-LAN por interfaz/dirección |
+| Scheduler | `/system scheduler add/set/remove/enable/disable/print` | Funciona: intervalo compuesto (`1m30s`, `1d2h`, `w`), `on-event` ejecutado cada segundo por un hilo en segundo plano (log topic `scheduler`, `runs`/`last-run`/`next-run`), `export`/`import` |
 | Pools | `/ip pool add/set/remove/enable/disable/print` | Funciona; el servidor DHCP los usa por nombre |
 | DHCP servidor | `/ip dhcp-server add/set/remove/enable/disable/print` | Funciona (UDP 67/68 real); `address-pool` y `pool` aceptados |
 | Redes DHCP | `/ip dhcp-server network add/set/remove/enable/disable/print` | Funciona; gateway, DNS múltiple, dominio y NTP por subred |
@@ -34,10 +43,10 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 | Salida | `print detail`, `print where clave=valor`, `print where clave~texto` | Funciona en menús con tabla; una condición por consulta |
 | DHCP cliente | `/ip dhcp-client add/set/remove/enable/disable/print` | Funciona; aplica IP, ruta y DNS |
 | DNS | `/ip dns set/print`, `/ip dns cache print` | Funciona UDP/TCP 53, reenvío y caché |
-| DNS estático | `/ip dns static add/set/remove/enable/disable/print` | Funciona en UDP/TCP; tipos A/ANY y wildcard `*.` simple |
+| DNS estático | `/ip dns static add/set/remove/enable/disable/print` | Funciona en UDP/TCP; tipos A, AAAA, CNAME, NS, MX y TXT, ANY devuelve todo, wildcard `*.` simple y NODATA si el nombre existe sin ese tipo (v0.22.0) |
 | NTP | `/system ntp client set/print`, `/system clock` | Funciona (SNTP UDP 123 real, fija el reloj) |
 | ARP | `/ip arp print` | Funciona (tabla del kernel, solo lectura) |
-| Gestión web | login, menú, tablas, formularios y terminal en TCP 80 | Funciona; **copia visual exacta de WebFig 7.17** y solo con funciones reales (shell, sidebar reducida a Search/Interfaces/Bridge/IP/System/Log/Tools, login real, Quick Set 900 px, tablas `.wndw`/`.table`, formularios y panel derecho). Backend real en Interfaces (Interface/Ethernet/VLAN), Bridge (Bridge/Ports), Addresses, Route List (Comment, Dst. Address, Gateway, Distance, Check Gateway, Interface; alta con Blackhole), IP Pool, ARP, DHCP Server (DHCP/Networks/Leases), DHCP Client, DNS (Settings/Static/Cache), Firewall (Filter   Rules/NAT/Address Lists), Users, Log, Tools → Ping, System (Export, Identity, License, NTP Client, Password, Resources, Update) y Terminal. Sin menús ni pestañas vacías |
+| Gestión web | login, menú, tablas, formularios y terminal en TCP 80 | Funciona; **copia visual exacta de WebFig 7.17** y solo con funciones reales (shell, sidebar reducida a Search/Interfaces/Bridge/IP/System/Log/Tools, login real, Quick Set 900 px, tablas `.wndw`/`.table`, formularios y panel derecho). Backend real en Interfaces (Interface/Ethernet/VLAN), Bridge (Bridge/Ports), Addresses, Route List (Comment, Dst. Address, Gateway, Distance, Check Gateway, Interface; alta con Blackhole), IPv6 (Addresses/Routes/Neighbors/Firewall), IP Pool, ARP, DHCP Server (DHCP/Networks/Leases), DHCP Client, DNS (Settings/Static/Cache), Firewall (Filter Rules/NAT/Address Lists), Users, Log, Tools → Ping, System (Backup, Export, Identity, License, Logging, NTP Client, Password, Resources, Scheduler, SNMP, Update, Users) y Terminal. Sin menús ni pestañas vacías |
 | API HTTP | `/api/state`, `/api/exec`, `/api/export` | Funciona con sesión por cookie; `/api/exec` devuelve `output`; estado completo sin secretos |
 
 ## Parcial o limitado
@@ -60,14 +69,22 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
   `in-interface` y `out-interface`, más `to-addresses`/`to-ports`. No hay
   `redirect`, `netmap`, `to-addresses` con rango, flags TCP ni helpers de
   conntrack (FTP/SIP/PPTP).
-- **Rutas**: IPv4, tabla principal y `check-gateway=ping` únicamente. No hay
-  IPv6, tablas de enrutamiento alternativas, VRF, policy routing/marcas, rutas
+- **Rutas**: IPv4 en la tabla principal con `check-gateway=ping`. No hay
+  tablas de enrutamiento alternativas, VRF, policy routing/marcas, rutas
   recursivas, ECMP explícito ni routing dinámico (OSPF/BGP/RIP). El failover
   multi-WAN se basa en `distance` + `check-gateway=ping`; el monitor sondea
   cada 500 ms con timeout de 600 ms y retira la ruta tras 2 fallos
   consecutivos. Las rutas `blackhole` no aceptan gateway, interfaz ni
   `check-gateway=ping`. El fallback `-netdev socket` no se usa para la prueba
   multi-WAN (requiere dos TAP reales).
+- **IPv6**: direcciones estáticas, rutas estáticas (incluida `::/0`) y
+  firewall IPv6; no hay DHCPv6, SLAAC/RA configurables (`/ipv6 nd`), neighbor
+  discovery editable, NAT66/masquerade IPv6 ni `check-gateway` IPv6. El
+  firewall IPv6 usa `ip6tables` legacy (el mismo binario multi-call que
+  `iptables`); si el kernel/host no lo ofrece se avisa una vez y las reglas
+  quedan guardadas sin aplicar. La tabla de vecinos NDP es de solo lectura y
+  `ping` de la CLI sigue siendo IPv4 (ICMPv6 funciona con `ping6`/`ping -6`
+  del sistema).
 - **Bridge**: bridge software de Linux. No hay offload al switch, STP
   configurable, VLAN filtering ni `hw=yes`.
 - **Login**: consola y web propia. Sin SSH, Telnet ni HTTPS. La API HTTP es
@@ -101,8 +118,8 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
   `Content-Security-Policy`, `Referrer-Policy: no-referrer`,
   `Permissions-Policy` y `X-Content-Type-Options: nosniff`; los POST con
   `Origin`/`Referer` de otro origen se rechazan con 403.
-- **DNS**: reenvío, caché y registros estáticos A (y wildcard `*.` simple),
-  sin otros tipos de registro, DoH/DoT ni DNSSEC. `allow-remote-requests` se
+- **DNS**: reenvío, caché y registros estáticos A, AAAA, CNAME, NS, MX y TXT
+  (y wildcard `*.` simple), sin DoH/DoT ni DNSSEC. `allow-remote-requests` se
   guarda, pero el socket escucha siempre; el filtro de origen queda pendiente.
 - **NTP**: solo cliente unicast (SNTP), sin servidor NTP, modo broadcast ni
   autenticación. La sincronización se prueba contra BusyBox `ntpd` en QEMU.
@@ -118,13 +135,17 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
   muestra las funciones que RouterWR ya tiene implementadas y en uso.
 - API binaria o REST completa.
 - Winbox.
-- IPv6.
+- `/ipv6 dhcp-server` (DHCPv6 stateful/stateless), NPTv6 y RDNSS/DNSSL en los
+  Router Advertisements (el cliente DHCPv6, los RA/SLAAC con `/ipv6 nd`, el
+  NAT66 y `check-gateway=ping` IPv6 existen desde v0.24.0).
 - NAT avanzado (`redirect`, `netmap`, helpers de conntrack FTP/SIP) y mangle.
 - Cortafuegos con `connection-mark`, raw, queues y cadenas propias.
 - VPN (WireGuard, IPsec, L2TP, PPTP, OpenVPN).
 - Routing dinámico (OSPF, BGP, RIP).
 - Wireless y hotspot.
-- SNMP, servidor NTP, scheduler, paquetes y actualizaciones.
+- Servidor NTP (solo existe el cliente NTP) y paquetes propios con dependencias.
+  SNMP existe solo como agente v2c de solo lectura con MIB-II básica (sin v3,
+  traps ni escritura).
 - Scripting de RouterOS y modo seguro.
 - Licencias, packages y RouterBOOT.
 
@@ -136,7 +157,8 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 3. **v0.4 — Servicios**: pools, DNS estático y cliente NTP completados y
    probados en QEMU.
 4. **v0.5 — Persistencia y gestión**: logging a fichero, backups, scheduler,
-   leases persistentes con disco, HTTPS, más menús y permisos por comando.
+   leases persistentes con disco, HTTPS, más menús y permisos por comando
+   (logging configurable, backup/restore y scheduler reales en v0.19.0).
 5. **v0.6 — ED500**: perfil probado en placa, almacenamiento persistente,
    LEDs, reset, switch y WAN; firewall propio por netlink.
 6. **v1.0 — Router completo**: IPv6, VPN, routing dinámico, colas y

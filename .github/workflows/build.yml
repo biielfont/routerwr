@@ -24,12 +24,21 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cpio gzip python3 \
-            gcc-mips-linux-gnu libc6-dev-mips-cross
+            gcc-mips-linux-gnu libc6-dev-mips-cross \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
+            gcc-i686-linux-gnu libc6-dev-i386-cross \
+            gcc-riscv64-linux-gnu libc6-dev-riscv64-cross \
+            gcc-powerpc-linux-gnu libc6-dev-powerpc-cross
 
       - name: Toolchain info
         run: |
           cc --version | head -1
           mips-linux-gnu-gcc --version | head -1
+          for c in aarch64-linux-gnu-gcc arm-linux-gnueabihf-gcc \
+                   i686-linux-gnu-gcc riscv64-linux-gnu-gcc powerpc-linux-gnu-gcc; do
+            if command -v "$c" >/dev/null 2>&1; then "$c" --version | head -1; fi
+          done
           make --version | head -1
           python3 --version
           which mips-linux-gnu-gcc
@@ -62,24 +71,32 @@ jobs:
           RW_NO_INITRAMFS: "1"
           CROSS: mips-linux-gnu-gcc
         run: |
+          rm -f out/routerwr-host out/routerwr-mips out/routerwr-x86_64
+          sh scripts/build-arch.sh
           rm -f out/routerwr-host out/routerwr-mips
-          sh scripts/build.sh
           mkdir -p dist
-          cp out/routerwr-mips dist/routerwr-mips
-          cp out/routerwr-host dist/routerwr-x86_64
-          (cd dist && sha256sum routerwr-mips routerwr-x86_64 > SHA256SUMS)
+          cp out/routerwr-* dist/
+          rm -f dist/routerwr-host
+          (cd dist && sha256sum routerwr-* > SHA256SUMS)
           cat dist/SHA256SUMS
+
+      - name: Multi-architecture smoke test (QEMU user mode)
+        run: |
+          sudo apt-get install -y qemu-user
+          python3 tests/arch_selftest.py
 
       - name: Check release binaries contain no test keys
         run: |
-          if grep -a -q "RW_TEST_KEY_ENABLED" dist/routerwr-mips dist/routerwr-x86_64; then
-            echo "::error::test signing key marker found in a release binary"
-            exit 1
-          fi
-          if strings dist/routerwr-mips dist/routerwr-x86_64 | grep -q "test-1"; then
-            echo "::error::test key identifier found in a release binary"
-            exit 1
-          fi
+          for b in dist/routerwr-*; do
+            if grep -a -q "RW_TEST_KEY_ENABLED" "$b"; then
+              echo "::error::test signing key marker found in $b"
+              exit 1
+            fi
+            if strings "$b" | grep -q "test-1"; then
+              echo "::error::test key identifier found in $b"
+              exit 1
+            fi
+          done
 
       - name: Sign release manifest
         env:

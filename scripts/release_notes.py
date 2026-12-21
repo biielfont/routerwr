@@ -38,7 +38,8 @@ def main():
 
     print("RouterWR %s build" % version)
     print()
-    print("Architectures: mipsbe (static), x86_64.")
+    print("Architectures: mipsbe, x86_64, arm64, armhf, i686, riscv64, "
+          "powerpc (all static).")
     print("Workflow run: %s" % run_url)
     print()
     print("What's new in %s (%s):" % (version, date))

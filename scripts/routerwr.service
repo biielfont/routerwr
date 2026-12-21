@@ -1,0 +1,23 @@
+[Unit]
+Description=RouterWR router
+Documentation=https://github.com/biielfont/routerwr
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/routerwr --service
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+# Netlink addresses/routes, iptables and sysctls need root. On a normal Linux
+# host keep the service in its own network namespace if you do not want
+# RouterWR to manage the host interfaces:
+#   NetworkNamespacePath=/run/netns/routerwr
+# (create the namespace first: ip netns add routerwr)
+NoNewPrivileges=no
+RuntimeDirectory=routerwr
+StateDirectory=routerwr
+
+[Install]
+WantedBy=multi-user.target

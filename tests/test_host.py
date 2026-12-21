@@ -12,7 +12,9 @@ import json
 import os
 import re
 import shutil
+import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
@@ -81,6 +83,68 @@ def fail(root, cmd, **kw):
     rc, out = run(root, cmd, **kw)
     check("host command fails: %s" % cmd.split(" key=")[0], rc != 0 and "failure:" in out, out)
     return out
+
+
+def fake_dns_server():
+    """Minimal UDP DNS responder for /tool dns-lookup tests."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    stop = {"v": False}
+
+    def enc(name):
+        out = b""
+        for lbl in name.strip(".").split("."):
+            if lbl:
+                out += bytes([len(lbl)]) + lbl.encode()
+        return out + b"\x00"
+
+    def handle():
+        s.settimeout(0.2)
+        while not stop["v"]:
+            try:
+                data, addr = s.recvfrom(512)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(data) < 12:
+                continue
+            i = 12
+            labels = []
+            while i < len(data) and data[i] != 0:
+                ln = data[i]
+                labels.append(data[i + 1:i + 1 + ln].decode("latin1"))
+                i += 1 + ln
+            qname = ".".join(labels)
+            i += 1
+            qtype, _qclass = struct.unpack(">HH", data[i:i + 4])
+            question = data[12:i + 4]
+            tid = data[:2]
+            try:
+                if qname == "nope.example":
+                    resp = tid + b"\x81\x83" + struct.pack(">HHHH", 1, 0, 0, 0) + question
+                else:
+                    answers = []
+                    if qtype == 1:
+                        answers = [(1, socket.inet_aton("1.2.3.4"))]
+                    elif qtype == 15:
+                        answers = [(15, struct.pack(">H", 10) + enc("mail.test.example"))]
+                    elif qtype == 16:
+                        txt = b"v=spf1 -all"
+                        answers = [(16, bytes([len(txt)]) + txt)]
+                    elif qtype == 28:
+                        answers = [(28, socket.inet_pton(socket.AF_INET6, "2001:db8::1"))]
+                    body = b""
+                    for t, rd in answers:
+                        body += b"\xc0\x0c" + struct.pack(">HHIH", t, 1, 300, len(rd)) + rd
+                    resp = tid + b"\x81\x80" + struct.pack(">HHHH", 1, len(answers), 0, 0) + question + body
+                s.sendto(resp, addr)
+            except OSError:
+                break
+
+    threading.Thread(target=handle, daemon=True).start()
+    return s, port, stop
 
 
 def license_value(key, **kw):
@@ -250,6 +314,26 @@ def main():
         ok(root, "/system license import key=" + valid)
         out = ok(root, "/system license print")
         check("short license re-imported", "license-id: RW-TEST-0001" in out, out)
+
+        # A license key pasted straight into the terminal (no command) is
+        # imported directly; quotes and stray whitespace are tolerated.
+        direct = L.make_license(key, "RW-PASTE-0001", "Pasted Key", HWID, "basic",
+                                None, 1700000000, 0)
+        out = ok(root, direct)
+        check("pasted license key imported without command",
+              "imported license: id=RW-PASTE-0001" in out and "level=basic" in out, out)
+        out = ok(root, "/system license print")
+        check("pasted key persisted",
+              "license-id: RW-PASTE-0001" in out and "status: valid" in out, out)
+        wrapped = '"' + direct[:30] + "\n " + direct[30:] + '"'
+        out = ok(root, wrapped)
+        check("pasted key with quotes and whitespace imported",
+              "imported license: id=RW-PASTE-0001" in out, out)
+        out = fail(root, wrapped[:20] + "AAAA" + wrapped[24:])
+        check("pasted tampered key rejected", "failure:" in out, out)
+        out = fail(root, "RW1.bad.key")
+        check("pasted malformed key rejected", "failure:" in out, out)
+        ok(root, "/system license import key=" + valid)
 
         # /etc/resolv.conf mirrors /ip dns so wget can resolve update hosts
         rc = os.path.join(root, "etc", "resolv.conf")
@@ -609,6 +693,292 @@ def main():
         check("export header uses RouterWR branding",
               "# Portable RouterWR configuration" in out and "RouterOS" not in out,
               out[:300])
+
+        # --- /tool: traceroute, dns-lookup, wol ----------------------------
+        srv, dns_port, dns_stop = fake_dns_server()
+        try:
+            out = ok(root, "/tool dns-lookup name=test.example type=A "
+                           "server=127.0.0.1:%d" % dns_port)
+            check("tool dns-lookup A record",
+                  "test.example" in out and "A" in out and "1.2.3.4" in out, out)
+            out = ok(root, "/tool dns-lookup name=test.example type=AAAA "
+                           "server=127.0.0.1:%d" % dns_port)
+            check("tool dns-lookup AAAA record", "2001:db8::1" in out, out)
+            out = ok(root, "/tool dns-lookup name=test.example type=MX "
+                           "server=127.0.0.1:%d" % dns_port)
+            check("tool dns-lookup MX record",
+                  "MX" in out and "10 mail.test.example" in out, out)
+            out = ok(root, "/tool dns-lookup name=test.example type=TXT "
+                           "server=127.0.0.1:%d" % dns_port)
+            check("tool dns-lookup TXT record", "v=spf1 -all" in out, out)
+            out = fail(root, "/tool dns-lookup name=nope.example type=A "
+                             "server=127.0.0.1:%d" % dns_port)
+            check("tool dns-lookup NXDOMAIN reported", "NXDOMAIN" in out, out)
+            out = fail(root, "/tool dns-lookup name=test.example type=BOGUS "
+                             "server=127.0.0.1:%d" % dns_port)
+            check("tool dns-lookup rejects unknown type",
+                  "unknown record type" in out, out)
+            out = fail(root, "/tool dns-lookup name=test.example type=A "
+                             "server=127.0.0.1:1")
+            check("tool dns-lookup reports unreachable server",
+                  "no response from DNS server" in out, out)
+        finally:
+            dns_stop["v"] = True
+            srv.close()
+
+        out = ok(root, "/tool traceroute address=127.0.0.1 hop-limit=2 "
+                       "count=1 timeout=300")
+        check("tool traceroute reaches loopback",
+              "traceroute to 127.0.0.1" in out and "127.0.0.1" in out and
+              "reached" in out, out)
+        out = fail(root, "/tool traceroute address=not-a-host.invalid count=1")
+        check("tool traceroute rejects bad host", "invalid address" in out, out)
+        out = fail(root, "/tool wol mac=zz:00:00:00:00:00")
+        check("tool wol rejects bad mac", "bad mac" in out, out)
+        out = ok(root, "/tool wol mac=aa:bb:cc:dd:ee:ff address=127.0.0.1")
+        check("tool wol sends magic packet",
+              "magic packet sent to aa:bb:cc:dd:ee:ff" in out, out)
+        out = fail(root, "/tool wol mac=aa:bb:cc:dd:ee:ff interface=nosuchif0")
+        check("tool wol rejects unknown interface",
+              "interface nosuchif0 not found" in out, out)
+
+        # --- logging rules and actions -------------------------------------
+        out = ok(root, "/system logging print")
+        check("default logging rules",
+              "info,warning,error" in out and "memory" in out and "disk" in out, out)
+        out = ok(root, "/system logging action print")
+        check("default logging actions",
+              all(x in out for x in ("memory", "disk", "remote")), out)
+        out = ok(root, "/system logging action add name=remote target=remote "
+                       "remote-address=127.0.0.1:5514 syslog-facility=local3")
+        out = ok(root, "/system logging action print")
+        check("logging remote action stored",
+              "127.0.0.1:5514" in out and "local3" in out, out)
+        out = fail(root, "/system logging action add name=bad target=bogus")
+        check("logging action rejects bad target", "target must be" in out, out)
+        out = fail(root, "/system logging action add name=bad2 target=remote "
+                         "remote-address=not-an-ip")
+        check("logging action rejects bad remote address",
+              "bad remote-address" in out, out)
+        out = fail(root, "/system logging action add name=bad3 target=remote")
+        check("enabled remote action needs address",
+              "remote-address is required" in out, out)
+        out = ok(root, "/system logging add topics=dhcp,error action=remote prefix=DHCP:")
+        out = ok(root, "/system logging print")
+        check("logging rule added",
+              "dhcp,error" in out and "remote" in out and "DHCP:" in out, out)
+        out = fail(root, "/system logging add topics=dhcp action=nosuch")
+        check("logging rule rejects unknown action",
+              "no such logging action" in out, out)
+        out = fail(root, "/system logging action remove 2")
+        check("logging action in use cannot be removed",
+              "is used by a rule" in out, out)
+        out = ok(root, "/system logging disable 2")
+        out = ok(root, "/system logging print detail")
+        check("logging rule disabled detail",
+              'action="remote"' in out and "disabled=yes" in out and
+              'prefix="DHCP:"' in out, out)
+        out = ok(root, "/export")
+        check("logging configuration exported",
+              '/system logging action add name="remote" target="remote" '
+              'remote-address="127.0.0.1:5514" syslog-facility="local3"' in out and
+              '/system logging add topics="dhcp,error" action="remote" '
+              'prefix="DHCP:" disabled=yes' in out, out)
+        out = ok(root, "/system logging action print")
+        check("logging action persists in new process",
+              "127.0.0.1:5514" in out and "local3" in out, out)
+        out = ok(root, "/system logging add topics=all action=memory prefix=ALL:")
+        out = ok(root, "/system logging print")
+        check("logging rule with topics=all", "ALL:" in out, out)
+
+        # Real UDP syslog delivery to a local listener.
+        us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        us.bind(("127.0.0.1", 0))
+        us.settimeout(3)
+        uport = us.getsockname()[1]
+        try:
+            ok(root, "/system logging action add name=rwsys target=remote "
+                     "remote-address=127.0.0.1:%d syslog-facility=local0" % uport)
+            ok(root, "/system logging add topics=backup action=rwsys prefix=SYS:")
+            ok(root, "/system backup save name=syslogtest")
+            try:
+                pkt, _ = us.recvfrom(2048)
+                pkt = pkt.decode("utf-8", "replace")
+                check("remote syslog UDP packet delivered",
+                      pkt.startswith("<134>") and "backup: SYS:saved backup syslogtest" in pkt,
+                      pkt)
+            except socket.timeout:
+                check("remote syslog UDP packet delivered", False, "timeout")
+        finally:
+            us.close()
+        out = ok(root, "/system logging print detail")
+        m = re.search(r"^(\d+)\s+.*prefix=\"SYS:\"", out, re.M)
+        if m:
+            ok(root, "/system logging remove %s" % m.group(1))
+        out = ok(root, "/system logging action print detail")
+        m = re.search(r"^(\d+)\s+.*name=\"rwsys\"", out, re.M)
+        if m:
+            ok(root, "/system logging action remove %s" % m.group(1))
+        ok(root, "/system backup remove name=syslogtest")
+        out = ok(root, "/export")
+        check("temporary syslog test config cleaned up",
+              'name="rwsys"' not in out and 'prefix="SYS:"' not in out, out)
+
+        # --- backup / restore ----------------------------------------------
+        out = ok(root, "/system identity set name=BeforeBackup")
+        out = ok(root, "/system backup save name=snap1")
+        check("backup save confirms path",
+              "backup saved to" in out and "routerwr-snap1.conf" in out, out)
+        logpath = os.path.join(root, "var", "log", "routerwr.log")
+        check("log file receives events",
+              os.path.exists(logpath) and
+              "backup saved backup snap1" in open(logpath).read(), logpath)
+        out = ok(root, "/system backup print")
+        check("backup list shows saved backup",
+              "snap1" in out and "CREATION-TIME" in out and "SIZE" in out, out)
+        out = ok(root, "/system identity set name=AfterBackup")
+        out = ok(root, "/system backup load name=snap1")
+        check("backup load confirms",
+              "restored backup snap1" in out and "backup snap1 restored" in out, out)
+        out = ok(root, "/system identity print")
+        check("backup restore reverts identity", "name: BeforeBackup" in out, out)
+        out = ok(root, "/system logging action print")
+        check("backup restore reverts logging config",
+              "127.0.0.1:5514" in out, out)
+        out = fail(root, "/system backup load name=nosuch")
+        check("backup load missing rejected", "no such backup: nosuch" in out, out)
+        out = fail(root, "/system backup save name=../evil")
+        check("backup name validated", "bad backup name" in out, out)
+        out = ok(root, "/system backup remove snap1")
+        out = ok(root, "/system backup print")
+        check("backup removed from list", "snap1" not in out, out)
+        out = ok(root, "/export")
+        check("logging rule topics=all exported",
+              '/system logging add topics="all" action="memory" prefix="ALL:"' in out, out)
+
+        # --- scheduler ------------------------------------------------------
+        out = ok(root, '/system scheduler add name=test1 interval=1m30s '
+                       'on-event="/system identity print" comment=nightly')
+        out = ok(root, "/system scheduler print")
+        check("scheduler task added",
+              "test1" in out and "1m30s" in out and "/system identity print" in out, out)
+        out = ok(root, "/system scheduler print detail")
+        check("scheduler detail fields",
+              'interval=1m30s' in out and 'on-event="/system identity print"' in out and
+              "runs=0" in out and 'comment="nightly"' in out, out)
+        out = fail(root, "/system scheduler add name=bad interval=xyz on-event=\"print\"")
+        check("scheduler rejects bad interval", "bad interval: xyz" in out, out)
+        out = fail(root, '/system scheduler add name=bad interval=1h')
+        check("scheduler requires on-event", "on-event is required" in out, out)
+        out = fail(root, '/system scheduler add name=bad interval=1h on-event="print" disabled=maybe')
+        check("scheduler rejects bad disabled value", "bad value for argument disabled" in out, out)
+        out = ok(root, "/export")
+        check("scheduler task exported",
+              '/system scheduler add name="test1" interval="1m30s" '
+              'on-event="/system identity print" comment="nightly"' in out, out)
+        out = ok(root, "/system scheduler disable 0")
+        out = ok(root, "/system scheduler print detail")
+        check("scheduler disable works",
+              "disabled=yes" in out and 'name="test1"' in out, out)
+        out = ok(root, "/system scheduler enable 0")
+        out = ok(root, '/system scheduler set 0 interval=2h on-event="/system identity print"')
+        out = ok(root, "/system scheduler print")
+        check("scheduler task persists updated interval",
+              "test1" in out and "2h" in out, out)
+        out = ok(root, '/system scheduler add name=extra interval=1h on-event="print"')
+        out = ok(root, "/system scheduler print")
+        check("second scheduler task listed", "extra" in out and "test1" in out, out)
+        out = ok(root, "/system scheduler remove 1")
+        out = ok(root, "/system scheduler print")
+        check("scheduler remove works", "extra" not in out and "test1" in out, out)
+
+        # --- SNMP agent configuration --------------------------------------
+        out = ok(root, "/snmp print")
+        check("snmp defaults",
+              all(x in out for x in ("enabled: no", "port: 161", "community: public")), out)
+        out = ok(root, '/snmp set enabled=yes port=1161 community=monitor '
+                       'contact="ops@example.com" location="Lab rack 1"')
+        out = ok(root, "/snmp print")
+        check("snmp settings applied",
+              all(x in out for x in ("enabled: yes", "port: 1161", "community: monitor",
+                                     "contact: ops@example.com", "location: Lab rack 1")), out)
+        out = fail(root, "/snmp set port=70000")
+        check("snmp rejects bad port", "bad value for argument port" in out, out)
+        out = fail(root, "/snmp set community=")
+        check("snmp rejects empty community", "bad community" in out, out)
+        out = fail(root, "/snmp set enabled=maybe")
+        check("snmp rejects bad enabled", "bad value for argument enabled" in out, out)
+        out = ok(root, "/snmp print")
+        check("snmp unchanged after rejects",
+              "port: 1161" in out and "community: monitor" in out and
+              "enabled: yes" in out, out)
+        out = ok(root, "/export")
+        check("snmp configuration exported",
+              '/snmp set enabled=yes port=1161 community="monitor" '
+              'contact="ops@example.com" location="Lab rack 1"' in out, out)
+        out = ok(root, "/snmp print")
+        check("snmp settings persist in new process", "port: 1161" in out, out)
+
+        # --- netwatch -------------------------------------------------------
+        out = ok(root, '/tool netwatch add host=10.0.2.2 interval=1m30s '
+                       'up-script="/system identity print" '
+                       'down-script="/system logging action add name=down target=memory" '
+                       'comment=gateway')
+        out = ok(root, "/tool netwatch print")
+        check("netwatch entry added",
+              "10.0.2.2" in out and "unknown" in out and "1m30s" in out, out)
+        out = ok(root, "/tool netwatch print detail")
+        check("netwatch detail fields",
+              'host="10.0.2.2"' in out and "interval=1m30s" in out and
+              "status=unknown" in out and 'up-script="/system identity print"' in out and
+              'down-script="/system logging action add name=down target=memory"' in out and
+              "checks=0" in out and 'comment="gateway"' in out, out)
+        out = fail(root, "/tool netwatch add host=bad_host!")
+        check("netwatch rejects bad host", "host is required" in out, out)
+        out = fail(root, "/tool netwatch add host=10.0.2.3 interval=xyz")
+        check("netwatch rejects bad interval", "bad interval: xyz" in out, out)
+        out = fail(root, "/tool netwatch add host=10.0.2.3 interval=2d")
+        check("netwatch rejects out of range interval",
+              "interval is out of range" in out, out)
+        out = ok(root, "/tool netwatch add host=10.0.2.3 interval=1m")
+        out = ok(root, "/tool netwatch print")
+        check("second netwatch entry listed", "10.0.2.2" in out and "10.0.2.3" in out, out)
+        out = ok(root, '/tool netwatch set 1 interval=45s '
+                       'up-script="/system identity set name=NetUp"')
+        out = ok(root, "/tool netwatch print detail")
+        check("netwatch set updates fields",
+              'host="10.0.2.3"' in out and "interval=45s" in out and
+              'up-script="/system identity set name=NetUp"' in out, out)
+        out = ok(root, "/export")
+        check("netwatch configuration exported",
+              '/tool netwatch add host="10.0.2.2" interval="1m30s" '
+              'up-script="/system identity print" '
+              'down-script="/system logging action add name=down target=memory"' in out and
+              '/tool netwatch add host="10.0.2.3" interval="45s" '
+              'up-script="/system identity set name=NetUp"' in out, out)
+        out = ok(root, "/tool netwatch disable 0")
+        out = ok(root, "/tool netwatch print detail")
+        check("netwatch disable works",
+              "disabled=yes" in out and 'host="10.0.2.2"' in out, out)
+        out = ok(root, "/tool netwatch enable 0")
+        out = ok(root, "/tool netwatch add host=10.0.2.2 interval=2m")
+        out = ok(root, "/tool netwatch print")
+        check("netwatch add same host updates entry",
+              out.count("10.0.2.2") == 1 and "2m" in out, out)
+        out = fail(root, "/tool netwatch set 9 interval=1m")
+        check("netwatch set rejects bad index", "no such netwatch entry 9" in out, out)
+        out = ok(root, "/tool netwatch remove 1")
+        out = ok(root, "/tool netwatch print")
+        check("netwatch remove works", "10.0.2.3" not in out and "10.0.2.2" in out, out)
+        out = ok(root, "/tool netwatch remove 0")
+        out = ok(root, "/tool netwatch print")
+        check("netwatch empty after remove", "10.0.2.2" not in out, out)
+
+        # Reset SNMP to defaults: it then disappears from /export.
+        out = ok(root, "/snmp set enabled=no port=161 community=public contact= location=")
+        out = ok(root, "/export")
+        check("snmp reset to defaults not exported",
+              "/snmp set" not in out and "/tool netwatch add" not in out, out)
 
         print("\nHost license/update tests: %d PASS" % PASSES)
         return 0

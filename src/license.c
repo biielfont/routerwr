@@ -934,7 +934,7 @@ void license_enforce(void)
     static int prev_mask = -1;
     int locked, fw, nat, mw, mask;
 
-    if (getpid() != 1)
+    if (getpid() != 1 && !rw_service_mode)
         return;
     locked = license_locked();
     fw = license_has_feature("firewall");
@@ -942,6 +942,8 @@ void license_enforce(void)
     mw = license_has_feature("multiwan");
     mask = (locked ? 1 : 0) | (fw ? 2 : 0) | (nat ? 4 : 0) | (mw ? 8 : 0);
     net_ip_forward_set(locked ? 0 : 1);
+    if (locked)
+        net_ipv6_forward_set(0);
     if (mask != prev_mask) {
         int prev_locked = prev_mask < 0 ? 0 : (prev_mask & 1);
         int prev_fw = prev_mask < 0 ? 1 : ((prev_mask & 2) != 0);
@@ -949,8 +951,12 @@ void license_enforce(void)
         int prev_mw = prev_mask < 0 ? 1 : ((prev_mask & 8) != 0);
 
         if (prev_mask < 0 || fw != prev_fw || nat != prev_nat ||
-            (locked ? 1 : 0) != prev_locked)
+            (locked ? 1 : 0) != prev_locked) {
             config_apply_firewall();
+            config_apply_ipv6_firewall();
+        }
+        if (prev_mask < 0 || (locked ? 1 : 0) != prev_locked)
+            config_apply_ipv6();
         if (prev_mask >= 0 && mw != prev_mw)
             config_apply_routes();
         prev_mask = mask;

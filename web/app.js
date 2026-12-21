@@ -2,11 +2,28 @@
 
 let S = null;
 let toastTimer = null;
-let termLog = [];
-let termHistory = [];
-let termHistPos = 0;
+let vtState = {
+  lines: [[]],
+  row: 0,
+  col: 0,
+  fg: 0,
+  bold: false,
+  esc: 0,
+  buf: "",
+  opened: false,
+  opening: false,
+  closed: false,
+  queue: Promise.resolve(),
+  pending: ""
+};
 let pingResult = null;
 let pingForm = { address: "10.0.2.2", count: "4" };
+let toolResults = { traceroute: null, dns: null, wol: null };
+let toolForm = {
+  traceroute: { address: "", hops: "30", count: "3" },
+  dns: { name: "", type: "A", server: "" },
+  wol: { mac: "", iface: "", address: "255.255.255.255" }
+};
 let logFilter = "";
 let prevIfaceBytes = {};
 let prevIfaceTime = 0;
@@ -15,6 +32,7 @@ let trafficTimer = null;
 let addMode = null;
 let exportText = null;
 let exportLoading = false;
+let licenseKey = "";
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -157,8 +175,9 @@ async function api(path, opts) {
   return data;
 }
 
-async function execRaw(cmd) {
+async function execRaw(cmd, wantState) {
   const body = new URLSearchParams({ cmd: cmd });
+  if (wantState) body.set("state", "1");
   const result = await api("/api/exec", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -172,10 +191,23 @@ async function execRaw(cmd) {
   return result;
 }
 
+function applyState(st) {
+  S = st;
+  const ifaces = S.interfaces || [];
+  updateIfaceRates(ifaces);
+  const id = $("#identity");
+  if (id) id.textContent = S.identity || "RouterWR";
+  updateTraffic(ifaces);
+  render();
+}
+
+/* One round-trip per action: the router runs the command and returns the
+ * fresh state in the same JSON response. */
 async function exec(cmd) {
   if (!cmd) return;
-  await execRaw(cmd);
-  await load();
+  const res = await execRaw(cmd, true);
+  if (res && res.state) applyState(res.state);
+  else await load();
 }
 
 /* --------------------------------------------------------------- menu */
@@ -193,21 +225,33 @@ const MENU = [
     { label: "Pool", route: "pools" },
     { label: "Routes", route: "routes/list" },
     { label: "IPv6 Addresses", route: "ipv6/addresses" },
-    { label: "IPv6 Routes", route: "ipv6/routes" }
+    { label: "IPv6 Routes", route: "ipv6/routes" },
+    { label: "IPv6 Neighbors", route: "ipv6/neighbors" },
+    { label: "IPv6 ND", route: "ipv6/nd" },
+    { label: "IPv6 DHCP Client", route: "ipv6/dhcp-client" },
+    { label: "IPv6 Firewall", route: "ipv6/firewall/filter" }
   ]},
   { label: "System", icon: "System", children: [
+    { label: "Backup", route: "system/backup" },
     { label: "Export", route: "system/export" },
     { label: "Identity", route: "system/identity" },
     { label: "License", route: "system/license" },
+    { label: "Logging", route: "system/logging" },
     { label: "NTP Client", route: "system/ntp" },
     { label: "Password", route: "system/password" },
     { label: "Resources", route: "system/resources" },
+    { label: "Scheduler", route: "system/scheduler" },
+    { label: "SNMP", route: "system/snmp" },
     { label: "Update", route: "system/update" },
     { label: "Users", route: "users" }
   ]},
   { label: "Log", icon: "Log", route: "logs" },
   { label: "Tools", icon: "Tools", children: [
-    { label: "Ping", route: "ping" }
+    { label: "Ping", route: "ping" },
+    { label: "Traceroute", route: "traceroute" },
+    { label: "DNS Lookup", route: "dns-lookup" },
+    { label: "Wake-on-LAN", route: "wol" },
+    { label: "Netwatch", route: "netwatch" }
   ]}
 ];
 
@@ -246,8 +290,13 @@ const ALIASES = {
   "System:Password": "system/password", "System:NTP_Client": "system/ntp",
   "System:Resources": "system/resources", "System:Users": "users", "Log": "logs",
   "System:License": "system/license", "System:Update": "system/update",
-  "System:Package_Update": "system/update",
-  "Tools:Ping": "ping", "nat": "firewall/nat", "routes/all": "routes/list"
+  "System:Package_Update": "system/update", "System:Logging": "system/logging",
+  "System:Logging.Actions": "system/logging-actions", "System:Backup": "system/backup",
+  "System:Scheduler": "system/scheduler", "System:SNMP": "system/snmp",
+  "Tools:Ping": "ping", "Tools:Traceroute": "traceroute", "Tools:DNS_Lookup": "dns-lookup",
+  "Tools:DNS Lookup": "dns-lookup", "Tools:Wake-on-LAN": "wol", "Tools:WOL": "wol",
+  "Tools:Netwatch": "netwatch",
+  "nat": "firewall/nat", "routes/all": "routes/list"
 };
 
 function routeInfo() {
@@ -272,7 +321,14 @@ function currentMenuRoute(info) {
   if (p === "bridges") return "bridges/bridge";
   if (p === "addresses") return "addresses";
   if (p === "routes") return "routes/list";
-  if (p === "ipv6") return "ipv6/addresses";
+  if (p === "ipv6") {
+    if (t === "routes") return "ipv6/routes";
+    if (t === "neighbors") return "ipv6/neighbors";
+    if (t === "nd") return "ipv6/nd";
+    if (t === "dhcp-client") return "ipv6/dhcp-client";
+    if (String(t).indexOf("firewall") === 0) return "ipv6/firewall/filter";
+    return "ipv6/addresses";
+  }
   if (p === "pools") return "pools";
   if (p === "arp") return "arp";
   if (p === "dns") return "dns/settings";
@@ -280,7 +336,14 @@ function currentMenuRoute(info) {
   if (p === "dhcp-client") return "dhcp-client/list";
   if (p === "firewall") return "firewall/filter";
   if (p === "ping") return "ping";
-  if (p === "system") return "system/" + (t || "identity");
+  if (p === "traceroute") return "traceroute";
+  if (p === "dns-lookup") return "dns-lookup";
+  if (p === "wol") return "wol";
+  if (p === "netwatch") return "netwatch";
+  if (p === "system") {
+    if (t === "logging-actions") return "system/logging";
+    return "system/" + (t || "identity");
+  }
   if (p === "users") return "users";
   if (p === "logs") return "logs";
   return "";
@@ -416,7 +479,12 @@ const COL_WIDTHS = {
   "In. Interface": 90, "Out. Interface": 90, "In. Interface List": 100, "Out. Interface List": 100,
   "Bytes": 80, "Packets": 80, "To Addresses": 120, "Group": 80, "Allowed Address": 120,
   "Last Logged In": 120, "Time": 100, "Buffer": 80, "Topics": 100, "Message": 400,
-  "Menu": 100, "Description": 300, "Priority": 60, "Path Cost": 70, "Horizon": 60
+  "Menu": 100, "Description": 300, "Priority": 60, "Path Cost": 70, "Horizon": 60,
+  "Interval": 80, "Next Run": 130, "Last Run": 130, "Runs": 50, "On Event": 240,
+  "Remote Address": 130, "Syslog Facility": 100, "Prefix": 90, "Creation Time": 140,
+  "Topics": 170, "Action": 90,
+  "Host": 120, "State": 70, "Since": 80, "Up": 45, "Down": 45, "Checks": 55,
+  "Last Check": 130, "Up Script": 200, "Down Script": 200
 };
 
 function th(label, opts) {
@@ -733,27 +801,136 @@ function renderIpv6Addresses() {
   const addrs = S.ipv6Addrs || [];
   const rows = addrs.map((a, n) => rowHtml([
     esc(a.address), esc(a.iface), a.slaac ? "yes" : "no"
-  ], { index: a.i !== undefined ? a.i : n, disabled: !!a.disabled, comment: a.comment || "" })).join("");
+  ], {
+    index: a.i !== undefined ? a.i : n, disabled: !!a.disabled, comment: a.comment || "",
+    flags: a.disabled ? "X" : "A", flagsTitle: a.disabled ? "disabled" : "active"
+  })).join("");
   return tableWindow({
     page: "ipv6", title: "IPv6 Address List", icon: "IP",
     tabs: [{ id: "addresses", label: "Addresses" }], activeTab: "addresses",
     headers: ["Select", "Status", "Comment", "Address", "Interface", "SLAAC", ""],
-    rowsHtml: rows, base: "/ipv6 address", newOptions: [{ key: "address", label: "Address" }],
+    rowsHtml: rows, base: "/ipv6 address", newOptions: [{ key: "ipv6-address", label: "Address" }],
     status: addrs.length + " items", empty: "No entries to show"
   });
 }
 
 function renderIpv6Routes() {
   const routes = S.ipv6Routes || [];
-  const rows = routes.map((r, n) => rowHtml([
-    esc(r.dst), esc(r.gateway || ""), esc(r.distance), esc(r.iface || "")
-  ], { index: r.i !== undefined ? r.i : n, disabled: !!r.disabled, comment: r.comment || "" })).join("");
+  const rows = routes.map((r, n) => {
+    let flag = "", flagTitle = "";
+    if (r.disabled) { flag = "X"; flagTitle = "disabled"; }
+    else if (r.dynamic) { flag = "D"; flagTitle = "dynamic"; }
+    else if (r.active) { flag = "A"; flagTitle = "active"; }
+    else { flag = "I"; flagTitle = (r.checkGateway === "ping" && r.reachable === false) ? "gateway unreachable" : "inactive"; }
+    return rowHtml([
+      esc(r.dst), esc(r.gateway || ""), esc(r.distance), esc(r.checkGateway === "ping" ? "ping" : ""), esc(r.iface || "")
+    ], {
+      index: r.i !== undefined ? r.i : n, disabled: !!r.disabled, comment: r.comment || "",
+      flags: flag, flagsTitle: flagTitle
+    });
+  }).join("");
   return tableWindow({
     page: "ipv6", title: "IPv6 Route List", icon: "IP",
     tabs: [{ id: "routes", label: "Routes" }], activeTab: "routes",
-    headers: ["Select", "Status", "Comment", "Dst. Address", "Gateway", "Distance", "Interface", ""],
-    rowsHtml: rows, base: "/ipv6 route", newOptions: [{ key: "route", label: "Route" }],
+    headers: ["Select", "Status", "Comment", "Dst. Address", "Gateway", "Distance", "Check Gateway", "Interface", ""],
+    rowsHtml: rows, base: "/ipv6 route", newOptions: [{ key: "ipv6-route", label: "Route" }],
     status: routes.length + " items", empty: "No entries to show"
+  });
+}
+
+function renderIpv6Nd() {
+  const list = S.ipv6Nd || [];
+  const rows = list.map((d, n) => rowHtml([
+    esc(d.iface), esc(d.prefix || "(dhcp-pd)"), esc(d.raInterval), esc(d.raLifetime),
+    esc(d.hopLimit), esc(d.mtu || ""), d.managed ? "yes" : "no", d.other ? "yes" : "no",
+    esc(d.preference), esc(d.sent)
+  ], {
+    index: d.i !== undefined ? d.i : n, disabled: !!d.disabled, comment: d.comment || "",
+    flags: d.disabled ? "X" : (d.sent > 0 ? "A" : "I"),
+    flagsTitle: d.disabled ? "disabled" : (d.sent > 0 ? "sending router advertisements" : "waiting")
+  })).join("");
+  return tableWindow({
+    page: "ipv6", title: "IPv6 ND", icon: "IP",
+    tabs: [{ id: "nd", label: "ND" }], activeTab: "nd",
+    headers: ["Select", "Status", "Comment", "Interface", "Prefix", "RA Interval", "RA Lifetime", "Hop Limit", "MTU", "Managed", "Other", "Preference", "Sent", ""],
+    rowsHtml: rows, base: "/ipv6 nd", newOptions: [{ key: "ipv6-nd", label: "ND" }],
+    status: list.length + " items", empty: "No entries to show"
+  });
+}
+
+function renderIpv6DhcpClient() {
+  const list = S.ipv6DhcpClients || [];
+  const rows = list.map((c, n) => rowHtml([
+    esc(c.interface), esc(c.request || ""), esc(c.prefixIface || ""), esc(c.status || ""),
+    esc(c.address || ""), esc(c.prefix || ""), c.expires ? (c.expires + "s") : ""
+  ], {
+    index: c.i !== undefined ? c.i : n, disabled: !!c.disabled, comment: c.comment || "",
+    flags: c.disabled ? "X" : (c.status === "bound" ? "" : "I"),
+    flagsTitle: c.disabled ? "disabled" : (c.status || "")
+  })).join("");
+  return tableWindow({
+    page: "ipv6", title: "IPv6 DHCP Client", icon: "IP",
+    tabs: [{ id: "dhcp-client", label: "DHCP Client" }], activeTab: "dhcp-client",
+    headers: ["Select", "Status", "Comment", "Interface", "Request", "Prefix Interface", "Status", "Address", "Prefix", "Expires", ""],
+    rowsHtml: rows, base: "/ipv6 dhcp-client", newOptions: [{ key: "ipv6-dhcp-client", label: "DHCP Client" }],
+    status: list.length + " items", empty: "No entries to show"
+  });
+}
+
+function renderIpv6Neighbors() {
+  const neigh = S.ipv6Neighbors || [];
+  const rows = neigh.map((n, k) => rowHtml([
+    esc(n.address), esc(n.mac || ""), esc(n.state || ""), esc(n.iface || "")
+  ], { index: n.i !== undefined ? n.i : k, noComment: true })).join("");
+  return tableWindow({
+    page: "ipv6", title: "IPv6 Neighbor List", icon: "IP",
+    tabs: [{ id: "neighbors", label: "Neighbors" }], activeTab: "neighbors",
+    headers: ["Select", "Status", "Address", "MAC Address", "State", "Interface", ""],
+    rowsHtml: rows, base: "/ipv6 neighbor", status: neigh.length + " items", empty: "No entries to show"
+  });
+}
+
+function renderIpv6Firewall(tab) {
+  const filter = S.ipv6Filters || [];
+  const nat = S.ipv6Nats || [];
+  const tabs = [
+    { id: "firewall/filter", label: "Filter Rules" },
+    { id: "firewall/nat", label: "NAT" }
+  ];
+  const activeTab = tab === "firewall/nat" ? "firewall/nat" : "firewall/filter";
+  let headers, rowsHtml, base, newOptions, status;
+  if (activeTab === "firewall/nat") {
+    headers = ["Select", "Status", "Record order", "Chain", "Action", "Src. Address", "Dst. Address", "Protocol", "Dst. Port", "In. Interface", "Out. Interface", "To Addresses", "Comment", ""];
+    rowsHtml = nat.map((r, n) => rowHtml([
+      esc(r.chain), esc(r.action), esc(r.src || ""), esc(r.dst || ""), esc(r.proto || ""),
+      esc(r.dstPort || ""), esc(r.inIf || ""), esc(r.outIf || ""), esc(r.toAddr || ""), esc(r.comment || "")
+    ], {
+      index: r.i !== undefined ? r.i : n, disabled: !!r.disabled, noComment: true, order: n,
+      flags: r.disabled ? "X" : "", flagsTitle: r.disabled ? "disabled" : ""
+    })).join("");
+    base = "/ipv6 firewall nat";
+    newOptions = [{ key: "ipv6-nat", label: "NAT Rule" }];
+    status = nat.length + " items";
+  } else {
+    headers = ["Select", "Status", "Record order", "Chain", "Action", "Src. Address", "Dst. Address", "Protocol", "Dst. Port", "In. Interface", "Out. Interface", "Connection State", "Comment", ""];
+    rowsHtml = filter.map((f, n) => rowHtml([
+      esc(f.chain), esc(f.action), esc(f.src || ""), esc(f.dst || ""), esc(f.proto || ""),
+      esc(f.dstPort || ""), esc(f.inIf || ""), esc(f.outIf || ""), esc(f.connState || ""), esc(f.comment || "")
+    ], {
+      index: f.i !== undefined ? f.i : n, disabled: !!f.disabled, noComment: true, order: n,
+      flags: f.disabled ? "X" : "", flagsTitle: f.disabled ? "disabled" : ""
+    })).join("");
+    base = "/ipv6 firewall filter";
+    newOptions = [{ key: "ipv6-filter", label: "Filter Rule" }];
+    status = filter.length + " items";
+  }
+  return tableWindow({
+    page: "ipv6", title: "IPv6 Firewall", icon: "IP",
+    tabs: tabs, activeTab: activeTab,
+    headers: headers, rowsHtml: rowsHtml, base: base,
+    newOptions: newOptions,
+    actions: { enable: true, disable: true, remove: true, move: true },
+    status: status, empty: "No entries to show"
   });
 }
 
@@ -796,7 +973,7 @@ function renderDns(tab) {
   const activeTab = tab || "settings";
   if (activeTab === "static") {
     const rows = (S.dnsStatic || []).map((r, n) => rowHtml([
-      esc(r.name), "A", esc(r.address), esc(r.ttl)
+      esc(r.name), esc(r.type || "A"), esc(r.address), esc(r.ttl)
     ], {
       index: r.i !== undefined ? r.i : n, disabled: !!r.disabled, order: n,
       flags: r.disabled ? "X" : "", flagsTitle: r.disabled ? "disabled" : "",
@@ -1006,6 +1183,117 @@ function renderLogs() {
   });
 }
 
+function renderLogging(tab) {
+  const lg = S.logging || {};
+  const rules = lg.rules || [];
+  const actions = lg.actions || [];
+  const tabs = [{ id: "logging", label: "Rules" }, { id: "logging-actions", label: "Actions" }];
+  const activeTab = tab === "logging-actions" ? "logging-actions" : "logging";
+  let headers, rowsHtml, base, newOptions, status;
+  const acts = { enable: true, disable: true, remove: true };
+  if (activeTab === "logging") {
+    headers = ["Select", "Status", "Comment", "Topics", "Action", "Prefix", ""];
+    rowsHtml = rules.map((r, n) => rowHtml([
+      esc(r.topics), esc(r.action), esc(r.prefix || "")
+    ], {
+      index: r.i !== undefined ? r.i : n, disabled: !!r.disabled,
+      flags: r.disabled ? "X" : "", flagsTitle: r.disabled ? "disabled" : "",
+      comment: r.comment || ""
+    })).join("");
+    base = "/system logging";
+    newOptions = [{ key: "log-rule", label: "Logging Rule" }];
+    status = rules.length + " items" + (lg.fileSize !== undefined ? " · log file " + fmtBytes(lg.fileSize) + " / " + fmtBytes(lg.fileMax) : "");
+  } else {
+    headers = ["Select", "Status", "Comment", "Name", "Target", "Remote Address", "Syslog Facility", ""];
+    rowsHtml = actions.map((a, n) => rowHtml([
+      esc(a.name), esc(a.target), esc(a.remoteAddress || ""), esc(a.facility || "")
+    ], {
+      index: a.i !== undefined ? a.i : n, disabled: !!a.disabled,
+      flags: a.disabled ? "X" : "", flagsTitle: a.disabled ? "disabled" : "",
+      comment: a.comment || ""
+    })).join("");
+    base = "/system logging action";
+    newOptions = [{ key: "log-action", label: "Logging Action" }];
+    status = actions.length + " items";
+  }
+  return tableWindow({
+    page: "system", title: "Logging", icon: "Log", tabs: tabs, activeTab: activeTab,
+    headers: headers, rowsHtml: rowsHtml, base: base, newOptions: newOptions,
+    actions: acts, status: status, empty: "No entries to show"
+  });
+}
+
+function renderScheduler() {
+  const list = S.scheduler || [];
+  const rowsHtml = list.map((s, n) => rowHtml([
+    esc(s.name), esc(s.intervalText || s.interval), esc(s.nextIn >= 0 ? fmtDuration(s.nextIn) : "-"),
+    esc(s.lastRun || "-"), esc(s.runs || 0), esc(s.onEvent || "")
+  ], {
+    index: s.i !== undefined ? s.i : n, disabled: !!s.disabled,
+    flags: s.disabled ? "X" : "", flagsTitle: s.disabled ? "disabled" : "",
+    comment: s.comment || ""
+  })).join("");
+  return tableWindow({
+    page: "system", title: "Scheduler", icon: "System", tabs: [], activeTab: "",
+    headers: ["Select", "Status", "Comment", "Name", "Interval", "Next Run", "Last Run", "Runs", "On Event", ""],
+    rowsHtml: rowsHtml, base: "/system scheduler", newOptions: [{ key: "scheduler", label: "Scheduled Task" }],
+    actions: { enable: true, disable: true, remove: true },
+    status: list.length + " items", empty: "No entries to show"
+  });
+}
+
+function renderBackup() {
+  const list = S.backups || [];
+  const rowsHtml = list.map((b, n) => rowHtml([
+    esc(b.name), esc(fmtBytes(b.size)), esc(b.created || ""),
+    '<button type="button" class="btn" data-cmd="/system backup load name=' + esc(b.name) + '">Restore</button>'
+  ], {
+    index: n, noComment: true
+  })).join("");
+  return tableWindow({
+    page: "system", title: "Backup", icon: "System", tabs: [], activeTab: "",
+    headers: ["Select", "Status", "Name", "Size", "Creation Time", ""],
+    rowsHtml: rowsHtml, base: "/system backup", newOptions: [{ key: "backup", label: "Backup" }],
+    actions: { remove: true }, status: list.length + " items", empty: "No entries to show"
+  });
+}
+
+function renderNetwatch() {
+  const list = S.netwatch || [];
+  const rowsHtml = list.map((w, n) => rowHtml([
+    esc(w.host), esc(w.status || "unknown"), esc(w.since || "-"),
+    esc(w.intervalText || w.interval), esc(w.lastCheck || "-"),
+    esc(w.checks || 0), esc(w.up || 0), esc(w.down || 0),
+    esc(w.upScript || ""), esc(w.downScript || "")
+  ], {
+    index: w.i !== undefined ? w.i : n, disabled: !!w.disabled,
+    flags: w.disabled ? "X" : w.status === "up" ? "U" : w.status === "down" ? "D" : "",
+    flagsTitle: w.disabled ? "disabled" : w.status === "up" ? "up" : w.status === "down" ? "down" : "",
+    comment: w.comment || ""
+  })).join("");
+  return tableWindow({
+    page: "netwatch", title: "Netwatch", icon: "Tools", tabs: [], activeTab: "",
+    headers: ["Select", "Status", "Comment", "Host", "State", "Since", "Interval", "Last Check", "Checks", "Up", "Down", "Up Script", "Down Script", ""],
+    rowsHtml: rowsHtml, base: "/tool netwatch", newOptions: [{ key: "netwatch", label: "Netwatch Entry" }],
+    actions: { enable: true, disable: true, remove: true },
+    status: list.length + " items", empty: "No entries to show"
+  });
+}
+
+function renderSnmp() {
+  const snmp = S.snmp || {};
+  const sections = accBody(
+    fItem("Enabled", '<div class="check"><input class="switch" type="checkbox" id="snmp-enabled" name="enabled"' + (snmp.enabled ? " checked" : "") + '><label for="snmp-enabled">Enabled</label></div>') +
+    fItem("Port", '<input type="number" name="port" min="1" max="65535" value="' + esc(snmp.port || 161) + '">') + sep() +
+    fItem("Community", '<input type="text" name="community" value="' + esc(snmp.community || "public") + '" placeholder="public">') + sep() +
+    fItem("Contact", '<input type="text" name="contact" value="' + esc(snmp.contact || "") + '" placeholder="admin@example.com">') + sep() +
+    fItem("Location", '<input type="text" name="location" value="' + esc(snmp.location || "") + '" placeholder="Server room">') + sep() +
+    roItem("Agent", "SNMPv2c read-only · UDP " + (snmp.port || 161)));
+  return formPage({
+    title: "SNMP", icon: "System", action: "snmp-set", sectionsHtml: sections, ok: "Apply"
+  });
+}
+
 function renderPing() {
   const sections =
     acc("General",
@@ -1022,8 +1310,67 @@ function renderPing() {
   });
 }
 
+function toolOutput(result, hint) {
+  return acc("Output",
+    '<div class="f-item"><label><span>Result</span></label><div class="f-row"><fieldset class="f-col">' +
+    (result ? '<pre class="ping-output' + (result.ok ? "" : " term-err") + '">' + esc(result.output || "(no output)") + "</pre>" :
+      '<span class="rovalue">' + esc(hint) + "</span>") +
+    "</fieldset></div></div>");
+}
+
+function renderTraceroute() {
+  const f = toolForm.traceroute;
+  const res = toolResults.traceroute;
+  const sections =
+    acc("General",
+      fItem("Address", '<input type="text" name="address" value="' + esc(f.address) + '" placeholder="1.1.1.1 or example.com" required>') + sep() +
+      fItem("Hop Limit", '<input type="number" name="hops" min="1" max="64" value="' + esc(f.hops) + '">') + sep() +
+      fItem("Probes per Hop", '<input type="number" name="count" min="1" max="10" value="' + esc(f.count) + '">')) +
+    toolOutput(res, "Press Start to trace the network path to a host.");
+  return formPage({
+    title: "Traceroute", icon: "Tools", action: "traceroute-run", sectionsHtml: sections, ok: "Start",
+    status: res ? (res.ok ? "finished" : "failed") : ""
+  });
+}
+
+function renderDnsLookup() {
+  const f = toolForm.dns;
+  const res = toolResults.dns;
+  const types = ["A", "AAAA", "CNAME", "MX", "NS", "PTR", "SRV", "TXT"];
+  const sections =
+    acc("General",
+      fItem("Name", '<input type="text" name="name" value="' + esc(f.name) + '" placeholder="example.com" required>') + sep() +
+      fItem("Type", '<select name="type">' + types.map((t) =>
+        '<option value="' + t + '"' + (t === f.type ? " selected" : "") + ">" + t + "</option>").join("") + "</select>") + sep() +
+      fItem("Server", '<input type="text" name="server" value="' + esc(f.server) + '" placeholder="configured DNS servers">')) +
+    toolOutput(res, "Press Start to resolve a DNS name from the router.");
+  return formPage({
+    title: "DNS Lookup", icon: "Tools", action: "dns-lookup-run", sectionsHtml: sections, ok: "Start",
+    status: res ? (res.ok ? "finished" : "failed") : ""
+  });
+}
+
+function renderWol() {
+  const f = toolForm.wol;
+  const res = toolResults.wol;
+  const sections =
+    acc("General",
+      fItem("MAC Address", '<input type="text" name="mac" value="' + esc(f.mac) + '" placeholder="AA:BB:CC:DD:EE:FF" required>') + sep() +
+      fItem("Interface", '<input type="text" name="iface" value="' + esc(f.iface) + '" placeholder="any (e.g. ether1 / bridge1)">') + sep() +
+      fItem("Broadcast Address", '<input type="text" name="address" value="' + esc(f.address) + '" placeholder="255.255.255.255">')) +
+    toolOutput(res, "Press Start to send a Wake-on-LAN magic packet.");
+  return formPage({
+    title: "Wake-on-LAN", icon: "Tools", action: "wol-run", sectionsHtml: sections, ok: "Start",
+    status: res ? (res.ok ? "sent" : "failed") : ""
+  });
+}
+
 function renderSystem(tab) {
   const activeTab = tab || "identity";
+  if (activeTab === "logging" || activeTab === "logging-actions") return renderLogging(activeTab);
+  if (activeTab === "scheduler") return renderScheduler();
+  if (activeTab === "backup") return renderBackup();
+  if (activeTab === "snmp") return renderSnmp();
   if (activeTab === "password") {
     const sections = accBody(
       roItem("User", S.user || "admin") + sep() +
@@ -1090,10 +1437,9 @@ function renderSystem(tab) {
       roItem("Issued", l.issued) + sep() +
       roItem("Expires", l.expires) +
       (l.error ? sep() + roItem("Error", l.error) : "") + sep() +
-      fItem("License Key", '<textarea name="key" rows="4" spellcheck="false" autocomplete="off" placeholder="Paste a license key (RW1....) or load a license file below" style="width:100%;font-family:monospace"></textarea>' +
-        '<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
-        '<label for="license-file" class="btn" style="margin:0;cursor:pointer">Load from file...</label>' +
-        '<input type="file" id="license-file" accept=".lic,.txt,.key,.rw1,text/plain" style="max-width:100%">' +
+      fItem("License File", '<div class="d-flex gap-inner-sm flex-wrap align-items-center">' +
+        '<label for="license-file" class="btn btn-icon-txt" style="cursor:pointer"><span class="icon icon-xs icon-File_12x12"></span><span>Load from file...</span></label>' +
+        '<input type="file" id="license-file" class="d-none" accept=".lic,.txt,.key,.rw1,text/plain">' +
         '<span id="license-file-status" class="rovalue"></span></div>'));
     return formPage({
       title: "License", icon: "System", action: "license-import", sectionsHtml: sections,
@@ -1145,40 +1491,188 @@ function renderSystem(tab) {
   });
 }
 
-function renderTerminal() {
-  const prompt = "[admin@" + ((S && S.identity) || "RouterWR") + "]";
-  const entries = termLog.map((e) =>
-    '<div class="term-entry"><div class="term-cmd">' + esc(e.prompt) + " &gt; " + esc(e.cmd) + "</div>" +
-    (e.output ? '<pre class="term-out' + (e.ok ? "" : " term-err") + '">' + esc(e.output) + "</pre>" : "") +
-    "</div>").join("");
-  return '<div class="terminal" id="terminal-panel" tabindex="0">' +
-    '<div class="terminal-output" id="term-output">' + entries + "</div>" +
-    '<form data-action="terminal" class="terminal-line">' +
-    '<span class="terminal-prompt">' + esc(prompt) + " &gt;</span>" +
-    '<input name="cmd" id="term-input" autocomplete="off" spellcheck="false" autofocus required>' +
-    "</form></div>";
+function vtReset() {
+  vtState.lines = [[]];
+  vtState.row = 0;
+  vtState.col = 0;
+  vtState.fg = 0;
+  vtState.bold = false;
+  vtState.esc = 0;
+  vtState.buf = "";
+  vtState.closed = false;
 }
 
-async function runTerminal(cmd) {
-  cmd = String(cmd || "").trim();
-  if (!cmd) return;
-  const prompt = "[admin@" + ((S && S.identity) || "RouterWR") + "]";
-  termHistory.push(cmd);
-  termHistPos = termHistory.length;
-  let res;
+function vtApplySgr(params) {
+  const parts = params ? params.split(";") : ["0"];
+  for (let i = 0; i < parts.length; i++) {
+    const n = parseInt(parts[i] || "0", 10);
+    if (n === 0) { vtState.fg = 0; vtState.bold = false; }
+    else if (n === 1) { vtState.bold = true; }
+    else if (n === 22) { vtState.bold = false; }
+    else if ((n >= 30 && n <= 37) || (n >= 90 && n <= 97)) { vtState.fg = n; }
+    else if (n === 39) { vtState.fg = 0; }
+  }
+}
+
+function vtFeed(str) {
+  if (!str) return;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    const code = ch.charCodeAt(0);
+    if (vtState.esc === 1) {
+      if (ch === "[") { vtState.esc = 2; vtState.buf = ""; }
+      else { vtState.esc = 0; }
+      continue;
+    }
+    if (vtState.esc === 2) {
+      if ((code >= 48 && code <= 57) || ch === ";" || ch === "?") {
+        vtState.buf += ch;
+        continue;
+      }
+      const param = vtState.buf;
+      vtState.esc = 0;
+      vtState.buf = "";
+      if (ch === "m") {
+        vtApplySgr(param);
+      } else if (ch === "K") {
+        const ln = vtState.lines[vtState.row];
+        if (ln) ln.length = Math.min(ln.length, vtState.col);
+      } else if (ch === "J") {
+        if (param === "2" || param === "3") {
+          vtState.lines = [[]];
+          vtState.row = 0;
+          vtState.col = 0;
+        }
+      } else if (ch === "H" || ch === "f") {
+        vtState.row = 0;
+        vtState.col = 0;
+      } else if (ch === "C") {
+        const n = Math.max(1, parseInt(param || "1", 10));
+        vtState.col += n;
+      } else if (ch === "D") {
+        const n = Math.max(1, parseInt(param || "1", 10));
+        vtState.col = Math.max(0, vtState.col - n);
+      }
+      continue;
+    }
+    if (code === 27) { vtState.esc = 1; continue; }
+    if (ch === "\r") { vtState.col = 0; continue; }
+    if (ch === "\n") {
+      vtState.row++;
+      while (vtState.lines.length <= vtState.row) vtState.lines.push([]);
+      if (vtState.lines.length > 1000) {
+        const drop = vtState.lines.length - 1000;
+        vtState.lines.splice(0, drop);
+        vtState.row -= drop;
+      }
+      continue;
+    }
+    if (ch === "\b") { vtState.col = Math.max(0, vtState.col - 1); continue; }
+    if (code < 32) continue;
+    while (vtState.lines.length <= vtState.row) vtState.lines.push([]);
+    const ln = vtState.lines[vtState.row];
+    while (ln.length < vtState.col) ln.push({ ch: " ", fg: 0, bold: false });
+    ln[vtState.col] = { ch: ch, fg: vtState.fg, bold: vtState.bold };
+    vtState.col++;
+  }
+}
+
+function vtCellClass(fg, bold, isCur) {
+  let c = "";
+  if (fg) c += " vt-c" + fg;
+  if (bold) c += " vt-b";
+  if (isCur) c += " t-cursor";
+  return c.trim();
+}
+
+function vtRenderHtml() {
+  let html = "";
+  for (let r = 0; r < vtState.lines.length; r++) {
+    const ln = vtState.lines[r];
+    const isRow = r === vtState.row && !vtState.closed;
+    let out = "";
+    let curCls = null, buf = "";
+    const flush = () => {
+      if (!buf) return;
+      out += curCls ? '<span class="' + curCls + '">' + esc(buf) + "</span>" : esc(buf);
+      buf = "";
+    };
+    const maxC = isRow ? Math.max(ln.length, vtState.col + 1) : ln.length;
+    for (let c = 0; c < maxC; c++) {
+      const cell = ln[c] || { ch: " ", fg: 0, bold: false };
+      const cls = vtCellClass(cell.fg, cell.bold, isRow && c === vtState.col);
+      if (cls !== curCls) {
+        flush();
+        curCls = cls;
+      }
+      buf += cell.ch;
+    }
+    flush();
+    html += '<div class="vt-line">' + (out || "&nbsp;") + "</div>";
+  }
+  return html;
+}
+
+function vtPaint() {
+  const screen = $("#vt-screen");
+  const panel = $("#terminal-panel");
+  if (!screen || !panel) return;
+  screen.innerHTML = vtRenderHtml();
+  panel.scrollTop = panel.scrollHeight;
+}
+
+async function vtOpen() {
+  if (vtState.opening) return;
+  vtState.opening = true;
+  vtReset();
   try {
-    const body = new URLSearchParams({ cmd: cmd });
-    res = await api("/api/exec", {
+    const res = await api("/api/term", {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: body.toString()
+      body: "op=open"
     });
+    vtState.opened = true;
+    vtFeed(res.data || "");
+    vtState.closed = !!res.closed;
   } catch (e) {
-    res = { ok: false, output: e.message };
+    vtFeed("\r\n\x1b[31m" + e.message + "\x1b[0m\r\n");
+  } finally {
+    vtState.opening = false;
+    vtPaint();
   }
-  termLog.push({ prompt: prompt, cmd: cmd, output: res.output || "", ok: res.ok });
-  if (termLog.length > 200) termLog.shift();
-  await load();
+}
+
+function vtSend(bytes) {
+  if (!bytes || vtState.closed) return;
+  vtState.pending += bytes;
+  vtState.queue = vtState.queue.then(async () => {
+    const chunk = vtState.pending;
+    if (!chunk) return;
+    vtState.pending = "";
+    try {
+      const body = new URLSearchParams({ op: "in", d: chunk });
+      const res = await api("/api/term", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString()
+      });
+      vtFeed(res.data || "");
+      vtState.closed = !!res.closed;
+      vtPaint();
+      if (res.exec) {
+        try { S = await api("/api/state"); updateChrome(); } catch (_) {}
+      }
+    } catch (e) {
+      vtFeed("\r\n\x1b[31m" + e.message + "\x1b[0m\r\n");
+      vtPaint();
+    }
+  });
+}
+
+function renderTerminal() {
+  return '<div class="terminal" id="terminal-panel" tabindex="0" role="textbox" aria-label="RouterWR Terminal">' +
+    '<div class="vt-screen" id="vt-screen">' + vtRenderHtml() + "</div></div>" +
+    '<div class="terminal-hint">Press Shift + Tab to leave the terminal</div>';
 }
 
 const SEARCH_INDEX = [
@@ -1196,13 +1690,28 @@ const SEARCH_INDEX = [
   { title: "Firewall", route: "firewall/filter", menu: "IP", desc: "Filter rules: chain, action, protocol, addresses, address lists, ports and interfaces", keywords: "firewall filter rules nat masquerade dst-nat address-list" },
   { title: "NAT", route: "firewall/nat", menu: "IP", desc: "NAT rules: chain, action, addresses, address lists, protocol, ports, interfaces, to-addresses and to-ports", keywords: "nat masquerade src-nat dst-nat port forwarding firewall" },
   { title: "Address Lists", route: "firewall/address-lists", menu: "IP", desc: "Firewall address lists: list name, IPv4 address or prefix and comment", keywords: "firewall address-list address list src-address-list dst-address-list" },
+  { title: "IPv6 Addresses", route: "ipv6/addresses", menu: "IP", desc: "Static IPv6 addresses applied to interfaces in the kernel", keywords: "ipv6 address addresses dual-stack slaac" },
+  { title: "IPv6 Routes", route: "ipv6/routes", menu: "IP", desc: "Static IPv6 routes with gateway, interface, distance and active state", keywords: "ipv6 route routes gateway ::/0 default" },
+  { title: "IPv6 Neighbors", route: "ipv6/neighbors", menu: "IP", desc: "Live IPv6 neighbor discovery (NDP) table: address, MAC, state and interface", keywords: "ipv6 neighbor neighbors ndp discovery mac" },
+  { title: "IPv6 Firewall", route: "ipv6/firewall/filter", menu: "IP", desc: "IPv6 filter rules: chain, action, protocol, addresses, ports, interfaces and connection state", keywords: "ipv6 firewall filter rules icmpv6 ip6tables" },
+  { title: "IPv6 ND", route: "ipv6/nd", menu: "IP", desc: "IPv6 Router Advertisement / SLAAC: prefix, intervals, lifetimes, hop limit, MTU, M/O flags and preference", keywords: "ipv6 nd router advertisement ra slaac prefix autonomous on-link" },
+  { title: "IPv6 DHCP Client", route: "ipv6/dhcp-client", menu: "IP", desc: "DHCPv6 client with IA_NA address and IA_PD prefix delegation, bind status, DNS and expiry", keywords: "ipv6 dhcp client dhcpv6 ia_na ia_pd prefix delegation pd" },
+  { title: "NAT66", route: "ipv6/firewall/nat", menu: "IP", desc: "IPv6 NAT rules: masquerade, src-nat, dst-nat with addresses, ports and interfaces", keywords: "ipv6 nat nat66 masquerade src-nat dst-nat firewall" },
   { title: "Users", route: "users", menu: "System", desc: "RouterWR users and enabled state", keywords: "user users password group admin" },
   { title: "Ping", route: "ping", menu: "Tools", desc: "Send ICMP echo requests from the router and view the output", keywords: "ping icmp echo tool tools network test" },
+  { title: "Traceroute", route: "traceroute", menu: "Tools", desc: "Trace the network path to a host hop by hop with per-hop loss and latency", keywords: "traceroute trace hops ttl path tool tools diagnostic" },
+  { title: "DNS Lookup", route: "dns-lookup", menu: "Tools", desc: "Resolve a name from the router for A, AAAA, CNAME, MX, NS, PTR, SRV and TXT records", keywords: "dns lookup resolve nslookup dig mx txt aaaa srv ptr tool tools" },
+  { title: "Wake-on-LAN", route: "wol", menu: "Tools", desc: "Send a Wake-on-LAN magic packet to a MAC address on the LAN", keywords: "wol wake on lan magic packet mac boot tool tools" },
   { title: "Password", route: "system/password", menu: "System", desc: "Change the login password for the current user", keywords: "password change account user security" },
   { title: "Log", route: "logs", menu: "Log", desc: "RouterWR system log", keywords: "log logs events" },
   { title: "NTP Client", route: "system/ntp", menu: "System", desc: "NTP client: enabled, servers, sync status and last sync", keywords: "ntp client time clock sync server" },
   { title: "Resources", route: "system/resources", menu: "System", desc: "CPU, memory, disk, uptime and version", keywords: "system resource resources cpu memory disk clock" },
   { title: "Export", route: "system/export", menu: "System", desc: "Export the running configuration", keywords: "system export configuration backup" },
+  { title: "Logging", route: "system/logging", menu: "System", desc: "Logging rules and actions: topics, action target (memory, disk, remote syslog), prefix", keywords: "system logging log rules actions syslog remote disk memory topics prefix" },
+  { title: "Scheduler", route: "system/scheduler", menu: "System", desc: "Scheduled tasks: interval, on-event command, runs and next run", keywords: "system scheduler schedule cron task timer on-event interval" },
+  { title: "Backup", route: "system/backup", menu: "System", desc: "Save, list, restore and remove configuration backups", keywords: "system backup save restore load configuration" },
+  { title: "SNMP", route: "system/snmp", menu: "System", desc: "Read-only SNMPv2c agent: enabled, port, community, contact and location", keywords: "system snmp v2c community agent mib monitoring port 161" },
+  { title: "Netwatch", route: "netwatch", menu: "Tools", desc: "Monitor hosts with periodic ICMP probes, up/down scripts and status history", keywords: "tool tools netwatch monitor host ping icmp up down script availability" },
   { title: "License", route: "system/license", menu: "System", desc: "Router license status, software id, features and key import", keywords: "system license key software-id hwid upgrade update" },
   { title: "Update", route: "system/update", menu: "System", desc: "Check for RouterWR updates and install the latest release", keywords: "system update upgrade package version release check-for-updates" },
   { title: "Terminal", route: "terminal", menu: "Terminal", desc: "RouterWR command line interface", keywords: "terminal cli console command" }
@@ -1252,6 +1761,62 @@ function addFormDef(key) {
       fItem("Dst. Address List", '<input type="text" name="dstList" placeholder="blocked">') +
       fItem("Dst. Port", '<input type="text" name="port" placeholder="80">') +
       fItem("Connection State", '<input type="text" name="connState" placeholder="established,related">') },
+    "ipv6-address": { title: "New IPv6 Address", icon: "IP", action: "ipv6-address-add", fields:
+      fItem("Address", '<input type="text" name="address" placeholder="2001:db8::1/64" required>') +
+      fItem("Interface", '<select name="iface">' + ifaceOptions("") + "</select>") +
+      fItem("SLAAC", '<select name="slaac"><option value="no">no</option><option value="yes">yes</option></select>') +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') },
+    "ipv6-route": { title: "New IPv6 Route", icon: "IP", action: "ipv6-route-add", fields:
+      fItem("Dst. Address", '<input type="text" name="dst" value="::/0" placeholder="::/0" required>') +
+      fItem("Gateway", '<input type="text" name="gateway" placeholder="2001:db8::2">') +
+      fItem("Interface", '<select name="iface"><option value="">any</option>' + ifaceOptions("") + "</select>") +
+      fItem("Distance", '<input type="number" name="distance" min="1" max="255" value="1">') +
+      fItem("Check Gateway", '<select name="checkGateway"><option value="none">none</option><option value="ping">ping</option></select>') +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') },
+    "ipv6-nd": { title: "New IPv6 ND", icon: "IP", action: "ipv6-nd-add", fields:
+      fItem("Interface", '<select name="iface">' + ifaceOptions("") + "</select>") +
+      fItem("Prefix", '<input type="text" name="prefix" placeholder="2001:db8:1::/64 (empty = from DHCPv6-PD)">') +
+      fItem("RA Interval", '<input type="number" name="raInterval" min="3" max="1800" value="30">') +
+      fItem("RA Lifetime", '<input type="number" name="raLifetime" min="0" max="9000" value="1800">') +
+      fItem("Hop Limit", '<input type="number" name="hopLimit" min="1" max="255" value="64">') +
+      fItem("MTU", '<input type="number" name="mtu" min="0" max="65535" value="0">') +
+      fItem("Managed Address Configuration", '<select name="managed"><option value="no">no</option><option value="yes">yes</option></select>') +
+      fItem("Other Configuration", '<select name="other"><option value="no">no</option><option value="yes">yes</option></select>') +
+      fItem("Reachable Time", '<input type="number" name="reachableTime" min="0" value="0">') +
+      fItem("Retransmit Time", '<input type="number" name="retransTime" min="0" value="0">') +
+      fItem("Prefix Valid Lifetime", '<input type="number" name="validLifetime" min="0" value="2592000">') +
+      fItem("Prefix Preferred Lifetime", '<input type="number" name="preferredLifetime" min="0" value="604800">') +
+      fItem("Autonomous", '<select name="autonomous"><option value="yes">yes</option><option value="no">no</option></select>') +
+      fItem("On-Link", '<select name="onLink"><option value="yes">yes</option><option value="no">no</option></select>') +
+      fItem("Preference", '<select name="preference"><option>medium</option><option>high</option><option>low</option></select>') +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') },
+    "ipv6-dhcp-client": { title: "New IPv6 DHCP Client", icon: "IP", action: "ipv6-dhcp-client-add", fields:
+      fItem("Interface", '<select name="iface">' + ifaceOptions("") + "</select>") +
+      fItem("Request", '<select name="request"><option value="address,prefix">address,prefix</option><option value="address">address</option><option value="prefix">prefix</option></select>') +
+      fItem("Prefix Interface", '<select name="prefixIface"><option value="">none</option>' + ifaceOptions("") + "</select>") +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') },
+    "ipv6-nat": { title: "New IPv6 NAT Rule", icon: "IP", action: "ipv6-nat-add", fields:
+      fItem("Chain", '<select name="chain"><option value="srcnat">srcnat</option><option value="dstnat">dstnat</option></select>') +
+      fItem("Action", '<select name="action"><option value="masquerade">masquerade</option><option value="src-nat">src-nat</option><option value="dst-nat">dst-nat</option></select>') +
+      fItem("Src. Address", '<input type="text" name="src" placeholder="2001:db8:1::/64">') +
+      fItem("Dst. Address", '<input type="text" name="dst" placeholder="2001:db8::/32">') +
+      fItem("Protocol", '<select name="proto"><option value="">any</option><option>tcp</option><option>udp</option><option>icmpv6</option></select>') +
+      fItem("Dst. Port", '<input type="text" name="port" placeholder="80">') +
+      fItem("In. Interface", '<select name="inIf"><option value="">any</option>' + ifaceOptions("") + "</select>") +
+      fItem("Out. Interface", '<select name="outIf"><option value="">any</option>' + ifaceOptions("") + "</select>") +
+      fItem("To Addresses", '<input type="text" name="toAddr" placeholder="2001:db8::5">') +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') },
+    "ipv6-filter": { title: "New IPv6 Firewall Rule", icon: "IP", action: "ipv6-filter-add", fields:
+      fItem("Chain", '<select name="chain"><option>input</option><option>forward</option><option>output</option></select>') +
+      fItem("Action", '<select name="action"><option>accept</option><option>drop</option><option>reject</option></select>') +
+      fItem("Protocol", '<select name="proto"><option value="">any</option><option>tcp</option><option>udp</option><option>icmpv6</option></select>') +
+      fItem("Src. Address", '<input type="text" name="src" placeholder="2001:db8::/32">') +
+      fItem("Dst. Address", '<input type="text" name="dst" placeholder="2001:db8:1::/64">') +
+      fItem("Dst. Port", '<input type="text" name="port" placeholder="80">') +
+      fItem("In. Interface", '<select name="inIf"><option value="">any</option>' + ifaceOptions("") + "</select>") +
+      fItem("Out. Interface", '<select name="outIf"><option value="">any</option>' + ifaceOptions("") + "</select>") +
+      fItem("Connection State", '<input type="text" name="connState" placeholder="established,related">') +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') },
     "addr-list": { title: "New Address List Entry", icon: "IP", action: "addr-list-add", fields:
       fItem("List", '<input type="text" name="list" placeholder="blocked" required>') +
       fItem("Address", '<input type="text" name="address" placeholder="192.168.88.10" required>') +
@@ -1274,7 +1839,11 @@ function addFormDef(key) {
       fItem("Ranges", '<input type="text" name="ranges" placeholder="192.168.88.100-192.168.88.150" required>') },
     "dns-static": { title: "New Static DNS Entry", icon: "IP", action: "dns-static-add", fields:
       fItem("Name", '<input type="text" name="name" placeholder="router.lan" required>') +
-      fItem("Address", '<input type="text" name="address" placeholder="192.168.88.1" required>') +
+      fItem("Type", '<select name="type">' +
+        '<option value="A">A</option><option value="AAAA">AAAA</option>' +
+        '<option value="CNAME">CNAME</option><option value="NS">NS</option>' +
+        '<option value="MX">MX</option><option value="TXT">TXT</option></select>') +
+      fItem("Address", '<input type="text" name="address" placeholder="192.168.88.1 / 2001:db8::1 / host / &quot;10 mail.lan&quot; / text" required>') +
       fItem("TTL", '<input type="number" name="ttl" min="1" max="604800" value="3600">') },
     "dhcp-server": { title: "New DHCP Server", icon: "IP", action: "dhcp-server-add", fields:
       fItem("Interface", '<select name="iface">' + ifaceOptions("") + "</select>") +
@@ -1306,7 +1875,33 @@ function addFormDef(key) {
     user: { title: "New User", icon: "System", action: "user-add", fields:
       fItem("Name", '<input type="text" name="name" placeholder="operator" required>') +
       fItem("Group", '<select name="group"><option value="full">full</option><option value="write">write</option><option value="read">read</option></select>') +
-      fItem("Password", '<input type="password" name="password" autocomplete="new-password">') }
+      fItem("Password", '<input type="password" name="password" autocomplete="new-password">') },
+    "log-rule": { title: "New Logging Rule", icon: "Log", action: "log-rule-add", fields:
+      fItem("Topics", '<input type="text" name="topics" placeholder="info,warning,error or dhcp" required>') +
+      fItem("Action", '<select name="action">' + ((S.logging || {}).actions || []).map((a) =>
+        '<option value="' + esc(a.name) + '">' + esc(a.name) + "</option>").join("") + "</select>") +
+      fItem("Prefix", '<input type="text" name="prefix" placeholder="">') +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') },
+    "log-action": { title: "New Logging Action", icon: "Log", action: "log-action-add", fields:
+      fItem("Name", '<input type="text" name="name" placeholder="remote" required>') +
+      fItem("Target", '<select name="target"><option value="memory">memory</option><option value="disk">disk</option><option value="remote">remote</option></select>') +
+      fItem("Remote Address", '<input type="text" name="remoteAddress" placeholder="192.168.88.10:514">') +
+      fItem("Syslog Facility", '<select name="facility"><option value="local0">local0</option><option value="local1">local1</option><option value="local2">local2</option><option value="local3">local3</option><option value="local4">local4</option><option value="local5">local5</option><option value="local6">local6</option><option value="local7">local7</option><option value="user">user</option><option value="daemon">daemon</option></select>') +
+      fItem("Disabled", switchControl("disabled", false, "logact-disabled")) +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') },
+    scheduler: { title: "New Scheduled Task", icon: "System", action: "scheduler-add", fields:
+      fItem("Name", '<input type="text" name="name" placeholder="backup-nightly" required>') +
+      fItem("Interval", '<input type="text" name="interval" value="1h" placeholder="1h, 30m, 1d" required>') +
+      fItem("On Event", '<input type="text" name="onEvent" placeholder="/system backup save name=auto" required>') +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') },
+    backup: { title: "New Backup", icon: "System", action: "backup-save", fields:
+      fItem("Name", '<input type="text" name="name" placeholder="before-upgrade" required>') },
+    netwatch: { title: "New Netwatch Entry", icon: "Tools", action: "netwatch-add", fields:
+      fItem("Host", '<input type="text" name="host" placeholder="10.0.2.2 or gateway.example" required>') +
+      fItem("Interval", '<input type="text" name="interval" value="30s" placeholder="30s, 1m, 5m" required>') +
+      fItem("Up Script", '<input type="text" name="upScript" placeholder="/system logging action add name=hostup target=disk">') +
+      fItem("Down Script", '<input type="text" name="downScript" placeholder="/system logging action add name=hostdown target=disk">') +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') }
   };
   return forms[key] || { title: "New Entry", icon: "System", action: "noop", fields:
     '<div class="f-item"><label><span>Info</span></label><div class="f-row"><fieldset class="f-col"><span class="rovalue">This feature is not available in RouterWR.</span></fieldset></div></div>' };
@@ -1339,6 +1934,10 @@ function render() {
       case "routes": html = renderRoutes(); break;
       case "ipv6":
         if (info.tab === "routes") html = renderIpv6Routes();
+        else if (info.tab === "neighbors") html = renderIpv6Neighbors();
+        else if (info.tab === "nd") html = renderIpv6Nd();
+        else if (info.tab === "dhcp-client") html = renderIpv6DhcpClient();
+        else if (String(info.tab).indexOf("firewall") === 0) html = renderIpv6Firewall(info.tab);
         else html = renderIpv6Addresses();
         break;
       case "pools": html = renderPools(); break;
@@ -1348,6 +1947,10 @@ function render() {
       case "dhcp-client": html = renderDhcpClient(); break;
       case "firewall": html = renderFirewall(info.tab); break;
       case "ping": html = renderPing(); break;
+      case "traceroute": html = renderTraceroute(); break;
+      case "dns-lookup": html = renderDnsLookup(); break;
+      case "wol": html = renderWol(); break;
+      case "netwatch": html = renderNetwatch(); break;
       case "system": html = renderSystem(info.tab); break;
       case "users": html = renderUsers(); break;
       case "logs": html = renderLogs(); break;
@@ -1524,10 +2127,9 @@ function bindContent() {
       if (!f) return;
       const reader = new FileReader();
       reader.onload = () => {
-        const ta = c.querySelector('textarea[name="key"]');
         const st = c.querySelector("#license-file-status");
-        if (ta) ta.value = String(reader.result || "").trim();
-        if (st) st.textContent = "Loaded " + f.name + " (" + f.size + " bytes)";
+        licenseKey = String(reader.result || "").trim();
+        if (st) st.textContent = licenseKey ? ("Loaded " + f.name + " (" + f.size + " bytes)") : ("Empty file: " + f.name);
       };
       reader.onerror = () => showToast("Cannot read " + f.name, "error");
       reader.readAsText(f);
@@ -1546,29 +2148,56 @@ function bindContent() {
       }
     };
   }
-  const ti = c.querySelector("#term-input");
-  if (ti) {
-    setTimeout(() => {
-      ti.focus();
-      const panel = c.querySelector("#terminal-panel");
-      if (panel) panel.scrollTop = panel.scrollHeight;
-    }, 0);
-    ti.onkeydown = (ev) => {
-      if (ev.key === "ArrowUp") {
+  const panel = c.querySelector("#terminal-panel");
+  if (panel) {
+    if (!vtState.opened || vtState.closed) vtOpen();
+    else vtPaint();
+    setTimeout(() => { panel.focus(); panel.classList.add("focused"); panel.scrollTop = panel.scrollHeight; }, 0);
+    panel.addEventListener("focus", () => panel.classList.add("focused"));
+    panel.addEventListener("blur", () => panel.classList.remove("focused"));
+    panel.addEventListener("click", () => {
+      const sel = window.getSelection ? String(window.getSelection()) : "";
+      if (!sel) panel.focus();
+    });
+    panel.addEventListener("paste", (ev) => {
+      const txt = (ev.clipboardData || window.clipboardData).getData("text");
+      if (txt) { ev.preventDefault(); vtSend(txt.replace(/\r?\n/g, "\r")); }
+    });
+    panel.onkeydown = (ev) => {
+      if (ev.key === "Tab" && ev.shiftKey) {
         ev.preventDefault();
-        if (termHistory.length) {
-          termHistPos = Math.max(0, termHistPos - 1);
-          ti.value = termHistory[termHistPos] || "";
+        panel.blur();
+        const hdrBtn = $("#id_Terminal") || $("#id_WebFig");
+        if (hdrBtn) hdrBtn.focus();
+        return;
+      }
+      if (vtState.closed) {
+        if (ev.key === "Enter") { ev.preventDefault(); vtOpen(); }
+        return;
+      }
+      if (ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+        const k = ev.key.toLowerCase();
+        if (k === "c") {
+          const sel = window.getSelection ? String(window.getSelection()) : "";
+          if (!sel) { ev.preventDefault(); vtSend("\x03"); }
+          return;
         }
-      } else if (ev.key === "ArrowDown") {
+        if (k === "l") { ev.preventDefault(); vtSend("\x0c"); return; }
+        if (k === "d") { ev.preventDefault(); vtSend("\x04"); return; }
+        return;
+      }
+      if (ev.metaKey || ev.altKey) return;
+      const map = {
+        Enter: "\r", Tab: "\t", F1: "?", Backspace: "\x7f", Delete: "\x1b[3~",
+        ArrowUp: "\x1b[A", ArrowDown: "\x1b[B", ArrowRight: "\x1b[C", ArrowLeft: "\x1b[D",
+        Home: "\x1b[H", End: "\x1b[F"
+      };
+      if (map[ev.key]) {
         ev.preventDefault();
-        if (termHistPos < termHistory.length - 1) {
-          termHistPos++;
-          ti.value = termHistory[termHistPos] || "";
-        } else {
-          termHistPos = termHistory.length;
-          ti.value = "";
-        }
+        vtSend(map[ev.key]);
+      } else if (ev.key.length === 1) {
+        ev.preventDefault();
+        vtSend(ev.key);
       }
     };
   }
@@ -1588,6 +2217,59 @@ async function handleForm(form) {
     if (d.checkGateway && d.checkGateway !== "none") cmd += " check-gateway=" + q(d.checkGateway);
     if (form.querySelector("[name=blackhole]") && form.querySelector("[name=blackhole]").checked) cmd += " blackhole=yes";
     if (d.comment) cmd += " comment=" + q(d.comment);
+  } else if (action === "ipv6-address-add") {
+    cmd = "/ipv6 address add address=" + q(d.address) + " interface=" + q(d.iface) +
+      (d.slaac === "yes" ? " slaac=yes" : "") +
+      (d.comment ? " comment=" + q(d.comment) : "");
+  } else if (action === "ipv6-route-add") {
+    cmd = "/ipv6 route add dst-address=" + q(d.dst || "::/0");
+    if (d.gateway) cmd += " gateway=" + q(d.gateway);
+    if (d.iface) cmd += " interface=" + q(d.iface);
+    cmd += " distance=" + q(d.distance || "1");
+    if (d.checkGateway && d.checkGateway !== "none") cmd += " check-gateway=" + q(d.checkGateway);
+    if (d.comment) cmd += " comment=" + q(d.comment);
+  } else if (action === "ipv6-nd-add") {
+    cmd = "/ipv6 nd add interface=" + q(d.iface) +
+      (d.prefix ? " prefix=" + q(d.prefix) : "") +
+      " ra-interval=" + q(d.raInterval || "30") +
+      " ra-lifetime=" + q(d.raLifetime || "1800") +
+      " hop-limit=" + q(d.hopLimit || "64") +
+      (d.mtu && d.mtu !== "0" ? " mtu=" + q(d.mtu) : "") +
+      (d.managed === "yes" ? " managed-address-configuration=yes" : "") +
+      (d.other === "yes" ? " other-configuration=yes" : "") +
+      (d.reachableTime && d.reachableTime !== "0" ? " reachable-time=" + q(d.reachableTime) : "") +
+      (d.retransTime && d.retransTime !== "0" ? " retransmit-time=" + q(d.retransTime) : "") +
+      " prefix-valid-lifetime=" + q(d.validLifetime || "2592000") +
+      " prefix-preferred-lifetime=" + q(d.preferredLifetime || "604800") +
+      (d.autonomous === "no" ? " autonomous=no" : "") +
+      (d.onLink === "no" ? " on-link=no" : "") +
+      (d.preference ? " ra-preference=" + q(d.preference) : "") +
+      (d.comment ? " comment=" + q(d.comment) : "");
+  } else if (action === "ipv6-dhcp-client-add") {
+    cmd = "/ipv6 dhcp-client add interface=" + q(d.iface) +
+      (d.request ? " request=" + q(d.request) : "") +
+      (d.prefixIface ? " prefix-interface=" + q(d.prefixIface) : "") +
+      (d.comment ? " comment=" + q(d.comment) : "");
+  } else if (action === "ipv6-nat-add") {
+    cmd = "/ipv6 firewall nat add chain=" + q(d.chain) + " action=" + q(d.action) +
+      (d.src ? " src-address=" + q(d.src) : "") +
+      (d.dst ? " dst-address=" + q(d.dst) : "") +
+      (d.proto ? " protocol=" + q(d.proto) : "") +
+      (d.port ? " dst-port=" + q(d.port) : "") +
+      (d.inIf ? " in-interface=" + q(d.inIf) : "") +
+      (d.outIf ? " out-interface=" + q(d.outIf) : "") +
+      (d.toAddr ? " to-addresses=" + q(d.toAddr) : "") +
+      (d.comment ? " comment=" + q(d.comment) : "");
+  } else if (action === "ipv6-filter-add") {
+    cmd = "/ipv6 firewall filter add chain=" + q(d.chain) + " action=" + q(d.action) +
+      (d.proto ? " protocol=" + q(d.proto) : "") +
+      (d.src ? " src-address=" + q(d.src) : "") +
+      (d.dst ? " dst-address=" + q(d.dst) : "") +
+      (d.port ? " dst-port=" + q(d.port) : "") +
+      (d.inIf ? " in-interface=" + q(d.inIf) : "") +
+      (d.outIf ? " out-interface=" + q(d.outIf) : "") +
+      (d.connState ? " connection-state=" + q(d.connState) : "") +
+      (d.comment ? " comment=" + q(d.comment) : "");
   } else if (action === "dhcp-server-add") {
     cmd = "/ip dhcp-server add interface=" + q(d.iface) + " pool=" + q(d.pool) +
       " gateway=" + q(d.gateway || "") + " dns-server=" + q(d.dns || "") +
@@ -1624,7 +2306,9 @@ async function handleForm(form) {
   } else if (action === "pool-add") {
     cmd = "/ip pool add name=" + q(d.name) + " ranges=" + q(d.ranges);
   } else if (action === "dns-static-add") {
-    cmd = "/ip dns static add name=" + q(d.name) + " address=" + q(d.address) +
+    cmd = "/ip dns static add name=" + q(d.name) +
+      (d.type && d.type !== "A" ? " type=" + d.type : "") +
+      " address=" + q(d.address) +
       (d.ttl ? " ttl=" + q(d.ttl) : "");
   } else if (action === "ntp-set") {
     cmd = "/system ntp client set enabled=" +
@@ -1633,8 +2317,8 @@ async function handleForm(form) {
   } else if (action === "identity-set" || action === "quickset-set") {
     cmd = "/system identity set name=" + q(d.name);
   } else if (action === "license-import") {
-    const key = String(d.key || "").replace(/\s+/g, "");
-    if (!key) throw new Error("Paste a license key or load a license file first.");
+    const key = String(licenseKey || "").replace(/\s+/g, "");
+    if (!key) throw new Error("Load a license file first (or import the key from the Terminal).");
     cmd = "/system license import key=" + key;
   } else if (action === "update-check") {
     cmd = "/system package update check-for-updates";
@@ -1659,11 +2343,70 @@ async function handleForm(form) {
   } else if (action === "user-add") {
     cmd = "/user add name=" + q(d.name) + " group=" + q(d.group || "full") +
       (d.password ? " password=" + q(d.password) : "");
+  } else if (action === "log-rule-add") {
+    cmd = "/system logging add topics=" + q(d.topics) + " action=" + q(d.action || "memory") +
+      (d.prefix ? " prefix=" + q(d.prefix) : "") +
+      (d.comment ? " comment=" + q(d.comment) : "");
+  } else if (action === "log-action-add") {
+    cmd = "/system logging action add name=" + q(d.name) + " target=" + q(d.target || "memory") +
+      (d.remoteAddress ? " remote-address=" + q(d.remoteAddress) : "") +
+      (d.facility ? " syslog-facility=" + q(d.facility) : "") +
+      (form.querySelector("[name=disabled]") && form.querySelector("[name=disabled]").checked ? " disabled=yes" : "") +
+      (d.comment ? " comment=" + q(d.comment) : "");
+  } else if (action === "scheduler-add") {
+    cmd = "/system scheduler add name=" + q(d.name) + " interval=" + q(d.interval || "1h") +
+      " on-event=" + q(d.onEvent) + (d.comment ? " comment=" + q(d.comment) : "");
+  } else if (action === "backup-save") {
+    cmd = "/system backup save name=" + q(d.name);
+    await exec(cmd);
+    addMode = null;
+    render();
+    showToast("Backup saved.");
+    return;
+  } else if (action === "netwatch-add") {
+    cmd = "/tool netwatch add host=" + q(d.host) + " interval=" + q(d.interval || "30s") +
+      (d.upScript ? " up-script=" + q(d.upScript) : "") +
+      (d.downScript ? " down-script=" + q(d.downScript) : "") +
+      (d.comment ? " comment=" + q(d.comment) : "");
+  } else if (action === "snmp-set") {
+    cmd = "/snmp set enabled=" + (form.querySelector("[name=enabled]").checked ? "yes" : "no") +
+      " port=" + q(d.port || "161") + " community=" + q(d.community || "public") +
+      " contact=" + q(d.contact || "") + " location=" + q(d.location || "");
   } else if (action === "password-set") {
     if (!d.password || d.password !== d.confirm) throw new Error("Passwords do not match.");
     const me = (S.users || []).find((u) => u.name === (S.user || "admin"));
     const target = me ? me.i : 0;
     cmd = "/user set " + target + " password=" + q(d.password);
+  } else if (action === "traceroute-run" || action === "dns-lookup-run" || action === "wol-run") {
+    let toolCmd = "";
+    if (action === "traceroute-run") {
+      toolForm.traceroute = { address: d.address || "", hops: d.hops || "30", count: d.count || "3" };
+      toolCmd = "/tool traceroute address=" + q(d.address) +
+        (d.hops ? " hop-limit=" + q(d.hops) : "") + (d.count ? " count=" + q(d.count) : "");
+    } else if (action === "dns-lookup-run") {
+      toolForm.dns = { name: d.name || "", type: d.type || "A", server: d.server || "" };
+      toolCmd = "/tool dns-lookup name=" + q(d.name) + " type=" + q(d.type || "A") +
+        (d.server ? " server=" + q(d.server) : "");
+    } else {
+      toolForm.wol = { mac: d.mac || "", iface: d.iface || "", address: d.address || "255.255.255.255" };
+      toolCmd = "/tool wol mac=" + q(d.mac) +
+        (d.iface ? " interface=" + q(d.iface) : "") +
+        (d.address ? " address=" + q(d.address) : "");
+    }
+    try {
+      const res = await api("/api/exec", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ cmd: toolCmd }).toString()
+      });
+      toolResults[action === "traceroute-run" ? "traceroute" : action === "dns-lookup-run" ? "dns" : "wol"] =
+        { ok: res.ok, output: res.output || "" };
+    } catch (e) {
+      toolResults[action === "traceroute-run" ? "traceroute" : action === "dns-lookup-run" ? "dns" : "wol"] =
+        { ok: false, output: e.message };
+    }
+    render();
+    return;
   } else if (action === "ping-run") {
     pingForm = { address: d.address || "", count: d.count || "4" };
     const pingCmd = "/ping address=" + q(d.address) + (d.count ? " count=" + q(d.count) : "");
@@ -1674,9 +2417,6 @@ async function handleForm(form) {
     });
     pingResult = { ok: res.ok, output: res.output || "" };
     render();
-    return;
-  } else if (action === "terminal") {
-    await runTerminal(d.cmd || "");
     return;
   } else if (action === "refresh") {
     await load();
@@ -1695,24 +2435,30 @@ async function handleForm(form) {
 }
 
 async function load() {
-  S = await api("/api/state");
-  const ifaces = S.interfaces || [];
-  updateIfaceRates(ifaces);
-  const id = $("#identity");
-  if (id) id.textContent = S.identity || "RouterWR";
-  updateTraffic(ifaces);
-  render();
+  applyState(await api("/api/state"));
 }
 
-// Lightweight periodic refresh: the traffic counters only change when
-// /api/state is polled, so without this the Tx/Rx readouts stay at 0 bps.
-// Only the counters and rate cells are touched, never a full re-render, so
+// Lightweight periodic refresh: asks only for interface counters and uptime
+// (/api/state?light=1, a few hundred bytes instead of the whole state) and
+// touches just the counters and rate cells, never a full re-render, so
 // focused inputs, forms and the terminal keep their state.
 async function pollTraffic() {
   if (!S || document.hidden) return;
   try {
-    const st = await api("/api/state");
-    S.interfaces = st.interfaces || [];
+    const st = await api("/api/state?light=1");
+    const base = S.interfaces || [];
+    (st.interfaces || []).forEach((li) => {
+      const cur = base.find((x) => x.name === li.name);
+      if (cur) {
+        cur.rxBytes = li.rxBytes;
+        cur.txBytes = li.txBytes;
+        cur.up = li.up;
+        cur.present = li.present;
+      } else {
+        base.push(li);
+      }
+    });
+    S.interfaces = base;
     updateIfaceRates(S.interfaces);
     updateTraffic(S.interfaces);
     document.querySelectorAll("[data-rate-iface]").forEach((el) => {
@@ -1721,6 +2467,22 @@ async function pollTraffic() {
       if (!i) return;
       el.textContent = fmtBps(el.getAttribute("data-rate-kind") === "tx" ? i.txRate : i.rxRate);
     });
+    // Netwatch probes run in the background on the router: while that page is
+    // open, refresh the table only when a row actually changed, keeping the
+    // current selection.
+    if (!addMode && routeInfo().page === "netwatch") {
+      const full = await api("/api/state");
+      if (!addMode && routeInfo().page === "netwatch" &&
+          JSON.stringify(full.netwatch || []) !== JSON.stringify(S.netwatch || [])) {
+        const sel = selectedIndices();
+        S = full;
+        render();
+        sel.forEach((i) => {
+          const cb = document.querySelector('#main-table [data-select="' + i + '"]');
+          if (cb) { cb.checked = true; cb.dispatchEvent(new Event("change", { bubbles: true })); }
+        });
+      }
+    }
   } catch (e) {
     // keep the last known values; 401 is handled inside api()
   }
@@ -1806,7 +2568,7 @@ function init() {
   });
   window.addEventListener("hashchange", () => { addMode = null; if (S) render(); });
   load().then(() => {
-    if (!trafficTimer) trafficTimer = setInterval(pollTraffic, 2000);
+    if (!trafficTimer) trafficTimer = setInterval(pollTraffic, 1000);
   }).catch((e) => {
     $("#content").innerHTML = '<div class="wndw"><div class="wndw--titlebar bg-medium"><h1 id="title" class="wndw--titlebar--title"><span>RouterWR</span></h1></div><div class="content"><div class="panel"><div class="unsupported">Cannot load state: ' + esc(e.message) + "</div></div></div></div>";
     const startup = $("#startup");

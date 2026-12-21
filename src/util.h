@@ -4,9 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define RW_VERSION "0.17.0"
+#define RW_VERSION "0.24.0"
 #define RW_NAME "RouterWR"
-#define RW_BUILD_DATE "2026-12-17"
+#define RW_BUILD_DATE "2026-12-21"
 
 void rw_strlcpy(char *dst, const char *src, size_t n);
 char *rw_strdup(const char *s);
@@ -17,6 +17,11 @@ int rw_parse_ipv4(const char *s, uint32_t *out);
 int rw_parse_mac(const char *s, unsigned char mac[6]);
 void rw_format_mac(const unsigned char mac[6], char *out, size_t n);
 int rw_parse_duration(const char *s, int *seconds);
+
+/* Set by --service: run as a full router on a normal Linux boot (systemd,
+ * OpenRC, container entrypoint) instead of requiring PID 1. Hardware access
+ * (netlink, iptables, sysctls) is enabled when running as root. */
+extern int rw_service_mode;
 int rw_parse_pool(const char *s, uint32_t *start, uint32_t *end);
 uint32_t rw_prefix_to_mask(int prefix);
 int rw_mask_to_prefix(uint32_t mask);
@@ -30,9 +35,37 @@ int rw_file_exists(const char *path);
 int rw_random_bytes(void *buf, size_t n);
 uint32_t rw_crc32(const void *data, size_t len);
 int rw_run(char *const argv[], char *out, size_t outn);
+/* Like rw_run, but executes the exact path with an explicit argv[0] (used by
+ * multi-call xtables binaries: argv[0]="ip6tables"). */
+int rw_run_path(const char *path, const char *argv0, char *const args[],
+                char *out, size_t outn);
+
+#define RW_MAX_LOG_ACTIONS 8
+#define RW_MAX_LOG_RULES 16
+
+/* Logging destinations (memory ring, disk file, remote syslog over UDP). */
+typedef struct {
+    char name[32];
+    int target; /* 0 = memory, 1 = disk, 2 = remote */
+    char server[64];
+    int port;
+    int facility; /* syslog facility number: 16..23 = local0..local7 */
+    int disabled;
+    char comment[128];
+} rw_log_action;
+
+typedef struct {
+    char topics[96];
+    char action[32];
+    char prefix[32];
+    int disabled;
+    char comment[128];
+} rw_log_rule;
 
 void rw_log_init(const char *path);
 void rw_log_set_console(int on);
+void rw_log_set_config(const rw_log_action *actions, int nactions,
+                       const rw_log_rule *rules, int nrules);
 void rw_log(int level, const char *topic, const char *fmt, ...);
 void rw_log_print(void);
 int rw_log_count(void);

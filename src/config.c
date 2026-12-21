@@ -9,8 +9,10 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/rtnetlink.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -371,6 +373,13 @@ int config_has_default_password(void)
     return 0;
 }
 
+static void config_snmp_defaults(void)
+{
+    memset(&g_cfg.snmp, 0, sizeof(g_cfg.snmp));
+    g_cfg.snmp.port = 161;
+    rw_strlcpy(g_cfg.snmp.community, "public", sizeof(g_cfg.snmp.community));
+}
+
 static void reset_keep_physical(void)
 {
     int i;
@@ -388,6 +397,29 @@ static void reset_keep_physical(void)
     g_cfg.nleases = 0;
     g_cfg.npools = 0;
     g_cfg.ndns_static = 0;
+    g_cfg.nipv6_addrs = 0;
+    g_cfg.nipv6_routes = 0;
+    g_cfg.nipv6_neighbors = 0;
+    g_cfg.nipv6_filters = 0;
+    g_cfg.nipv6_nd = 0;
+    g_cfg.ndhcp6_clients = 0;
+    memset(g_cfg.ipv6_addrs, 0, sizeof(g_cfg.ipv6_addrs));
+    memset(g_cfg.ipv6_routes, 0, sizeof(g_cfg.ipv6_routes));
+    memset(g_cfg.ipv6_neighbors, 0, sizeof(g_cfg.ipv6_neighbors));
+    memset(g_cfg.ipv6_filters, 0, sizeof(g_cfg.ipv6_filters));
+    g_cfg.nipv6_nats = 0;
+    memset(g_cfg.ipv6_nats, 0, sizeof(g_cfg.ipv6_nats));
+    memset(g_cfg.ipv6_nd, 0, sizeof(g_cfg.ipv6_nd));
+    memset(g_cfg.dhcp6_clients, 0, sizeof(g_cfg.dhcp6_clients));
+    g_cfg.nlog_actions = 0;
+    g_cfg.nlog_rules = 0;
+    memset(g_cfg.log_actions, 0, sizeof(g_cfg.log_actions));
+    memset(g_cfg.log_rules, 0, sizeof(g_cfg.log_rules));
+    g_cfg.nsched = 0;
+    memset(g_cfg.sched, 0, sizeof(g_cfg.sched));
+    g_cfg.nnetwatch = 0;
+    memset(g_cfg.netwatch, 0, sizeof(g_cfg.netwatch));
+    config_snmp_defaults();
     memset(&g_cfg.ntp, 0, sizeof(g_cfg.ntp));
     rw_strlcpy(g_cfg.ntp.status, "disabled", sizeof(g_cfg.ntp.status));
     memset(&g_cfg.dns, 0, sizeof(g_cfg.dns));
@@ -414,11 +446,83 @@ static void reset_keep_physical(void)
     }
 }
 
+const char *config_log_target_name(int target)
+{
+    switch (target) {
+    case 0: return "memory";
+    case 1: return "disk";
+    case 2: return "remote";
+    default: return "memory";
+    }
+}
+
+const char *config_syslog_facility_name(int facility)
+{
+    static const char *local[] = {
+        "local0", "local1", "local2", "local3",
+        "local4", "local5", "local6", "local7"
+    };
+
+    switch (facility) {
+    case 0: return "kern";
+    case 1: return "user";
+    case 3: return "daemon";
+    default:
+        if (facility >= 16 && facility <= 23)
+            return local[facility - 16];
+        return "local0";
+    }
+}
+
+/* Built-in logging configuration: rules for the memory ring and the disk
+ * file (var/log/routerwr.log) plus a disabled remote syslog action. */
+void config_log_defaults(void)
+{
+    rw_log_action *a;
+    rw_log_rule *r;
+
+    memset(g_cfg.log_actions, 0, sizeof(g_cfg.log_actions));
+    memset(g_cfg.log_rules, 0, sizeof(g_cfg.log_rules));
+    g_cfg.nlog_actions = 0;
+    g_cfg.nlog_rules = 0;
+
+    a = &g_cfg.log_actions[g_cfg.nlog_actions++];
+    rw_strlcpy(a->name, "memory", sizeof(a->name));
+    a->target = 0;
+
+    a = &g_cfg.log_actions[g_cfg.nlog_actions++];
+    rw_strlcpy(a->name, "disk", sizeof(a->name));
+    a->target = 1;
+
+    a = &g_cfg.log_actions[g_cfg.nlog_actions++];
+    rw_strlcpy(a->name, "remote", sizeof(a->name));
+    a->target = 2;
+    a->port = 514;
+    a->facility = 16; /* local0 */
+    a->disabled = 1;
+
+    r = &g_cfg.log_rules[g_cfg.nlog_rules++];
+    rw_strlcpy(r->topics, "info,warning,error", sizeof(r->topics));
+    rw_strlcpy(r->action, "memory", sizeof(r->action));
+
+    r = &g_cfg.log_rules[g_cfg.nlog_rules++];
+    rw_strlcpy(r->topics, "info,warning,error", sizeof(r->topics));
+    rw_strlcpy(r->action, "disk", sizeof(r->action));
+}
+
+void config_log_sync(void)
+{
+    rw_log_set_config(g_cfg.log_actions, g_cfg.nlog_actions,
+                      g_cfg.log_rules, g_cfg.nlog_rules);
+}
+
 void config_init_defaults(void)
 {
     int i;
 
     memset(&g_cfg, 0, sizeof(g_cfg));
+    config_log_defaults();
+    config_snmp_defaults();
     rw_strlcpy(g_cfg.identity, RW_NAME, sizeof(g_cfg.identity));
     g_cfg.firewall_enabled = 1;
     g_cfg.nat_enabled = 1;
@@ -446,6 +550,7 @@ void config_init_defaults(void)
         }
     }
     config_add_user("admin", "", "full", NULL);
+    config_log_sync();
 }
 
 static int has_firewall_backend(char *path, size_t n)
@@ -571,7 +676,7 @@ void config_apply_firewall(void)
     int failed = 0;
     int allow_fw, allow_nat;
 
-    if (getpid() != 1 && getenv("ROUTERWR_FW") == NULL)
+    if (getpid() != 1 && !rw_service_mode && getenv("ROUTERWR_FW") == NULL)
         return;
     /* Firewall and NAT are licensed features. Without them the chains are
      * flushed and left at ACCEPT, so removing a license or a trial expiry
@@ -762,6 +867,187 @@ void config_apply_firewall(void)
         rw_log(2, "firewall", "backend rejected one or more rules");
 }
 
+static int has_ip6tables_backend(char *path, size_t n)
+{
+    static const char *candidates[] = {
+        "/bin/ip6tables", "/sbin/ip6tables", "/usr/bin/ip6tables",
+        "/usr/sbin/ip6tables", "/usr/local/sbin/ip6tables",
+        "/usr/local/bin/ip6tables", "/bin/ip6tables-legacy",
+        "/sbin/ip6tables-legacy", "/usr/sbin/ip6tables-legacy",
+        NULL
+    };
+    int i;
+
+    for (i = 0; candidates[i] != NULL; i++) {
+        if (access(candidates[i], X_OK) == 0) {
+            rw_strlcpy(path, candidates[i], n);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int run_ip6tables(const char *path, char *const args[])
+{
+    char out[512];
+
+    /* Always argv[0]="ip6tables" so multi-call xtables binaries and symlinks
+     * to them select the IPv6 personality. */
+    return rw_run_path(path, "ip6tables", args, out, sizeof(out));
+}
+
+void config_apply_ipv6_firewall(void)
+{
+    static int warned = 0;
+    char path[128];
+    int i;
+    int failed = 0;
+    int allow_fw;
+
+    if (getpid() != 1 && !rw_service_mode && getenv("ROUTERWR_FW") == NULL)
+        return;
+    allow_fw = license_has_feature("firewall");
+    if (!has_ip6tables_backend(path, sizeof(path))) {
+        if (!warned) {
+            rw_log(1, "firewall",
+                   "no ip6tables backend found; IPv6 rules are stored but not enforced");
+            warned = 1;
+        }
+        return;
+    }
+    warned = 0;
+    {
+        char *a1[] = { "-t", "filter", "-F", NULL };
+        char *a2[] = { "-t", "filter", "-P", "INPUT", "ACCEPT", NULL };
+        char *a3[] = { "-t", "filter", "-P", "FORWARD", "ACCEPT", NULL };
+        char *a4[] = { "-t", "filter", "-P", "OUTPUT", "ACCEPT", NULL };
+        if (run_ip6tables(path, a1) || run_ip6tables(path, a2) ||
+            run_ip6tables(path, a3) || run_ip6tables(path, a4))
+            failed = 1;
+    }
+
+    for (i = 0; i < g_cfg.nipv6_filters && !failed && allow_fw; i++) {
+        rw_filter *r = &g_cfg.ipv6_filters[i];
+        char *args[32];
+        char st_upper[64];
+        int n = 0, si;
+        const char *os;
+        const char *chain;
+
+        if (r->disabled)
+            continue;
+        for (si = 0; r->conn_state[si] && si + 1 < (int)sizeof(st_upper); si++)
+            st_upper[si] = (char)toupper((unsigned char)r->conn_state[si]);
+        st_upper[si] = '\0';
+        if (!strcmp(r->chain, "input"))
+            chain = "INPUT";
+        else if (!strcmp(r->chain, "output"))
+            chain = "OUTPUT";
+        else
+            chain = "FORWARD";
+        args[n++] = "-t";
+        args[n++] = "filter";
+        args[n++] = "-A";
+        args[n++] = (char *)chain;
+        if (r->src[0]) { args[n++] = "-s"; args[n++] = r->src; }
+        if (r->dst[0]) { args[n++] = "-d"; args[n++] = r->dst; }
+        if (r->proto[0]) { args[n++] = "-p"; args[n++] = r->proto; }
+        if (r->dst_port[0] &&
+            (!strcmp(r->proto, "tcp") || !strcmp(r->proto, "udp"))) {
+            args[n++] = "--dport";
+            args[n++] = r->dst_port;
+        }
+        if (st_upper[0]) {
+            args[n++] = "-m";
+            args[n++] = "state";
+            args[n++] = "--state";
+            args[n++] = st_upper;
+        }
+        os = r->in_if[0] ? config_if_osname(r->in_if) : NULL;
+        if (os && os[0]) { args[n++] = "-i"; args[n++] = (char *)os; }
+        os = r->out_if[0] ? config_if_osname(r->out_if) : NULL;
+        if (os && os[0]) { args[n++] = "-o"; args[n++] = (char *)os; }
+        args[n++] = "-j";
+        if (!strcmp(r->action, "drop"))
+            args[n++] = "DROP";
+        else if (!strcmp(r->action, "reject"))
+            args[n++] = "REJECT";
+        else
+            args[n++] = "ACCEPT";
+        args[n] = NULL;
+        if (run_ip6tables(path, args))
+            failed = 1;
+    }
+
+    /* NAT66 (ip6tables -t nat). Enabled by the "nat" feature. */
+    {
+        static int nat_warned = 0;
+        int allow_nat = license_has_feature("nat");
+        char *flush_nat[] = { "-t", "nat", "-F", NULL };
+        int nat_failed = 0;
+
+        if (run_ip6tables(path, flush_nat)) {
+            if (!nat_warned) {
+                rw_log(1, "firewall",
+                       "IPv6 NAT table unavailable; NAT66 rules are stored but not applied");
+                nat_warned = 1;
+            }
+        } else {
+            nat_warned = 0;
+            for (i = 0; i < g_cfg.nipv6_nats && !nat_failed && allow_nat; i++) {
+                rw_nat *r = &g_cfg.ipv6_nats[i];
+                char *args[28];
+                int n = 0;
+                const char *os;
+                const char *chain;
+
+                if (r->disabled)
+                    continue;
+                chain = strcmp(r->chain, "dstnat") == 0 ? "PREROUTING" : "POSTROUTING";
+                args[n++] = "-t";
+                args[n++] = "nat";
+                args[n++] = "-A";
+                args[n++] = (char *)chain;
+                if (r->src[0]) { args[n++] = "-s"; args[n++] = r->src; }
+                if (r->dst[0]) { args[n++] = "-d"; args[n++] = r->dst; }
+                if (r->proto[0]) { args[n++] = "-p"; args[n++] = r->proto; }
+                if (r->dst_port[0] &&
+                    (!strcmp(r->proto, "tcp") || !strcmp(r->proto, "udp"))) {
+                    args[n++] = "--dport";
+                    args[n++] = r->dst_port;
+                }
+                if (!strcmp(chain, "PREROUTING")) {
+                    os = r->in_if[0] ? config_if_osname(r->in_if) : NULL;
+                    if (os && os[0]) { args[n++] = "-i"; args[n++] = (char *)os; }
+                } else {
+                    os = r->out_if[0] ? config_if_osname(r->out_if) : NULL;
+                    if (os && os[0]) { args[n++] = "-o"; args[n++] = (char *)os; }
+                }
+                args[n++] = "-j";
+                if (!strcmp(r->action, "masquerade")) {
+                    args[n++] = "MASQUERADE";
+                } else if (!strcmp(r->action, "src-nat")) {
+                    args[n++] = "SNAT";
+                    args[n++] = "--to-source";
+                    args[n++] = r->to_addr;
+                } else {
+                    args[n++] = "DNAT";
+                    args[n++] = "--to-destination";
+                    args[n++] = r->to_addr;
+                }
+                args[n] = NULL;
+                if (run_ip6tables(path, args))
+                    nat_failed = 1;
+            }
+            if (nat_failed)
+                rw_log(2, "firewall", "backend rejected one or more NAT66 rules");
+        }
+    }
+
+    if (failed)
+        rw_log(2, "firewall", "backend rejected one or more IPv6 rules");
+}
+
 static void export_kv(FILE *f, const char *key, const char *value)
 {
     if (value == NULL || value[0] == '\0')
@@ -910,9 +1196,61 @@ void config_export(FILE *out)
             fprintf(out, " interface=\"%s\"", r->iface);
         if (r->distance > 0 && r->distance != 1)
             fprintf(out, " distance=%d", r->distance);
+        if (!strcmp(r->check_gateway, "ping"))
+            fprintf(out, " check-gateway=ping");
         if (r->disabled)
             fprintf(out, " disabled=yes");
         export_comment(out, r->comment);
+        fprintf(out, "\n");
+    }
+    /* IPv6 Neighbor Discovery (Router Advertisement) */
+    for (i = 0; i < g_cfg.nipv6_nd; i++) {
+        rw_ipv6_nd *d = &g_cfg.ipv6_nd[i];
+        fprintf(out, "/ipv6 nd add interface=\"%s\"", d->iface);
+        if (d->prefix[0] != '\0')
+            fprintf(out, " prefix=\"%s\"", d->prefix);
+        if (d->ra_interval != 30)
+            fprintf(out, " ra-interval=%d", d->ra_interval);
+        if (d->ra_lifetime != 1800)
+            fprintf(out, " ra-lifetime=%d", d->ra_lifetime);
+        if (d->hop_limit != 64)
+            fprintf(out, " hop-limit=%d", d->hop_limit);
+        if (d->mtu > 0)
+            fprintf(out, " mtu=%d", d->mtu);
+        if (d->managed)
+            fprintf(out, " managed-address-configuration=yes");
+        if (d->other)
+            fprintf(out, " other-configuration=yes");
+        if (d->reachable_time > 0)
+            fprintf(out, " reachable-time=%d", d->reachable_time);
+        if (d->retrans_time > 0)
+            fprintf(out, " retransmit-time=%d", d->retrans_time);
+        if (d->valid_lifetime != 2592000)
+            fprintf(out, " prefix-valid-lifetime=%d", d->valid_lifetime);
+        if (d->preferred_lifetime != 604800)
+            fprintf(out, " prefix-preferred-lifetime=%d", d->preferred_lifetime);
+        if (!d->autonomous)
+            fprintf(out, " autonomous=no");
+        if (!d->on_link)
+            fprintf(out, " on-link=no");
+        if (strcmp(d->preference, "medium") != 0 && d->preference[0])
+            fprintf(out, " ra-preference=%s", d->preference);
+        if (d->disabled)
+            fprintf(out, " disabled=yes");
+        export_comment(out, d->comment);
+        fprintf(out, "\n");
+    }
+    /* IPv6 DHCP client */
+    for (i = 0; i < g_cfg.ndhcp6_clients; i++) {
+        rw_dhcp6_client *c = &g_cfg.dhcp6_clients[i];
+        fprintf(out, "/ipv6 dhcp-client add interface=\"%s\"", c->interface);
+        if (strcmp(c->request, "address,prefix") != 0 && c->request[0])
+            fprintf(out, " request=%s", c->request);
+        if (c->prefix_iface[0] != '\0')
+            fprintf(out, " prefix-interface=\"%s\"", c->prefix_iface);
+        if (c->disabled)
+            fprintf(out, " disabled=yes");
+        export_comment(out, c->comment);
         fprintf(out, "\n");
     }
 
@@ -938,6 +1276,38 @@ void config_export(FILE *out)
         export_kv(out, "in-interface", r->in_if);
         export_kv(out, "out-interface", r->out_if);
         export_kv(out, "connection-state", r->conn_state);
+        if (r->disabled)
+            fprintf(out, " disabled=yes");
+        export_comment(out, r->comment);
+        fprintf(out, "\n");
+    }
+    for (i = 0; i < g_cfg.nipv6_filters; i++) {
+        rw_filter *r = &g_cfg.ipv6_filters[i];
+        fprintf(out, "/ipv6 firewall filter add chain=\"%s\" action=\"%s\"",
+                r->chain, r->action);
+        export_kv(out, "src-address", r->src);
+        export_kv(out, "dst-address", r->dst);
+        export_kv(out, "protocol", r->proto);
+        export_kv(out, "dst-port", r->dst_port);
+        export_kv(out, "in-interface", r->in_if);
+        export_kv(out, "out-interface", r->out_if);
+        export_kv(out, "connection-state", r->conn_state);
+        if (r->disabled)
+            fprintf(out, " disabled=yes");
+        export_comment(out, r->comment);
+        fprintf(out, "\n");
+    }
+    for (i = 0; i < g_cfg.nipv6_nats; i++) {
+        rw_nat *r = &g_cfg.ipv6_nats[i];
+        fprintf(out, "/ipv6 firewall nat add chain=\"%s\" action=\"%s\"",
+                r->chain, r->action);
+        export_kv(out, "src-address", r->src);
+        export_kv(out, "dst-address", r->dst);
+        export_kv(out, "protocol", r->proto);
+        export_kv(out, "dst-port", r->dst_port);
+        export_kv(out, "in-interface", r->in_if);
+        export_kv(out, "out-interface", r->out_if);
+        export_kv(out, "to-addresses", r->to_addr);
         if (r->disabled)
             fprintf(out, " disabled=yes");
         export_comment(out, r->comment);
@@ -1035,8 +1405,14 @@ void config_export(FILE *out)
     }
     for (i = 0; i < g_cfg.ndns_static; i++) {
         rw_dns_static *d = &g_cfg.dns_static[i];
-        fprintf(out, "/ip dns static add name=\"%s\" address=\"%s\"",
-                d->name, d->address);
+        const char *p;
+        fprintf(out, "/ip dns static add name=\"%s\" address=\"", d->name);
+        for (p = d->address; *p; p++) {
+            if (*p == '"' || *p == '\\')
+                fputc('\\', out);
+            fputc(*p, out);
+        }
+        fprintf(out, "\"");
         if (d->type[0] != '\0' && strcmp(d->type, "A") != 0)
             fprintf(out, " type=%s", d->type);
         if (d->ttl > 0 && d->ttl != 3600)
@@ -1059,6 +1435,73 @@ void config_export(FILE *out)
         fprintf(out, "/system ntp client set enabled=%s",
                 g_cfg.ntp.enabled ? "yes" : "no");
         export_kv(out, "servers", servers);
+        fprintf(out, "\n");
+    }
+    for (i = 0; i < g_cfg.nlog_actions; i++) {
+        rw_log_action *a = &g_cfg.log_actions[i];
+        fprintf(out, "/system logging action add");
+        export_kv(out, "name", a->name);
+        export_kv(out, "target", config_log_target_name(a->target));
+        if (a->target == 2 && a->server[0] != '\0') {
+            char addr[80];
+            snprintf(addr, sizeof(addr), "%s:%d", a->server,
+                     a->port > 0 ? a->port : 514);
+            export_kv(out, "remote-address", addr);
+            export_kv(out, "syslog-facility",
+                      config_syslog_facility_name(a->facility));
+        }
+        if (a->disabled)
+            fprintf(out, " disabled=yes");
+        export_comment(out, a->comment);
+        fprintf(out, "\n");
+    }
+    for (i = 0; i < g_cfg.nlog_rules; i++) {
+        rw_log_rule *r = &g_cfg.log_rules[i];
+        fprintf(out, "/system logging add");
+        export_kv(out, "topics", r->topics);
+        export_kv(out, "action", r->action);
+        export_kv(out, "prefix", r->prefix);
+        if (r->disabled)
+            fprintf(out, " disabled=yes");
+        export_comment(out, r->comment);
+        fprintf(out, "\n");
+    }
+    for (i = 0; i < g_cfg.nsched; i++) {
+        rw_sched *s = &g_cfg.sched[i];
+        char iv[32];
+        rw_fmt_duration((uint64_t)s->interval, iv, sizeof(iv));
+        fprintf(out, "/system scheduler add");
+        export_kv(out, "name", s->name);
+        export_kv(out, "interval", iv);
+        export_kv(out, "on-event", s->on_event);
+        if (s->disabled)
+            fprintf(out, " disabled=yes");
+        export_comment(out, s->comment);
+        fprintf(out, "\n");
+    }
+    for (i = 0; i < g_cfg.nnetwatch; i++) {
+        rw_netwatch *n = &g_cfg.netwatch[i];
+        char iv[32];
+        rw_fmt_duration((uint64_t)n->interval, iv, sizeof(iv));
+        fprintf(out, "/tool netwatch add");
+        export_kv(out, "host", n->host);
+        export_kv(out, "interval", iv);
+        export_kv(out, "up-script", n->up_script);
+        export_kv(out, "down-script", n->down_script);
+        if (n->disabled)
+            fprintf(out, " disabled=yes");
+        export_comment(out, n->comment);
+        fprintf(out, "\n");
+    }
+    if (g_cfg.snmp.enabled || g_cfg.snmp.port != 161 ||
+        strcmp(g_cfg.snmp.community, "public") != 0 ||
+        g_cfg.snmp.contact[0] != '\0' || g_cfg.snmp.location[0] != '\0') {
+        fprintf(out, "/snmp set enabled=%s", g_cfg.snmp.enabled ? "yes" : "no");
+        if (g_cfg.snmp.port != 161)
+            fprintf(out, " port=%d", g_cfg.snmp.port);
+        export_kv(out, "community", g_cfg.snmp.community);
+        export_kv(out, "contact", g_cfg.snmp.contact);
+        export_kv(out, "location", g_cfg.snmp.location);
         fprintf(out, "\n");
     }
 }
@@ -1100,9 +1543,11 @@ int config_save(void)
     return 0;
 }
 
-int config_load(void)
+/* Replays a configuration script (the running config or a backup) on top of
+ * fresh defaults. Keeps the physical interfaces. When must_exist is 0 a
+ * missing file is not an error (first boot). */
+static int config_load_from(const char *path, int must_exist)
 {
-    char path[512];
     FILE *f;
     char *line = NULL;
     size_t cap = 0;
@@ -1110,10 +1555,9 @@ int config_load(void)
     int errors = 0;
     int lineno = 0;
 
-    rw_strlcpy(path, board_config_path(), sizeof(path));
     f = fopen(path, "r");
     if (f == NULL)
-        return 0;
+        return must_exist ? -1 : 0;
 
     reset_keep_physical();
     cli_replay_begin();
@@ -1130,9 +1574,107 @@ int config_load(void)
     cli_replay_end();
     free(line);
     fclose(f);
+    /* Configurations written before logging actions existed carry no logging
+     * lines; in that case keep the built-in actions and rules. */
+    if (g_cfg.nlog_actions == 0)
+        config_log_defaults();
+    config_log_sync();
     if (errors)
         rw_log(1, "config", "%d configuration line(s) rejected", errors);
     return errors ? -1 : 0;
+}
+
+int config_load(void)
+{
+    return config_load_from(board_config_path(), 0);
+}
+
+int config_load_file(const char *path)
+{
+    if (path == NULL || path[0] == '\0')
+        return -1;
+    return config_load_from(path, 1);
+}
+
+/* Backups are stored next to the running configuration named
+ * routerwr-<name>.conf. */
+int config_backup_path(const char *name, char *out, size_t n)
+{
+    char dir[512];
+    char *slash;
+
+    if (name == NULL || name[0] == '\0' || out == NULL || n == 0)
+        return -1;
+    rw_strlcpy(dir, board_config_path(), sizeof(dir));
+    slash = strrchr(dir, '/');
+    if (slash != NULL)
+        *slash = '\0';
+    else
+        dir[0] = '\0';
+    if (dir[0] != '\0')
+        snprintf(out, n, "%s/routerwr-%s.conf", dir, name);
+    else
+        snprintf(out, n, "routerwr-%s.conf", name);
+    return 0;
+}
+
+static int backup_name_cmp(const void *a, const void *b)
+{
+    return strcmp(((const rw_backup_info *)a)->name,
+                  ((const rw_backup_info *)b)->name);
+}
+
+int config_list_backups(rw_backup_info *out, int max)
+{
+    char dir[512];
+    char *slash;
+    DIR *d;
+    struct dirent *ent;
+    int n = 0;
+    size_t plen = strlen("routerwr-");
+    size_t slen = strlen(".conf");
+
+    if (out == NULL || max <= 0)
+        return 0;
+    rw_strlcpy(dir, board_config_path(), sizeof(dir));
+    slash = strrchr(dir, '/');
+    if (slash != NULL)
+        *slash = '\0';
+    else
+        rw_strlcpy(dir, ".", sizeof(dir));
+    d = opendir(dir[0] ? dir : ".");
+    if (d == NULL)
+        return 0;
+    while ((ent = readdir(d)) != NULL && n < max) {
+        const char *nm = ent->d_name;
+        size_t len = strlen(nm);
+        char full[1024];
+        struct stat st;
+        size_t nlen;
+
+        if (len <= plen + slen)
+            continue;
+        if (strncmp(nm, "routerwr-", plen) != 0)
+            continue;
+        if (strcmp(nm + len - slen, ".conf") != 0)
+            continue;
+        nlen = len - plen - slen;
+        if (nlen == 0 || nlen >= sizeof(out[n].name))
+            continue;
+        snprintf(full, sizeof(full), "%s/%s", dir[0] ? dir : ".", nm);
+        if (stat(full, &st) != 0)
+            continue;
+        memset(&out[n], 0, sizeof(out[n]));
+        memcpy(out[n].name, nm + plen, nlen);
+        out[n].name[nlen] = '\0';
+        out[n].size = (long)st.st_size;
+        out[n].mtime = st.st_mtime;
+        n++;
+    }
+    closedir(d);
+    if (n > 1)
+        qsort(out, (size_t)n, sizeof(out[0]), backup_name_cmp);
+    return n;
 }
 
 void config_bringup(void)
@@ -1246,7 +1788,7 @@ int config_apply_routes(void)
     int errors = 0;
 
     config_lock();
-    if (getpid() != 1 && getenv("ROUTERWR_ROUTES") == NULL) {
+    if (getpid() != 1 && !rw_service_mode && getenv("ROUTERWR_ROUTES") == NULL) {
         config_unlock();
         return 0;
     }
@@ -1374,6 +1916,332 @@ int config_apply_routes(void)
     return errors ? -1 : 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* Kernel IPv6 address/route manager (stateless reconcile)             */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    struct in6_addr dst;
+    int prefix;
+    int has_gw;
+    struct in6_addr gw;
+    char oif[32];
+    int metric;
+} rw_v6_key;
+
+typedef struct {
+    rw_v6_key k;
+    int idx;
+} rw_v6_want;
+
+static int ipv6_parse_prefix(const char *s, struct in6_addr *net, int *prefix)
+{
+    char tmp[128];
+    char *slash, *end;
+    long p = 128;
+
+    if (s == NULL || s[0] == '\0' || strlen(s) >= sizeof(tmp))
+        return -1;
+    rw_strlcpy(tmp, s, sizeof(tmp));
+    slash = strchr(tmp, '/');
+    if (slash != NULL) {
+        *slash = '\0';
+        if (slash[1] == '\0')
+            return -1;
+        p = strtol(slash + 1, &end, 10);
+        if (*end != '\0' || p < 0 || p > 128)
+            return -1;
+    }
+    if (inet_pton(AF_INET6, tmp, net) != 1)
+        return -1;
+    *prefix = (int)p;
+    return 0;
+}
+
+static void ipv6_mask(struct in6_addr *a, int prefix)
+{
+    unsigned char *b = (unsigned char *)a;
+    int full = prefix / 8;
+    int rem = prefix % 8;
+    int i;
+
+    for (i = full + (rem ? 1 : 0); i < 16; i++)
+        b[i] = 0;
+    if (rem && full < 16)
+        b[full] &= (unsigned char)(0xff << (8 - rem));
+}
+
+static int ipv6_prefix_contains(const struct in6_addr *net, int prefix,
+                                const struct in6_addr *addr)
+{
+    const unsigned char *a = (const unsigned char *)net;
+    const unsigned char *b = (const unsigned char *)addr;
+    int full = prefix / 8;
+    int rem = prefix % 8;
+    int i;
+
+    for (i = 0; i < full; i++)
+        if (a[i] != b[i])
+            return 0;
+    if (rem) {
+        unsigned char mask = (unsigned char)(0xff << (8 - rem));
+        if ((a[full] & mask) != (b[full] & mask))
+            return 0;
+    }
+    return 1;
+}
+
+/* Explicit interface wins; otherwise find one of our IPv6 addresses whose
+ * prefix contains the gateway. */
+static int route6_iface_osname(const rw_ipv6_route *r, char *out, size_t n)
+{
+    rw_iface *ifp;
+    struct in6_addr gwa;
+    int i;
+
+    if (out == NULL || n == 0)
+        return -1;
+    out[0] = '\0';
+    if (r->iface[0]) {
+        ifp = config_find_if(r->iface);
+        if (ifp == NULL)
+            return -1;
+        rw_strlcpy(out, ifp->osname, n);
+        return 0;
+    }
+    if (!r->gateway[0] || !strcmp(r->gateway, "::"))
+        return -1;
+    if (inet_pton(AF_INET6, r->gateway, &gwa) != 1)
+        return -1;
+    for (i = 0; i < g_cfg.nipv6_addrs; i++) {
+        rw_ipv6_addr *a = &g_cfg.ipv6_addrs[i];
+        struct in6_addr anet;
+        int prefix;
+
+        if (a->disabled)
+            continue;
+        if (ipv6_parse_prefix(a->address, &anet, &prefix) != 0)
+            continue;
+        if (!ipv6_prefix_contains(&anet, prefix, &gwa))
+            continue;
+        ifp = config_find_if(a->iface);
+        if (ifp == NULL)
+            continue;
+        rw_strlcpy(out, ifp->osname, n);
+        return 0;
+    }
+    return -1;
+}
+
+static int v6_key_eq(const rw_v6_key *a, const rw_v6_key *b)
+{
+    return a->prefix == b->prefix &&
+           memcmp(&a->dst, &b->dst, sizeof(a->dst)) == 0 &&
+           a->has_gw == b->has_gw &&
+           (!a->has_gw || memcmp(&a->gw, &b->gw, sizeof(a->gw)) == 0) &&
+           a->metric == b->metric && !strcmp(a->oif, b->oif);
+}
+
+/* Reconcile configured IPv6 addresses and routes with the kernel. The
+ * reconcile is stateless (reads the live kernel tables through netlink) so
+ * CLI one-shot invocations, the serial console and the web service all get
+ * the same result, including removing addresses/routes that were disabled
+ * or removed from the configuration. */
+int config_apply_ipv6(void)
+{
+    rw_v6_want want[RW_MAX_IPV6_ROUTE];
+    int nwant = 0;
+    rw_ipv6_route_live live[RW_MAX_IPV6_ROUTE_LIVE];
+    int nlive;
+    rw_ipv6_live laddr[RW_MAX_IPV6_LIVE];
+    int nladdr;
+    int i, a, w;
+    int errors = 0;
+    int added_ok = 0;
+    int locked;
+
+    if (getpid() != 1 && !rw_service_mode && getenv("ROUTERWR_IPV6") == NULL)
+        return 0;
+    if (!rw_hw_allowed())
+        return 0;
+    locked = license_locked();
+    config_lock();
+
+    for (i = 0; i < g_cfg.nipv6_routes; i++)
+        g_cfg.ipv6_routes[i].active = 0;
+
+    /* Addresses: drop live global addresses that are no longer wanted. */
+    nladdr = net_ipv6_addr_list(laddr, RW_MAX_IPV6_LIVE);
+    for (a = 0; a < nladdr; a++) {
+        struct in6_addr la;
+        int lprefix, want_it = 0;
+        char del[96];
+        char err[128];
+
+        if (inet_pton(AF_INET6, laddr[a].address, &la) != 1)
+            continue;
+        if (IN6_IS_ADDR_LINKLOCAL(&la) || IN6_IS_ADDR_LOOPBACK(&la) ||
+            IN6_IS_ADDR_MULTICAST(&la) || IN6_IS_ADDR_UNSPECIFIED(&la))
+            continue;
+        if (!strcmp(laddr[a].iface, "lo"))
+            continue;
+        lprefix = laddr[a].prefix;
+        for (i = 0; i < g_cfg.nipv6_addrs; i++) {
+            rw_ipv6_addr *c = &g_cfg.ipv6_addrs[i];
+            rw_iface *ifp;
+            struct in6_addr ca;
+            int cprefix;
+
+            if (c->disabled)
+                continue;
+            ifp = config_find_if(c->iface);
+            if (ifp == NULL || strcmp(ifp->osname, laddr[a].iface))
+                continue;
+            if (ipv6_parse_prefix(c->address, &ca, &cprefix) != 0)
+                continue;
+            if (cprefix == lprefix && memcmp(&ca, &la, sizeof(la)) == 0) {
+                want_it = 1;
+                break;
+            }
+        }
+        if (want_it)
+            continue;
+        snprintf(del, sizeof(del), "%.45s/%d", laddr[a].address, lprefix);
+        if (net_ip6_del(laddr[a].iface, del, err, sizeof(err)) != 0) {
+            rw_log(2, "ipv6", "cannot remove address %s on %s: %s",
+                   del, laddr[a].iface, err);
+            errors++;
+        }
+    }
+    for (i = 0; i < g_cfg.nipv6_addrs; i++) {
+        rw_ipv6_addr *c = &g_cfg.ipv6_addrs[i];
+        rw_iface *ifp;
+        char err[128];
+
+        if (c->disabled)
+            continue;
+        ifp = config_find_if(c->iface);
+        if (ifp == NULL || !net_if_present(ifp->osname))
+            continue;
+        if (net_ip6_add(ifp->osname, c->address, err, sizeof(err)) != 0) {
+            rw_log(2, "ipv6", "cannot add address %s on %s: %s",
+                   c->address, ifp->osname, err);
+            errors++;
+        } else {
+            added_ok++;
+        }
+    }
+
+    /* Desired routes. */
+    for (i = 0; i < g_cfg.nipv6_routes; i++) {
+        rw_ipv6_route *r = &g_cfg.ipv6_routes[i];
+        rw_v6_key k;
+        char osname[64];
+        rw_iface *oifp;
+        int has_gw;
+
+        if (r->disabled)
+            continue;
+        if (r->dynamic) {
+            r->reachable = 1;
+        } else if (!strcmp(r->check_gateway, "ping") && !r->reachable) {
+            continue;
+        }
+        memset(&k, 0, sizeof(k));
+        if (ipv6_parse_prefix(r->dst, &k.dst, &k.prefix) != 0)
+            continue;
+        ipv6_mask(&k.dst, k.prefix);
+        k.metric = r->distance > 0 ? r->distance : 1;
+        has_gw = r->gateway[0] != '\0' && strcmp(r->gateway, "::") != 0;
+        if (has_gw) {
+            if (inet_pton(AF_INET6, r->gateway, &k.gw) != 1)
+                continue;
+            k.has_gw = 1;
+        }
+        if (route6_iface_osname(r, osname, sizeof(osname)) == 0) {
+            oifp = config_find_if_os(osname);
+            if (oifp != NULL && oifp->disabled)
+                continue;
+            if (!net_if_is_up(osname))
+                continue;
+            rw_strlcpy(k.oif, osname, sizeof(k.oif));
+        } else if (!has_gw || r->iface[0]) {
+            continue;
+        }
+        if (!k.has_gw && !k.oif[0])
+            continue;
+        if (nwant < RW_MAX_IPV6_ROUTE) {
+            want[nwant].k = k;
+            want[nwant].idx = i;
+            nwant++;
+        }
+    }
+
+    /* Drop kernel static routes that are no longer desired. */
+    nlive = net_route6_list(live, RW_MAX_IPV6_ROUTE_LIVE);
+    for (a = 0; a < nlive; a++) {
+        rw_v6_key k;
+        int found = 0;
+        char err[128];
+
+        if (live[a].proto != RTPROT_STATIC)
+            continue;
+        memset(&k, 0, sizeof(k));
+        if (ipv6_parse_prefix(live[a].dst, &k.dst, &k.prefix) != 0)
+            continue;
+        ipv6_mask(&k.dst, k.prefix);
+        if (live[a].gateway[0]) {
+            if (inet_pton(AF_INET6, live[a].gateway, &k.gw) != 1)
+                continue;
+            k.has_gw = 1;
+        }
+        rw_strlcpy(k.oif, live[a].iface, sizeof(k.oif));
+        k.metric = live[a].metric > 0 ? live[a].metric : 1;
+        for (w = 0; w < nwant; w++) {
+            if (v6_key_eq(&k, &want[w].k)) {
+                found = 1;
+                break;
+            }
+        }
+        if (found)
+            continue;
+        if (net_route6_del(live[a].dst, live[a].gateway, live[a].iface,
+                           live[a].metric, 0, err, sizeof(err)) != 0) {
+            rw_log(2, "ipv6", "cannot remove route %s: %s", live[a].dst, err);
+            errors++;
+        }
+    }
+
+    /* Apply every desired route (idempotent CREATE|REPLACE). */
+    for (w = 0; w < nwant; w++) {
+        char a6[64], full[96], gstr[64], err[128];
+
+        if (inet_ntop(AF_INET6, &want[w].k.dst, a6, sizeof(a6)) == NULL)
+            continue;
+        snprintf(full, sizeof(full), "%.45s/%d", a6, want[w].k.prefix);
+        if (want[w].k.has_gw)
+            inet_ntop(AF_INET6, &want[w].k.gw, gstr, sizeof(gstr));
+        else
+            gstr[0] = '\0';
+        if (net_route6_add(full, gstr, want[w].k.oif, want[w].k.metric, 0,
+                           err, sizeof(err)) == 0) {
+            g_cfg.ipv6_routes[want[w].idx].active = 1;
+        } else {
+            rw_log(2, "ipv6", "cannot add route %s via %s: %s", full,
+                   gstr[0] ? gstr : (want[w].k.oif[0] ? want[w].k.oif : "?"),
+                   err);
+            errors++;
+        }
+    }
+
+    /* Enable IPv6 forwarding while IPv6 is configured and the router is not
+     * locked by licensing; a locked router stops forwarding on both families. */
+    net_ipv6_forward_set((!locked && added_ok > 0) ? 1 : 0);
+
+    config_unlock();
+    return errors ? -1 : 0;
+}
+
 void config_route_health_tick(void)
 {
     struct {
@@ -1467,6 +2335,124 @@ void config_route_health_tick(void)
         }
         config_unlock();
     }
+
+    /* IPv6 check-gateway=ping probes. */
+    {
+        struct {
+            int idx;
+            char dst[64];
+            char gateway[64];
+            char osname[64];
+            int can_ping;
+        } probes6[RW_MAX_IPV6_ROUTE];
+        int nprobes6 = 0, p6;
+
+        config_lock();
+        for (i = 0; i < g_cfg.nipv6_routes; i++) {
+            rw_ipv6_route *r = &g_cfg.ipv6_routes[i];
+            char osname[64];
+
+            if (r->disabled || r->dynamic)
+                continue;
+            if (strcmp(r->check_gateway, "ping") != 0)
+                continue;
+            if (!multiwan) {
+                /* Without the multiwan feature check-gateway routes are
+                 * treated as always reachable: no probing/failover. */
+                if (!r->reachable) {
+                    r->reachable = 1;
+                    r->probe_fail = 0;
+                }
+                continue;
+            }
+            if (r->gateway[0] == '\0' || strchr(r->gateway, ':') == NULL)
+                continue;
+            if (nprobes6 >= RW_MAX_IPV6_ROUTE)
+                break;
+            probes6[nprobes6].idx = i;
+            rw_strlcpy(probes6[nprobes6].dst, r->dst,
+                       sizeof(probes6[nprobes6].dst));
+            rw_strlcpy(probes6[nprobes6].gateway, r->gateway,
+                       sizeof(probes6[nprobes6].gateway));
+            probes6[nprobes6].osname[0] = '\0';
+            probes6[nprobes6].can_ping = 0;
+            if (route6_iface_osname(r, osname, sizeof(osname)) == 0) {
+                rw_iface *ifp = config_find_if_os(osname);
+                if (ifp != NULL && !ifp->disabled && net_if_is_up(osname)) {
+                    rw_strlcpy(probes6[nprobes6].osname, osname,
+                               sizeof(probes6[nprobes6].osname));
+                    probes6[nprobes6].can_ping = 1;
+                }
+            }
+            nprobes6++;
+        }
+        config_unlock();
+
+        for (p6 = 0; p6 < nprobes6; p6++) {
+            int reachable = 0;
+
+            if (probes6[p6].can_ping &&
+                net_ping_gateway6(probes6[p6].osname, probes6[p6].gateway,
+                                  600) == 0)
+                reachable = 1;
+            config_lock();
+            i = probes6[p6].idx;
+            if (i >= 0 && i < g_cfg.nipv6_routes) {
+                rw_ipv6_route *r = &g_cfg.ipv6_routes[i];
+                if (!r->disabled && !r->dynamic &&
+                    !strcmp(r->check_gateway, "ping") &&
+                    !strcmp(r->dst, probes6[p6].dst) &&
+                    !strcmp(r->gateway, probes6[p6].gateway)) {
+                    if (reachable) {
+                        if (!r->reachable) {
+                            r->reachable = 1;
+                            rw_log(0, "ipv6", "gateway %s reachable%s%s%s",
+                                   r->gateway, r->comment[0] ? " (" : "",
+                                   r->comment[0] ? r->comment : "",
+                                   r->comment[0] ? ")" : "");
+                        }
+                        r->probe_fail = 0;
+                    } else {
+                        if (r->probe_fail < 1000)
+                            r->probe_fail++;
+                        if (r->reachable && r->probe_fail >= 2) {
+                            r->reachable = 0;
+                            rw_log(1, "ipv6", "gateway %s unreachable%s%s%s",
+                                   r->gateway, r->comment[0] ? " (" : "",
+                                   r->comment[0] ? r->comment : "",
+                                   r->comment[0] ? ")" : "");
+                        }
+                    }
+                }
+            }
+            config_unlock();
+        }
+    }
     config_apply_routes();
+    config_apply_ipv6();
+}
+
+void config_remove_ipv6_owner(const char *owner)
+{
+    int i, removed = 0;
+
+    if (owner == NULL)
+        return;
+    config_lock();
+    for (i = 0; i < g_cfg.nipv6_addrs;) {
+        rw_ipv6_addr *a = &g_cfg.ipv6_addrs[i];
+        if (a->dynamic && !strcmp(a->owner, owner)) {
+            memmove(&g_cfg.ipv6_addrs[i], &g_cfg.ipv6_addrs[i + 1],
+                    sizeof(g_cfg.ipv6_addrs[0]) *
+                    (size_t)(g_cfg.nipv6_addrs - i - 1));
+            g_cfg.nipv6_addrs--;
+            removed = 1;
+            continue;
+        }
+        i++;
+    }
+    config_unlock();
+    if (removed)
+        config_apply_ipv6();
 }
 

@@ -14,6 +14,8 @@
 #include <linux/rtnetlink.h>
 #include <linux/sockios.h>
 #include <net/if.h>
+#include <netdb.h>
+#include <netinet/icmp6.h>
 #include <netinet/ip.h>
 #include <netinet/ip_icmp.h>
 #include <poll.h>
@@ -168,6 +170,34 @@ int net_if_stat(const char *osname, rw_ifstat *st)
     read_uint_file(path, &st->rx_bytes);
     snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/tx_bytes", osname);
     read_uint_file(path, &st->tx_bytes);
+    return 0;
+}
+
+/* Fast path for the periodic traffic poll: presence, link state and byte
+ * counters with a single ioctl and two counter reads per interface instead of
+ * the full net_if_stat() (MTU, MAC, speed, duplex, operstate). */
+int net_if_counters(const char *osname, int *present, int *up,
+                    uint64_t *rx_bytes, uint64_t *tx_bytes)
+{
+    struct ifreq ifr;
+    char path[256];
+
+    *present = 0;
+    *up = 0;
+    *rx_bytes = 0;
+    *tx_bytes = 0;
+    if (net_open() != 0)
+        return -1;
+    memset(&ifr, 0, sizeof(ifr));
+    rw_strlcpy(ifr.ifr_name, osname, IFNAMSIZ);
+    if (ioctl(g_sock, SIOCGIFFLAGS, &ifr) != 0)
+        return -1;
+    *present = 1;
+    *up = (ifr.ifr_flags & IFF_UP) ? 1 : 0;
+    snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/rx_bytes", osname);
+    read_uint_file(path, rx_bytes);
+    snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/tx_bytes", osname);
+    read_uint_file(path, tx_bytes);
     return 0;
 }
 
@@ -341,6 +371,9 @@ done:
     return ret;
 }
 
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
 static void nl_addattr(struct nlmsghdr *nlh, size_t maxlen, int type,
                        const void *data, size_t alen)
 {
@@ -365,11 +398,6 @@ static int parse_cidr4(const char *s, struct in_addr *addr, int *prefix,
 
     if (s == NULL)
         goto bad;
-    if (strchr(s, ':') != NULL) {
-        if (err)
-            snprintf(err, errn, "IPv6 is not implemented yet");
-        return -1;
-    }
     rw_strlcpy(tmp, s, sizeof(tmp));
     slash = strchr(tmp, '/');
     if (slash != NULL) {
@@ -502,11 +530,6 @@ static int route_talk(int type, const char *dst, const char *gateway,
     }
     if (!blackhole && gateway != NULL && gateway[0] != '\0' &&
         strcmp(gateway, "0.0.0.0") != 0) {
-        if (strchr(gateway, ':') != NULL) {
-            if (err)
-                snprintf(err, errn, "IPv6 gateways are not implemented yet");
-            return -1;
-        }
         if (inet_pton(AF_INET, gateway, &gwaddr) != 1) {
             if (err)
                 snprintf(err, errn, "bad gateway: %s", gateway);
@@ -579,6 +602,518 @@ int net_route_del(const char *dst, const char *gateway, const char *iface,
     }
     return route_talk(RTM_DELROUTE, dst, gateway, iface, metric, blackhole,
                       0, err, errn);
+}
+
+/* ------------------------------------------------------------------ */
+/* IPv6 (netlink)                                                      */
+/* ------------------------------------------------------------------ */
+
+static int parse_cidr6(const char *s, struct in6_addr *addr, int *prefix,
+                       char *err, size_t errn)
+{
+    char tmp[128];
+    char *slash;
+    char *end;
+
+    if (s == NULL)
+        goto bad;
+    if (strlen(s) >= sizeof(tmp))
+        goto bad;
+    rw_strlcpy(tmp, s, sizeof(tmp));
+    slash = strchr(tmp, '/');
+    if (slash != NULL) {
+        long p;
+        *slash = '\0';
+        if (slash[1] == '\0')
+            goto bad;
+        p = strtol(slash + 1, &end, 10);
+        if (*end != '\0' || p < 0 || p > 128)
+            goto bad;
+        *prefix = (int)p;
+    } else {
+        *prefix = 128;
+    }
+    if (inet_pton(AF_INET6, tmp, addr) != 1)
+        goto bad;
+    return 0;
+bad:
+    if (err)
+        snprintf(err, errn, "bad IPv6 address: %s", s ? s : "");
+    return -1;
+}
+
+int net_ip6_add(const char *ifname, const char *cidr, char *err, size_t errn)
+{
+    struct {
+        struct nlmsghdr nlh;
+        struct ifaddrmsg ifa;
+        char attrs[256];
+    } req;
+    struct in6_addr addr;
+    int prefix;
+    unsigned idx;
+    int ret;
+
+    if (!rw_hw_allowed()) {
+        if (err)
+            snprintf(err, errn, "hardware access is disabled (run as init or set ROUTERWR_HW=1)");
+        return -1;
+    }
+    if (parse_cidr6(cidr, &addr, &prefix, err, errn) != 0)
+        return -1;
+    idx = if_nametoindex(ifname);
+    if (idx == 0) {
+        if (err)
+            snprintf(err, errn, "interface %s does not exist", ifname);
+        return -1;
+    }
+    memset(&req, 0, sizeof(req));
+    req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg));
+    req.nlh.nlmsg_type = RTM_NEWADDR;
+    req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_REPLACE | NLM_F_ACK;
+    req.ifa.ifa_family = AF_INET6;
+    req.ifa.ifa_prefixlen = (unsigned char)prefix;
+    req.ifa.ifa_index = idx;
+    if (IN6_IS_ADDR_LINKLOCAL(&addr) || IN6_IS_ADDR_MULTICAST(&addr))
+        req.ifa.ifa_scope = RT_SCOPE_LINK;
+    else if (IN6_IS_ADDR_LOOPBACK(&addr))
+        req.ifa.ifa_scope = RT_SCOPE_HOST;
+    else
+        req.ifa.ifa_scope = RT_SCOPE_UNIVERSE;
+    nl_addattr(&req.nlh, sizeof(req), IFA_LOCAL, &addr, sizeof(addr));
+    nl_addattr(&req.nlh, sizeof(req), IFA_ADDRESS, &addr, sizeof(addr));
+    ret = nl_talk(&req.nlh);
+    if (ret == -EEXIST)
+        return 0;
+    if (ret != 0) {
+        if (err)
+            snprintf(err, errn, "%s", strerror(-ret));
+        return -1;
+    }
+    return 0;
+}
+
+int net_ip6_del(const char *ifname, const char *cidr, char *err, size_t errn)
+{
+    struct {
+        struct nlmsghdr nlh;
+        struct ifaddrmsg ifa;
+        char attrs[256];
+    } req;
+    struct in6_addr addr;
+    int prefix;
+    unsigned idx;
+    int ret;
+
+    if (!rw_hw_allowed()) {
+        if (err)
+            snprintf(err, errn, "hardware access is disabled");
+        return -1;
+    }
+    if (parse_cidr6(cidr, &addr, &prefix, err, errn) != 0)
+        return -1;
+    idx = if_nametoindex(ifname);
+    if (idx == 0) {
+        if (err)
+            snprintf(err, errn, "interface %s does not exist", ifname);
+        return -1;
+    }
+    memset(&req, 0, sizeof(req));
+    req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg));
+    req.nlh.nlmsg_type = RTM_DELADDR;
+    req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    req.ifa.ifa_family = AF_INET6;
+    req.ifa.ifa_prefixlen = (unsigned char)prefix;
+    req.ifa.ifa_index = idx;
+    nl_addattr(&req.nlh, sizeof(req), IFA_LOCAL, &addr, sizeof(addr));
+    nl_addattr(&req.nlh, sizeof(req), IFA_ADDRESS, &addr, sizeof(addr));
+    ret = nl_talk(&req.nlh);
+    if (ret == -EADDRNOTAVAIL || ret == -ENOENT)
+        return 0;
+    if (ret != 0) {
+        if (err)
+            snprintf(err, errn, "%s", strerror(-ret));
+        return -1;
+    }
+    return 0;
+}
+
+static int route6_talk(int type, const char *dst, const char *gateway,
+                       const char *iface, int metric, int blackhole, int flags,
+                       char *err, size_t errn)
+{
+    struct {
+        struct nlmsghdr nlh;
+        struct rtmsg rtm;
+        char attrs[512];
+    } req;
+    struct in6_addr daddr, gwaddr;
+    int prefix = 0;
+    int has_gw = 0;
+    unsigned oif = 0;
+    int ret;
+
+    memset(&req, 0, sizeof(req));
+    memset(&daddr, 0, sizeof(daddr));
+    if (dst != NULL && strcmp(dst, "::/0") != 0 && strcmp(dst, "::") != 0) {
+        if (parse_cidr6(dst, &daddr, &prefix, err, errn) != 0)
+            return -1;
+    }
+    if (!blackhole && gateway != NULL && gateway[0] != '\0' &&
+        strcmp(gateway, "::") != 0) {
+        if (inet_pton(AF_INET6, gateway, &gwaddr) != 1) {
+            if (err)
+                snprintf(err, errn, "bad IPv6 gateway: %s", gateway);
+            return -1;
+        }
+        has_gw = 1;
+    }
+    if (!blackhole && iface != NULL && iface[0] != '\0') {
+        oif = if_nametoindex(iface);
+        if (oif == 0) {
+            if (type == RTM_DELROUTE)
+                return 0;
+            if (err)
+                snprintf(err, errn, "interface %s does not exist", iface);
+            return -1;
+        }
+    }
+    req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
+    req.nlh.nlmsg_type = (unsigned short)type;
+    req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | (unsigned short)flags;
+    req.rtm.rtm_family = AF_INET6;
+    req.rtm.rtm_dst_len = (unsigned char)prefix;
+    req.rtm.rtm_table = RT_TABLE_MAIN;
+    req.rtm.rtm_protocol = RTPROT_STATIC;
+    req.rtm.rtm_scope = (blackhole || has_gw) ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK;
+    req.rtm.rtm_type = blackhole ? RTN_BLACKHOLE : RTN_UNICAST;
+    if (prefix > 0)
+        nl_addattr(&req.nlh, sizeof(req), RTA_DST, &daddr, sizeof(daddr));
+    if (has_gw)
+        nl_addattr(&req.nlh, sizeof(req), RTA_GATEWAY, &gwaddr, sizeof(gwaddr));
+    if (oif != 0)
+        nl_addattr(&req.nlh, sizeof(req), RTA_OIF, &oif, sizeof(oif));
+    if (metric > 0) {
+        uint32_t prio = (uint32_t)metric;
+        nl_addattr(&req.nlh, sizeof(req), RTA_PRIORITY, &prio, sizeof(prio));
+    }
+    ret = nl_talk(&req.nlh);
+    if (ret == -EEXIST && type == RTM_NEWROUTE)
+        return 0;
+    if (type == RTM_DELROUTE &&
+        (ret == -ESRCH || ret == -ENOENT || ret == -EADDRNOTAVAIL))
+        return 0;
+    if (ret != 0) {
+        if (err)
+            snprintf(err, errn, "%s", strerror(-ret));
+        return -1;
+    }
+    return 0;
+}
+
+int net_route6_add(const char *dst, const char *gateway, const char *iface,
+                   int metric, int blackhole, char *err, size_t errn)
+{
+    if (!rw_hw_allowed()) {
+        if (err)
+            snprintf(err, errn, "hardware access is disabled");
+        return -1;
+    }
+    return route6_talk(RTM_NEWROUTE, dst, gateway, iface, metric, blackhole,
+                       NLM_F_CREATE | NLM_F_REPLACE, err, errn);
+}
+
+int net_route6_del(const char *dst, const char *gateway, const char *iface,
+                   int metric, int blackhole, char *err, size_t errn)
+{
+    if (!rw_hw_allowed()) {
+        if (err)
+            snprintf(err, errn, "hardware access is disabled");
+        return -1;
+    }
+    return route6_talk(RTM_DELROUTE, dst, gateway, iface, metric, blackhole,
+                       0, err, errn);
+}
+
+/* Main-table IPv6 routes via netlink RTM_GETROUTE dump. */
+int net_route6_list(rw_ipv6_route_live *out, int max)
+{
+    struct {
+        struct nlmsghdr nlh;
+        struct rtmsg rtm;
+    } req;
+    struct sockaddr_nl nladdr;
+    char buf[8192];
+    int fd, n = 0;
+
+    if (out == NULL || max <= 0)
+        return 0;
+    if (!rw_hw_allowed())
+        return 0;
+    fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (fd < 0)
+        return 0;
+    memset(&req, 0, sizeof(req));
+    req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
+    req.nlh.nlmsg_type = RTM_GETROUTE;
+    req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    req.nlh.nlmsg_seq = (unsigned)time(NULL) ^ 0x7236u;
+    req.rtm.rtm_family = AF_INET6;
+    memset(&nladdr, 0, sizeof(nladdr));
+    nladdr.nl_family = AF_NETLINK;
+    if (sendto(fd, &req, req.nlh.nlmsg_len, 0,
+               (struct sockaddr *)&nladdr, sizeof(nladdr)) < 0) {
+        close(fd);
+        return 0;
+    }
+    for (;;) {
+        ssize_t len = recv(fd, buf, sizeof(buf), 0);
+        struct nlmsghdr *h;
+
+        if (len <= 0)
+            break;
+        for (h = (struct nlmsghdr *)buf; NLMSG_OK(h, (unsigned)len);
+             h = NLMSG_NEXT(h, len)) {
+            struct rtmsg *rtm;
+            struct rtattr *rta;
+            int alen;
+            char dst[64] = "::/0", gw[64] = "", dev[32] = "";
+            int metric = 0;
+
+            if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR)
+                goto done;
+            if (h->nlmsg_type != RTM_NEWROUTE)
+                continue;
+            if (n >= max)
+                goto done;
+            rtm = (struct rtmsg *)NLMSG_DATA(h);
+            if (rtm->rtm_family != AF_INET6 || rtm->rtm_table != RT_TABLE_MAIN)
+                continue;
+            alen = (int)(h->nlmsg_len - NLMSG_LENGTH(sizeof(*rtm)));
+            for (rta = (struct rtattr *)((char *)rtm + NLMSG_ALIGN(sizeof(*rtm)));
+                 RTA_OK(rta, alen); rta = RTA_NEXT(rta, alen)) {
+                if (rta->rta_type == RTA_DST && RTA_PAYLOAD(rta) >= 16) {
+                    char ip[64];
+                    if (inet_ntop(AF_INET6, RTA_DATA(rta), ip, sizeof(ip)) != NULL)
+                        snprintf(dst, sizeof(dst), "%.45s/%u", ip,
+                                 (unsigned)rtm->rtm_dst_len);
+                } else if (rta->rta_type == RTA_GATEWAY &&
+                           RTA_PAYLOAD(rta) >= 16) {
+                    inet_ntop(AF_INET6, RTA_DATA(rta), gw, sizeof(gw));
+                } else if (rta->rta_type == RTA_OIF &&
+                           RTA_PAYLOAD(rta) >= sizeof(int)) {
+                    int idx = *(int *)RTA_DATA(rta);
+                    if_indextoname((unsigned)idx, dev);
+                } else if (rta->rta_type == RTA_PRIORITY &&
+                           RTA_PAYLOAD(rta) >= sizeof(unsigned)) {
+                    metric = (int)(*(unsigned *)RTA_DATA(rta));
+                }
+            }
+            memset(&out[n], 0, sizeof(out[n]));
+            rw_strlcpy(out[n].dst, dst, sizeof(out[n].dst));
+            rw_strlcpy(out[n].gateway, gw, sizeof(out[n].gateway));
+            rw_strlcpy(out[n].iface, dev, sizeof(out[n].iface));
+            out[n].metric = metric;
+            out[n].proto = (int)rtm->rtm_protocol;
+            n++;
+        }
+    }
+done:
+    close(fd);
+    return n;
+}
+
+int net_ipv6_forward_set(int enabled)
+{
+    char path[128];
+    int failed = 0;
+
+    if (!rw_hw_allowed())
+        return -1;
+    /* Global switch plus every existing interface so a newly created
+     * interface also inherits forwarding via the "default" key. */
+    if (rw_write_file("/proc/sys/net/ipv6/conf/all/forwarding",
+                      enabled ? "1" : "0") != 0)
+        failed = -1;
+    rw_write_file("/proc/sys/net/ipv6/conf/default/forwarding",
+                  enabled ? "1" : "0");
+    {
+        struct ifaddrs *list = NULL, *ifa;
+        if (getifaddrs(&list) == 0) {
+            for (ifa = list; ifa != NULL; ifa = ifa->ifa_next) {
+                if (ifa->ifa_name == NULL)
+                    continue;
+                snprintf(path, sizeof(path),
+                         "/proc/sys/net/ipv6/conf/%s/forwarding",
+                         ifa->ifa_name);
+                rw_write_file(path, enabled ? "1" : "0");
+            }
+            freeifaddrs(list);
+        }
+    }
+    return failed;
+}
+
+int net_ipv6_accept_ra_set(int enabled)
+{
+    int failed = 0;
+
+    if (!rw_hw_allowed())
+        return -1;
+    if (rw_write_file("/proc/sys/net/ipv6/conf/all/accept_ra",
+                      enabled ? "1" : "0") != 0)
+        failed = -1;
+    rw_write_file("/proc/sys/net/ipv6/conf/default/accept_ra",
+                  enabled ? "1" : "0");
+    return failed;
+}
+
+/* Live IPv6 addresses from the kernel (getifaddrs). Link-local addresses are
+ * included; callers decide whether to show them. */
+int net_ipv6_addr_list(rw_ipv6_live *out, int max)
+{
+    struct ifaddrs *list = NULL, *ifa;
+    int n = 0;
+
+    if (out == NULL || max <= 0)
+        return 0;
+    if (getifaddrs(&list) != 0)
+        return 0;
+    for (ifa = list; ifa != NULL && n < max; ifa = ifa->ifa_next) {
+        struct sockaddr_in6 *sin6;
+        struct in6_addr mask;
+        int p = 0, b;
+        const unsigned char *mbytes;
+
+        if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET6)
+            continue;
+        sin6 = (struct sockaddr_in6 *)ifa->ifa_addr;
+        memset(&out[n], 0, sizeof(out[n]));
+        if (inet_ntop(AF_INET6, &sin6->sin6_addr, out[n].address,
+                      sizeof(out[n].address)) == NULL)
+            continue;
+        rw_strlcpy(out[n].iface, ifa->ifa_name ? ifa->ifa_name : "",
+                   sizeof(out[n].iface));
+        memset(&mask, 0, sizeof(mask));
+        if (ifa->ifa_netmask != NULL &&
+            ifa->ifa_netmask->sa_family == AF_INET6)
+            mask = ((struct sockaddr_in6 *)ifa->ifa_netmask)->sin6_addr;
+        mbytes = (const unsigned char *)&mask;
+        for (b = 0; b < 16; b++) {
+            unsigned char v = mbytes[b];
+            while (v & 0x80) { p++; v <<= 1; }
+            if (mbytes[b] != 0xff)
+                break;
+        }
+        out[n].prefix = p;
+        n++;
+    }
+    freeifaddrs(list);
+    return n;
+}
+
+static const char *ndp_state_name(unsigned short st)
+{
+    if (st & NUD_PERMANENT) return "permanent";
+    if (st & NUD_REACHABLE) return "reachable";
+    if (st & NUD_STALE) return "stale";
+    if (st & NUD_DELAY) return "delay";
+    if (st & NUD_PROBE) return "probe";
+    if (st & NUD_FAILED) return "failed";
+    if (st & NUD_NOARP) return "noarp";
+    if (st & NUD_INCOMPLETE) return "incomplete";
+    return "none";
+}
+
+/* IPv6 neighbour (NDP) cache via netlink RTM_GETNEIGH dump. */
+int net_ndp_list(rw_ndp_entry *out, int max)
+{
+    struct {
+        struct nlmsghdr nlh;
+        struct ndmsg ndm;
+    } req;
+    struct sockaddr_nl nladdr;
+    char buf[8192];
+    int fd, n = 0;
+
+    if (out == NULL || max <= 0)
+        return 0;
+    if (!rw_hw_allowed())
+        return 0;
+    fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (fd < 0)
+        return 0;
+    memset(&req, 0, sizeof(req));
+    req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg));
+    req.nlh.nlmsg_type = RTM_GETNEIGH;
+    req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    req.nlh.nlmsg_seq = (unsigned)time(NULL) ^ 0x6e64u;
+    req.ndm.ndm_family = AF_INET6;
+    memset(&nladdr, 0, sizeof(nladdr));
+    nladdr.nl_family = AF_NETLINK;
+    if (sendto(fd, &req, req.nlh.nlmsg_len, 0,
+               (struct sockaddr *)&nladdr, sizeof(nladdr)) < 0) {
+        close(fd);
+        return 0;
+    }
+    for (;;) {
+        ssize_t len = recv(fd, buf, sizeof(buf), 0);
+        struct nlmsghdr *h;
+        if (len <= 0)
+            break;
+        for (h = (struct nlmsghdr *)buf; NLMSG_OK(h, (unsigned)len);
+             h = NLMSG_NEXT(h, len)) {
+            struct ndmsg *ndm;
+            struct rtattr *rta;
+            int alen;
+            char ip[64] = "", mac[32] = "", dev[32] = "";
+            int have_ip = 0;
+
+            if (h->nlmsg_type == NLMSG_DONE)
+                goto done;
+            if (h->nlmsg_type == NLMSG_ERROR)
+                goto done;
+            if (h->nlmsg_type != RTM_NEWNEIGH)
+                continue;
+            if (n >= max)
+                goto done;
+            ndm = (struct ndmsg *)NLMSG_DATA(h);
+            if (ndm->ndm_family != AF_INET6)
+                continue;
+            alen = (int)(h->nlmsg_len - NLMSG_LENGTH(sizeof(*ndm)));
+            for (rta = (struct rtattr *)((char *)ndm + NLMSG_ALIGN(sizeof(*ndm)));
+                 RTA_OK(rta, alen); rta = RTA_NEXT(rta, alen)) {
+                if (rta->rta_type == NDA_DST && RTA_PAYLOAD(rta) >= 16) {
+                    if (inet_ntop(AF_INET6, RTA_DATA(rta), ip, sizeof(ip)) != NULL)
+                        have_ip = 1;
+                } else if (rta->rta_type == NDA_LLADDR &&
+                           RTA_PAYLOAD(rta) >= 6) {
+                    const unsigned char *m = RTA_DATA(rta);
+                    snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+                             m[0], m[1], m[2], m[3], m[4], m[5]);
+                } else if (rta->rta_type == NDA_IFINDEX &&
+                           RTA_PAYLOAD(rta) >= sizeof(int)) {
+                    int idx = *(int *)RTA_DATA(rta);
+                    if_indextoname((unsigned)idx, dev);
+                }
+            }
+            if (!have_ip)
+                continue;
+            if (dev[0] == '\0')
+                if_indextoname(ndm->ndm_ifindex, dev);
+            memset(&out[n], 0, sizeof(out[n]));
+            rw_strlcpy(out[n].address, ip, sizeof(out[n].address));
+            rw_strlcpy(out[n].mac, mac[0] ? mac : "(incomplete)",
+                       sizeof(out[n].mac));
+            rw_strlcpy(out[n].iface, dev, sizeof(out[n].iface));
+            rw_strlcpy(out[n].state, ndp_state_name(ndm->ndm_state),
+                       sizeof(out[n].state));
+            n++;
+        }
+    }
+done:
+    close(fd);
+    return n;
 }
 
 int net_if_is_up(const char *osname)
@@ -778,6 +1313,9 @@ int net_neigh_add(const char *ifname, const char *ip,
 
 int net_ping(const char *host, int count, int timeout_ms)
 {
+    if (host != NULL && strchr(host, ':') != NULL)
+        return net_ping6(host, count, timeout_ms);
+    {
     struct sockaddr_in dst;
     struct timeval tv;
     char packet[64];
@@ -877,6 +1415,378 @@ int net_ping(const char *host, int count, int timeout_ms)
     }
     close(fd);
     return received;
+    }
+}
+
+int net_ping6(const char *host, int count, int timeout_ms)
+{
+    struct sockaddr_in6 dst;
+    struct timeval tv;
+    unsigned char packet[64];
+    unsigned char recvbuf[1024];
+    struct icmp6_hdr *icmp6;
+    int fd;
+    int sent = 0, received = 0;
+    int seq, i;
+    uint16_t ident;
+    double total = 0.0, min = 0.0, max = 0.0;
+
+    if (count <= 0)
+        count = 4;
+    if (timeout_ms <= 0)
+        timeout_ms = 1000;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin6_family = AF_INET6;
+    if (inet_pton(AF_INET6, host, &dst.sin6_addr) != 1) {
+        printf("invalid address: %s\n", host);
+        return 0;
+    }
+    fd = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
+    if (fd < 0) {
+        printf("ping: cannot open raw socket: %s\n", strerror(errno));
+        return 0;
+    }
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    {
+        int one = 1;
+        setsockopt(fd, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &one, sizeof(one));
+    }
+    ident = (uint16_t)(getpid() & 0xffff);
+
+    printf("  SEQ HOST                                     SIZE HOPS TIME  STATUS\n");
+    for (seq = 0; seq < count; seq++) {
+        double t0, dt;
+        ssize_t n;
+        struct sockaddr_in6 from;
+        struct iovec iov;
+        struct msghdr msg;
+        unsigned char ctrl[128];
+        int hops = -1;
+        struct cmsghdr *cm;
+
+        memset(packet, 0, sizeof(packet));
+        icmp6 = (struct icmp6_hdr *)packet;
+        icmp6->icmp6_type = ICMP6_ECHO_REQUEST;
+        icmp6->icmp6_code = 0;
+        icmp6->icmp6_id = htons(ident);
+        icmp6->icmp6_seq = htons((uint16_t)seq);
+        for (i = 0; i < 32; i++)
+            packet[sizeof(struct icmp6_hdr) + i] = (unsigned char)('a' + (i % 26));
+
+        t0 = now_ms();
+        if (sendto(fd, packet, sizeof(struct icmp6_hdr) + 32, 0,
+                   (struct sockaddr *)&dst, sizeof(dst)) < 0) {
+            printf("ping: send failed: %s\n", strerror(errno));
+            break;
+        }
+        sent++;
+        {
+            double deadline = t0 + timeout_ms;
+            int got = 0;
+            for (;;) {
+                double remain = deadline - now_ms();
+                struct pollfd pfd;
+                int pr;
+                if (remain <= 0)
+                    break;
+                pfd.fd = fd;
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                pr = poll(&pfd, 1, (int)remain);
+                if (pr <= 0) {
+                    if (pr < 0 && errno == EINTR)
+                        continue;
+                    break;
+                }
+                memset(&from, 0, sizeof(from));
+                memset(&msg, 0, sizeof(msg));
+                iov.iov_base = recvbuf;
+                iov.iov_len = sizeof(recvbuf);
+                msg.msg_name = &from;
+                msg.msg_namelen = sizeof(from);
+                msg.msg_iov = &iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = ctrl;
+                msg.msg_controllen = sizeof(ctrl);
+                n = recvmsg(fd, &msg, 0);
+                if (n < (ssize_t)sizeof(struct icmp6_hdr))
+                    continue;
+                icmp6 = (struct icmp6_hdr *)recvbuf;
+                if (icmp6->icmp6_type != ICMP6_ECHO_REPLY ||
+                    icmp6->icmp6_id != htons(ident) ||
+                    icmp6->icmp6_seq != htons((uint16_t)seq))
+                    continue;
+                /* Raw ICMPv6 sockets see replies from every host; only
+                 * accept the one coming from the pinged address. */
+                if (memcmp(&from.sin6_addr, &dst.sin6_addr,
+                           sizeof(dst.sin6_addr)) != 0)
+                    continue;
+                got = 1;
+                break;
+            }
+            if (!got) {
+                printf("%5d %-40s %4s %4s %-5s %s\n", seq, host, "-", "-", "-", "timeout");
+                continue;
+            }
+        }
+        for (cm = CMSG_FIRSTHDR(&msg); cm != NULL; cm = CMSG_NXTHDR(&msg, cm)) {
+            if (cm->cmsg_level == IPPROTO_IPV6 &&
+                cm->cmsg_type == IPV6_HOPLIMIT)
+                memcpy(&hops, CMSG_DATA(cm), sizeof(hops));
+        }
+        dt = now_ms() - t0;
+        if (n < (ssize_t)sizeof(struct icmp6_hdr))
+            continue;
+        icmp6 = (struct icmp6_hdr *)recvbuf;
+        if (icmp6->icmp6_type != ICMP6_ECHO_REPLY ||
+            icmp6->icmp6_id != htons(ident) ||
+            icmp6->icmp6_seq != htons((uint16_t)seq))
+            continue;
+        received++;
+        total += dt;
+        if (received == 1 || dt < min)
+            min = dt;
+        if (dt > max)
+            max = dt;
+        {
+            char hostbuf[48];
+            rw_strlcpy(hostbuf, host, sizeof(hostbuf));
+            printf("%5d %-40s %4d %4d %-5.1fms\n", seq, hostbuf, 32 + 8, hops, dt);
+        }
+    }
+    {
+        double loss = sent ? 100.0 * (double)(sent - received) / (double)sent : 0.0;
+        printf("    sent=%d received=%d packet-loss=%.0f%%", sent, received, loss);
+        if (received > 0)
+            printf(" min-rtt=%.0fms avg-rtt=%.0fms max-rtt=%.0fms",
+                   min, total / received, max);
+        printf("\n");
+    }
+    close(fd);
+    return received;
+}
+
+int net_ping_gateway6(const char *ifname, const char *gateway, int timeout_ms)
+{
+    struct sockaddr_in6 dst;
+    struct icmp6_hdr req;
+    unsigned char recvbuf[1024];
+    uint16_t ident;
+    int fd, i;
+
+    memset(&dst, 0, sizeof(dst));
+    dst.sin6_family = AF_INET6;
+    if (gateway == NULL || inet_pton(AF_INET6, gateway, &dst.sin6_addr) != 1)
+        return -1;
+    if (timeout_ms <= 0)
+        timeout_ms = 600;
+    fd = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
+    if (fd < 0)
+        return -1;
+    if (ifname != NULL && ifname[0] != '\0') {
+        unsigned idx = if_nametoindex(ifname);
+        if (idx == 0 ||
+            setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, ifname,
+                       (socklen_t)strlen(ifname) + 1) != 0) {
+            close(fd);
+            return -1;
+        }
+        if (IN6_IS_ADDR_LINKLOCAL(&dst.sin6_addr))
+            dst.sin6_scope_id = idx;
+    }
+    memset(&req, 0, sizeof(req));
+    req.icmp6_type = ICMP6_ECHO_REQUEST;
+    req.icmp6_code = 0;
+    ident = (uint16_t)((getpid() ^ 0x5256) & 0xffff);
+    req.icmp6_id = htons(ident);
+    req.icmp6_seq = htons(1);
+    {
+        unsigned char pkt[sizeof(req) + 8];
+        memcpy(pkt, &req, sizeof(req));
+        for (i = 0; i < 8; i++)
+            pkt[sizeof(req) + i] = (unsigned char)(0x40 + i);
+        if (sendto(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&dst,
+                   sizeof(dst)) < 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    {
+        double deadline = now_ms() + timeout_ms;
+        for (;;) {
+            struct pollfd pfd;
+            double remain = deadline - now_ms();
+            int n;
+            struct sockaddr_in6 from;
+            socklen_t fromlen = sizeof(from);
+            struct icmp6_hdr *reply;
+
+            if (remain <= 0)
+                break;
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            n = poll(&pfd, 1, (int)remain);
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR)
+                    continue;
+                break;
+            }
+            n = (int)recvfrom(fd, recvbuf, sizeof(recvbuf), 0,
+                              (struct sockaddr *)&from, &fromlen);
+            if (n < (int)sizeof(struct icmp6_hdr))
+                continue;
+            reply = (struct icmp6_hdr *)recvbuf;
+            if (reply->icmp6_type == ICMP6_ECHO_REPLY &&
+                reply->icmp6_id == htons(ident) &&
+                reply->icmp6_seq == htons(1) &&
+                memcmp(&from.sin6_addr, &dst.sin6_addr,
+                       sizeof(dst.sin6_addr)) == 0) {
+                close(fd);
+                return 0;
+            }
+        }
+    }
+    close(fd);
+    return -1;
+}
+
+int net_ra_send(const rw_ra_params *p, char *err, size_t errn)
+{
+    struct sockaddr_in6 dst;
+    unsigned char pkt[128];
+    unsigned char mac[6];
+    struct in6_addr prefix;
+    int plen = 64, len = 16, hops = 255, ifindex;
+    int have_prefix = 0;
+    int fd;
+    uint32_t u32;
+    uint16_t u16;
+
+    if (p == NULL || p->iface[0] == '\0')
+        return -1;
+    ifindex = (int)if_nametoindex(p->iface);
+    if (ifindex == 0) {
+        if (err)
+            snprintf(err, errn, "interface %s does not exist", p->iface);
+        return -1;
+    }
+    memset(&prefix, 0, sizeof(prefix));
+    if (p->prefix[0] != '\0') {
+        char tmp[96];
+        char *slash;
+        long v;
+
+        rw_strlcpy(tmp, p->prefix, sizeof(tmp));
+        slash = strchr(tmp, '/');
+        plen = p->prefix_len;
+        if (slash != NULL) {
+            *slash = '\0';
+            v = strtol(slash + 1, NULL, 10);
+            if (v < 0 || v > 128) {
+                if (err)
+                    snprintf(err, errn, "bad prefix length");
+                return -1;
+            }
+            plen = (int)v;
+        }
+        if (inet_pton(AF_INET6, tmp, &prefix) != 1 || plen < 0 || plen > 128) {
+            if (err)
+                snprintf(err, errn, "bad IPv6 prefix");
+            return -1;
+        }
+        have_prefix = 1;
+    }
+    fd = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
+    if (fd < 0) {
+        if (err)
+            snprintf(err, errn, "%s", strerror(errno));
+        return -1;
+    }
+    setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(hops));
+    setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &ifindex, sizeof(ifindex));
+    setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, p->iface,
+               (socklen_t)strlen(p->iface) + 1);
+
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 134; /* Router Advertisement */
+    pkt[1] = 0;
+    pkt[4] = (unsigned char)(p->hop_limit & 0xff);
+    pkt[5] = (unsigned char)((p->managed ? 0x80 : 0) | (p->other ? 0x40 : 0));
+    if (!strcmp(p->preference, "high"))
+        pkt[5] |= 0x08; /* Prf = 01 */
+    else if (!strcmp(p->preference, "low"))
+        pkt[5] |= 0x18; /* Prf = 11 */
+    u16 = (uint16_t)(p->ra_lifetime < 0 ? 0 : p->ra_lifetime);
+    pkt[6] = (unsigned char)(u16 >> 8);
+    pkt[7] = (unsigned char)(u16 & 0xff);
+    u32 = (uint32_t)p->reachable_time;
+    pkt[8] = (unsigned char)(u32 >> 24);
+    pkt[9] = (unsigned char)(u32 >> 16);
+    pkt[10] = (unsigned char)(u32 >> 8);
+    pkt[11] = (unsigned char)(u32 & 0xff);
+    u32 = (uint32_t)p->retrans_time;
+    pkt[12] = (unsigned char)(u32 >> 24);
+    pkt[13] = (unsigned char)(u32 >> 16);
+    pkt[14] = (unsigned char)(u32 >> 8);
+    pkt[15] = (unsigned char)(u32 & 0xff);
+
+    if (p->mtu > 0 && len + 8 <= (int)sizeof(pkt)) {
+        pkt[len] = 5; /* MTU option */
+        pkt[len + 1] = 1;
+        u32 = (uint32_t)p->mtu;
+        pkt[len + 4] = (unsigned char)(u32 >> 24);
+        pkt[len + 5] = (unsigned char)(u32 >> 16);
+        pkt[len + 6] = (unsigned char)(u32 >> 8);
+        pkt[len + 7] = (unsigned char)(u32 & 0xff);
+        len += 8;
+    }
+    if (net_iface_mac(p->iface, mac) == 0 && len + 8 <= (int)sizeof(pkt)) {
+        int nonzero = 0, k;
+        for (k = 0; k < 6; k++)
+            nonzero |= mac[k];
+        if (nonzero) {
+            pkt[len] = 1; /* Source Link-Layer Address option */
+            pkt[len + 1] = 1;
+            memcpy(pkt + len + 2, mac, 6);
+            len += 8;
+        }
+    }
+    if (have_prefix && len + 32 <= (int)sizeof(pkt)) {
+        pkt[len] = 3; /* Prefix Information option */
+        pkt[len + 1] = 4;
+        pkt[len + 2] = (unsigned char)plen;
+        pkt[len + 3] = (unsigned char)((p->on_link ? 0x80 : 0) |
+                                       (p->autonomous ? 0x40 : 0));
+        u32 = (uint32_t)(p->valid_lifetime < 0 ? 0 : p->valid_lifetime);
+        pkt[len + 4] = (unsigned char)(u32 >> 24);
+        pkt[len + 5] = (unsigned char)(u32 >> 16);
+        pkt[len + 6] = (unsigned char)(u32 >> 8);
+        pkt[len + 7] = (unsigned char)(u32 & 0xff);
+        u32 = (uint32_t)(p->preferred_lifetime < 0 ? 0 : p->preferred_lifetime);
+        pkt[len + 8] = (unsigned char)(u32 >> 24);
+        pkt[len + 9] = (unsigned char)(u32 >> 16);
+        pkt[len + 10] = (unsigned char)(u32 >> 8);
+        pkt[len + 11] = (unsigned char)(u32 & 0xff);
+        memcpy(pkt + len + 16, &prefix, 16);
+        len += 32;
+    }
+
+    memset(&dst, 0, sizeof(dst));
+    dst.sin6_family = AF_INET6;
+    inet_pton(AF_INET6, "ff02::1", &dst.sin6_addr);
+    dst.sin6_scope_id = (unsigned)ifindex;
+    if (sendto(fd, pkt, (size_t)len, 0, (struct sockaddr *)&dst,
+               sizeof(dst)) < 0) {
+        if (err)
+            snprintf(err, errn, "%s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    return 0;
 }
 
 int net_ping_gateway(const char *ifname, const char *gateway, int timeout_ms)
@@ -969,6 +1879,246 @@ int net_ping_gateway(const char *ifname, const char *gateway, int timeout_ms)
     }
     close(fd);
     return -1;
+}
+
+/* Resolves a dotted quad or a hostname to an IPv4 address. Returns 0 on
+ * success. */
+static int resolve_v4(const char *host, struct in_addr *out)
+{
+    struct addrinfo hints, *res = NULL;
+
+    if (inet_pton(AF_INET, host, out) == 1)
+        return 0;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || res == NULL)
+        return -1;
+    *out = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+    freeaddrinfo(res);
+    return 0;
+}
+
+/* Sends one ICMP echo request to a host (IPv4 address or hostname). Returns 0
+ * when the host answered before timeout_ms. Used by /tool netwatch. */
+int net_probe_host(const char *host, int timeout_ms)
+{
+    struct in_addr addr;
+    char ip[32];
+
+    if (host == NULL || host[0] == '\0')
+        return -1;
+    if (inet_pton(AF_INET, host, &addr) == 1)
+        return net_ping_gateway(NULL, host, timeout_ms);
+    if (resolve_v4(host, &addr) != 0)
+        return -1;
+    if (inet_ntop(AF_INET, &addr, ip, sizeof(ip)) == NULL)
+        return -1;
+    return net_ping_gateway(NULL, ip, timeout_ms);
+}
+
+/* UDP traceroute: sends UDP probes with an increasing TTL and listens for
+ * ICMP Time Exceeded / Port Unreachable with a raw ICMP socket. Each probe
+ * uses its own destination port so late replies never match the wrong probe. */
+int net_traceroute(const char *host, int hop_limit, int probes, int timeout_ms)
+{
+    struct sockaddr_in dst;
+    struct sockaddr_in target;
+    int rfd, sfd;
+    int ttl;
+
+    if (hop_limit <= 0)
+        hop_limit = 30;
+    if (hop_limit > 64)
+        hop_limit = 64;
+    if (probes <= 0)
+        probes = 3;
+    if (probes > 10)
+        probes = 10;
+    if (timeout_ms <= 0)
+        timeout_ms = 1000;
+    memset(&dst, 0, sizeof(dst));
+    memset(&target, 0, sizeof(target));
+    target.sin_family = AF_INET;
+    if (host == NULL || resolve_v4(host, &target.sin_addr) != 0)
+        return -2;
+    {
+        char ipbuf[48];
+        inet_ntop(AF_INET, &target.sin_addr, ipbuf, sizeof(ipbuf));
+        printf("traceroute to %s (%s), %d hops max, %d probe(s)\n",
+               host, ipbuf, hop_limit, probes);
+    }
+    rfd = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    sfd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (rfd < 0 || sfd < 0) {
+        printf("traceroute: cannot open socket: %s\n", strerror(errno));
+        if (rfd >= 0)
+            close(rfd);
+        if (sfd >= 0)
+            close(sfd);
+        return -1;
+    }
+    printf("  # ADDRESS                          LOSS SENT   AVG  STATUS\n");
+    for (ttl = 1; ttl <= hop_limit; ttl++) {
+        int sent = 0, got = 0, reached = 0;
+        double sum = 0.0;
+        char addr[48] = "";
+        int p;
+
+        setsockopt(sfd, IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl));
+        for (p = 0; p < probes; p++) {
+            char payload = (char)(0x50 + p);
+            uint16_t dport = htons((uint16_t)(33434 + ttl * 16 + p));
+            double deadline;
+            int answered = 0;
+
+            memset(&dst, 0, sizeof(dst));
+            dst.sin_family = AF_INET;
+            dst.sin_addr = target.sin_addr;
+            dst.sin_port = dport;
+            if (sendto(sfd, &payload, 1, 0, (struct sockaddr *)&dst,
+                       sizeof(dst)) < 0)
+                continue;
+            sent++;
+            deadline = now_ms() + timeout_ms;
+            while (!answered) {
+                struct pollfd pfd;
+                double remain = deadline - now_ms();
+                int wait_ms;
+                struct sockaddr_in from;
+                socklen_t fromlen = sizeof(from);
+                char recvbuf[1500];
+                int n, ihl;
+                struct iphdr *iph;
+                struct icmphdr *icmp;
+
+                if (remain <= 0)
+                    break;
+                wait_ms = (int)remain;
+                if (wait_ms < 1)
+                    wait_ms = 1;
+                pfd.fd = rfd;
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                n = poll(&pfd, 1, wait_ms);
+                if (n < 0 && errno == EINTR)
+                    continue;
+                if (n <= 0)
+                    break;
+                n = (int)recvfrom(rfd, recvbuf, sizeof(recvbuf), 0,
+                                  (struct sockaddr *)&from, &fromlen);
+                if (n <= 0)
+                    continue;
+                iph = (struct iphdr *)recvbuf;
+                ihl = iph->ihl * 4;
+                if (n < ihl + 8)
+                    continue;
+                icmp = (struct icmphdr *)(recvbuf + ihl);
+                if (icmp->type != ICMP_TIME_EXCEEDED &&
+                    icmp->type != ICMP_DEST_UNREACH)
+                    continue;
+                {
+                    /* The ICMP payload carries the original IP header and
+                     * the first 8 bytes of our UDP datagram. */
+                    struct iphdr *inner = (struct iphdr *)(recvbuf + ihl + 8);
+                    int ihl2 = inner->ihl * 4;
+                    uint16_t *udp;
+
+                    if (ihl + 8 + ihl2 + 4 > n || ihl2 < 20)
+                        continue;
+                    udp = (uint16_t *)((char *)inner + ihl2);
+                    if (udp[1] != dport)
+                        continue;
+                    if (icmp->type == ICMP_DEST_UNREACH &&
+                        icmp->code == ICMP_PORT_UNREACH)
+                        reached = 1;
+                    else if (icmp->type == ICMP_DEST_UNREACH &&
+                             from.sin_addr.s_addr == target.sin_addr.s_addr)
+                        reached = 1;
+                    inet_ntop(AF_INET, &from.sin_addr, addr, sizeof(addr));
+                    got++;
+                    sum += now_ms() - (deadline - timeout_ms);
+                    answered = 1;
+                }
+            }
+        }
+        if (sent == 0) {
+            printf("%3d %-32s %3s %4d %6s  %s\n", ttl, "send failed", "-", 0,
+                   "-", "");
+            break;
+        }
+        if (got > 0) {
+            printf("%3d %-32s %3.0f%% %4d %5.1fms%s\n", ttl, addr,
+                   100.0 * (double)(sent - got) / (double)sent, sent,
+                   sum / (double)got, reached ? "  reached" : "");
+        } else {
+            printf("%3d %-32s 100%% %4d %6s  timeout\n", ttl, "*", sent, "-");
+        }
+        if (reached)
+            break;
+    }
+    close(rfd);
+    close(sfd);
+    return 0;
+}
+
+int net_wol(const char *mac, const char *ifname, const char *address)
+{
+    unsigned int m[6];
+    unsigned char pkt[102];
+    struct sockaddr_in dst;
+    int fd, i;
+    char macbuf[32];
+
+    if (mac == NULL ||
+        sscanf(mac, "%2x:%2x:%2x:%2x:%2x:%2x", &m[0], &m[1], &m[2], &m[3],
+               &m[4], &m[5]) != 6)
+        return -2;
+    memset(pkt, 0xff, 6);
+    for (i = 0; i < 16; i++)
+        pkt[6 + i * 6 + 0] = (unsigned char)m[0],
+        pkt[6 + i * 6 + 1] = (unsigned char)m[1],
+        pkt[6 + i * 6 + 2] = (unsigned char)m[2],
+        pkt[6 + i * 6 + 3] = (unsigned char)m[3],
+        pkt[6 + i * 6 + 4] = (unsigned char)m[4],
+        pkt[6 + i * 6 + 5] = (unsigned char)m[5];
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        printf("wol: cannot create socket: %s\n", strerror(errno));
+        return -1;
+    }
+    {
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+    }
+    if (ifname != NULL && ifname[0] != '\0' &&
+        net_socket_bind_device(fd, ifname) != 0) {
+        printf("wol: cannot bind to %s: %s\n", ifname, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(9);
+    if (address == NULL || address[0] == '\0')
+        address = "255.255.255.255";
+    if (inet_pton(AF_INET, address, &dst.sin_addr) != 1) {
+        close(fd);
+        return -3;
+    }
+    if (sendto(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&dst,
+               sizeof(dst)) != (ssize_t)sizeof(pkt)) {
+        printf("wol: send failed: %s\n", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    snprintf(macbuf, sizeof(macbuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+             m[0], m[1], m[2], m[3], m[4], m[5]);
+    printf("wake-on-lan: magic packet sent to %s (%s)\n", macbuf, address);
+    if (ifname != NULL && ifname[0] != '\0')
+        printf("  interface: %s\n", ifname);
+    return 0;
 }
 
 int net_ip_forward_set(int enabled)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import hashlib
+import http.client
 import http.cookiejar
 import http.server
 import importlib.util
@@ -140,11 +141,153 @@ def free_port():
     return p
 
 
+# --- tiny SNMPv2c client (BER) used by the agent tests --------------------
+
+def _ber_len(n):
+    if n < 0x80:
+        return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(b)]) + b
+
+
+def _ber_tlv(tag, val):
+    return bytes([tag]) + _ber_len(len(val)) + val
+
+
+def _ber_int(n):
+    if n == 0:
+        return b"\x00"
+    b = n.to_bytes((n.bit_length() + 8) // 8, "big", signed=True)
+    return b
+
+
+def _ber_oid_enc(oid):
+    out = bytearray()
+    vals = [40 * oid[0] + oid[1]] + list(oid[2:])
+    for v in vals:
+        chunks = []
+        while v > 0x7f:
+            chunks.append((v & 0x7f) | 0x80)
+            v >>= 7
+        chunks.append(v)
+        out.extend(reversed(chunks))
+    return bytes(out)
+
+
+def _ber_oid_dec(b):
+    subs = []
+    v = 0
+    for x in b:
+        v = (v << 7) | (x & 0x7f)
+        if not x & 0x80:
+            subs.append(v)
+            v = 0
+    first = subs[0]
+    if first < 40:
+        subs[0:1] = [0, first]
+    elif first < 80:
+        subs[0:1] = [1, first - 40]
+    else:
+        subs[0:1] = [2, first - 80]
+    return tuple(subs)
+
+
+def _ber_get(data, pos):
+    tag = data[pos]
+    ln = data[pos + 1]
+    pos += 2
+    if ln & 0x80:
+        n = ln & 0x7f
+        ln = int.from_bytes(data[pos:pos + n], "big")
+        pos += n
+    return tag, data[pos:pos + ln], pos + ln
+
+
+def _snmp_packet(community, pdu_type, reqid, oids, a=0, b=0, version=1):
+    vbs = b"".join(
+        _ber_tlv(0x30, _ber_tlv(0x06, _ber_oid_enc(o)) + _ber_tlv(0x05, b""))
+        for o in oids)
+    pdu = _ber_tlv(pdu_type,
+                   _ber_tlv(0x02, _ber_int(reqid)) + _ber_tlv(0x02, _ber_int(a)) +
+                   _ber_tlv(0x02, _ber_int(b)) + _ber_tlv(0x30, vbs))
+    return _ber_tlv(0x30, _ber_tlv(0x02, _ber_int(version)) +
+                    _ber_tlv(0x04, community.encode()) + pdu)
+
+
+def snmp_parse(data):
+    tag, msg, _ = _ber_get(data, 0)
+    if tag != 0x30:
+        raise ValueError("not a sequence")
+    pos = 0
+    _, ver, pos = _ber_get(msg, pos)
+    _, comm, pos = _ber_get(msg, pos)
+    ptag, pdu, pos = _ber_get(msg, pos)
+    if ptag != 0xa2:
+        raise ValueError("not a GetResponse")
+    q = 0
+    _, rid, q = _ber_get(pdu, q)
+    _, err, q = _ber_get(pdu, q)
+    _, eidx, q = _ber_get(pdu, q)
+    _, vbl, q = _ber_get(pdu, q)
+    vbs = []
+    r = 0
+    while r < len(vbl):
+        _, one, r = _ber_get(vbl, r)
+        i = 0
+        _, oid_b, i = _ber_get(one, i)
+        vtag, vval, i = _ber_get(one, i)
+        vbs.append((_ber_oid_dec(oid_b), vtag, vval))
+    return {
+        "version": int.from_bytes(ver, "big", signed=True),
+        "community": comm.decode("latin-1"),
+        "reqid": int.from_bytes(rid, "big", signed=True),
+        "err": int.from_bytes(err, "big", signed=True),
+        "errIndex": int.from_bytes(eidx, "big", signed=True),
+        "varbinds": vbs,
+    }
+
+
+def snmp_value(vb):
+    _, tag, val = vb
+    if tag == 0x02:
+        return int.from_bytes(val, "big", signed=True)
+    if tag == 0x04:
+        return val
+    if tag in (0x41, 0x42, 0x43, 0x46):
+        return int.from_bytes(val, "big")
+    if tag == 0x06:
+        return _ber_oid_dec(val)
+    return None
+
+
+def snmp_query(port, community, pdu_type, oids, a=0, b=0, timeout=0.5,
+               retries=16, reqid=1337):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        pkt = _snmp_packet(community, pdu_type, reqid, oids, a, b)
+        for _ in range(retries):
+            try:
+                sock.sendto(pkt, ("127.0.0.1", port))
+                data, _ = sock.recvfrom(4096)
+            except (socket.timeout, OSError):
+                continue
+            try:
+                return snmp_parse(data)
+            except Exception:
+                continue
+        return None
+    finally:
+        sock.close()
+
+
 class Serial:
-    def __init__(self, web_port=None, extra_append=""):
+    def __init__(self, web_port=None, extra_append="", snmp_port=None):
         n0 = "user,id=n0"
         if web_port:
             n0 += ",hostfwd=tcp:127.0.0.1:%d-:80" % web_port
+        if snmp_port:
+            n0 += ",hostfwd=udp:127.0.0.1:%d-:161" % snmp_port
         append = "console=ttyS0 panic=1"
         if extra_append:
             append += " " + extra_append
@@ -363,6 +506,87 @@ def run_web_tests(port, version, newer):
     state = json.loads(opener.open(base + "/api/state", timeout=5).read())
     check("web state updated", state.get("identity") == "WebFigTest", str(state))
 
+    # --- multithreaded HTTP keep-alive, light state, exec+state, /tool -------
+    def ka_connect():
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request("POST", "/login",
+                  urllib.parse.urlencode({"username": "admin", "password": ""}),
+                  {"Content-Type": "application/x-www-form-urlencoded"})
+        lr = c.getresponse()
+        lr.read()
+        return c, lr.getheader("Set-Cookie", "").split(";")[0]
+
+    def ka_req(c, cookie, method, path, body=None, extra=None):
+        h = {"Cookie": cookie, "Connection": "keep-alive"}
+        if body is not None:
+            h["Content-Type"] = "application/x-www-form-urlencoded"
+        if extra:
+            h.update(extra)
+        c.request(method, path, body, h)
+        r = c.getresponse()
+        return r, r.read()
+
+    hc1, ck1 = ka_connect()
+    sock0 = hc1.sock
+    r1, b1 = ka_req(hc1, ck1, "GET", "/api/state?light=1")
+    r2, b2 = ka_req(hc1, ck1, "GET", "/api/state?light=1")
+    light = json.loads(b2)
+    check("web keep-alive reuses one connection",
+          r1.status == 200 and r2.status == 200 and hc1.sock is sock0 and
+          (r2.getheader("Connection") or "").lower() == "keep-alive" and
+          len(b2) < 1500 and set(light.keys()) <= {"ok", "identity", "uptime", "interfaces"} and
+          len(light.get("interfaces", [])) >= 2,
+          "len=%d %s" % (len(b2), str(light)[:300]))
+    r3, b3 = ka_req(hc1, ck1, "POST", "/api/exec",
+                    urllib.parse.urlencode({"cmd": "/system identity print", "state": "1"}))
+    ex = json.loads(b3)
+    check("web exec returns fresh state in one round-trip",
+          ex.get("ok") is True and isinstance(ex.get("state"), dict) and
+          ex["state"].get("identity") == "WebFigTest" and
+          ex["state"].get("user") == "admin", str(ex)[:300])
+    r4, b4 = ka_req(hc1, ck1, "GET", "/app.js")
+    etag = r4.getheader("ETag") or ""
+    r5, b5 = ka_req(hc1, ck1, "GET", "/app.js", None, {"If-None-Match": etag})
+    check("web asset ETag revalidation", r4.status == 200 and etag != "" and
+          r5.status == 304 and b5 == b"", "etag=%r status=%d" % (etag, r5.status))
+    r6, b6 = ka_req(hc1, ck1, "POST", "/api/exec",
+                    urllib.parse.urlencode({"cmd": "/tool traceroute address=127.0.0.1 hop-limit=1 count=1 timeout=300"}))
+    r7, b7 = ka_req(hc1, ck1, "POST", "/api/exec",
+                    urllib.parse.urlencode({"cmd": "/tool wol mac=aa:bb:cc:dd:ee:ff address=127.0.0.1"}))
+    t_out = json.loads(b6)
+    w_out = json.loads(b7)
+    check("web /tool traceroute", t_out.get("ok") is True and "127.0.0.1" in t_out.get("output", ""),
+          str(t_out)[:300])
+    check("web /tool wol", w_out.get("ok") is True and "magic packet sent to aa:bb:cc:dd:ee:ff" in w_out.get("output", ""),
+          str(w_out)[:300])
+    # A slow diagnostic must not stall other clients: threads per connection.
+    slow = {}
+
+    def slow_tool():
+        c2, ck2 = ka_connect()
+        t0 = time.time()
+        rr, bb = ka_req(c2, ck2, "POST", "/api/exec",
+                        urllib.parse.urlencode({"cmd": "/ping address=192.168.88.250 count=1 timeout=900"}))
+        slow["ms"] = (time.time() - t0) * 1000.0
+        slow["ok"] = rr.status == 200
+        c2.close()
+
+    th = threading.Thread(target=slow_tool)
+    th.start()
+    time.sleep(0.25)
+    lat = []
+    for _ in range(3):
+        t0 = time.time()
+        rp, bp = ka_req(hc1, ck1, "GET", "/api/state?light=1")
+        lat.append((time.time() - t0) * 1000.0)
+        if rp.status != 200:
+            lat.append(99999)
+    th.join()
+    check("web concurrent client served during slow tool",
+          slow.get("ok") is True and slow.get("ms", 0) > 700 and max(lat) < 500,
+          "slow=%.0f ms, light polls max %.0f ms" % (slow.get("ms", 0), max(lat)))
+    hc1.close()
+
     ifaces = state.get("interfaces", [])
     vlan = next((i for i in ifaces if i.get("type") == "vlan"), {})
     users = state.get("users", [])
@@ -370,7 +594,8 @@ def run_web_tests(port, version, newer):
     bports = state.get("bridgePorts", [])
     ext_ok = (all(k in state for k in ("user", "resources", "logs", "arp", "users", "nat",
                                        "bridgePorts", "dnsCache", "pools", "dnsStatic", "ntp",
-                                       "addrLists")) and
+                                       "addrLists", "logging", "scheduler", "backups",
+                                       "snmp", "netwatch")) and
               state.get("user") == "admin" and
               state.get("bridgePorts") is not None and
               any(p.get("bridge") == "br1" and p.get("iface") == "ether2" for p in bports) and
@@ -389,6 +614,137 @@ def run_web_tests(port, version, newer):
         data = urllib.parse.urlencode({"cmd": command}).encode()
         req = urllib.request.Request(base + "/api/exec", data=data, method="POST")
         return json.loads(opener.open(req, timeout=5).read())
+
+    # --- logging rules/actions, backup/restore and scheduler over the web --
+    r1 = exec_cmd("/system logging action add name=rwsys target=remote "
+                  "remote-address=127.0.0.1:5514 syslog-facility=local3 disabled=yes")
+    r2 = exec_cmd("/system logging add topics=dhcp,error action=rwsys prefix=DHC:")
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    lg = state.get("logging", {})
+    sys_a = [a for a in lg.get("actions", []) if a.get("name") == "rwsys"]
+    sys_r = [x for x in lg.get("rules", []) if x.get("prefix") == "DHC:"]
+    check("web logging rules and actions",
+          r1.get("ok") is True and r2.get("ok") is True and
+          len(sys_a) == 1 and sys_a[0].get("target") == "remote" and
+          sys_a[0].get("remoteAddress") == "127.0.0.1:5514" and
+          sys_a[0].get("facility") == "local3" and
+          len(sys_r) == 1 and sys_r[0].get("topics") == "dhcp,error" and
+          sys_r[0].get("action") == "rwsys" and lg.get("fileMax") == 256 * 1024 and
+          "fileSize" in lg, str(lg)[:1200])
+    if sys_r:
+        exec_cmd("/system logging remove %d" % sys_r[0].get("i"))
+    if sys_a:
+        exec_cmd("/system logging action remove %d" % sys_a[0].get("i"))
+    r = exec_cmd("/system logging add topics=bogus action=nosuch")
+    check("web logging rejects unknown action", r.get("ok") is False and
+          "no such logging action" in (r.get("output") or ""), str(r)[:300])
+
+    exec_cmd("/system identity set name=BackupTest")
+    r = exec_cmd("/system backup save name=webtest")
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    bk = [b for b in state.get("backups", []) if b.get("name") == "webtest"]
+    exec_cmd("/system identity set name=AfterBackup")
+    r2 = exec_cmd("/system backup load name=webtest")
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    loaded_name = state.get("identity")
+    exec_cmd("/system identity set name=WebFigTest")
+    r3 = exec_cmd("/system backup remove name=webtest")
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    check("web backup save/restore/remove",
+          r.get("ok") is True and len(bk) == 1 and bk[0].get("size", 0) > 0 and
+          bk[0].get("created") and r2.get("ok") is True and loaded_name == "BackupTest" and
+          r3.get("ok") is True and not any(b.get("name") == "webtest"
+                                           for b in state.get("backups", [])),
+          "bk=%s loaded=%r r2=%s" % (str(bk)[:400], loaded_name, str(r2)[:300]))
+
+    r = exec_cmd('/system scheduler add name=websched interval=1s '
+                 'on-event="/system backup save name=auto1" comment=web')
+    due = None
+    for _ in range(40):
+        time.sleep(0.25)
+        state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+        due = next((s for s in state.get("scheduler", []) if s.get("name") == "websched"), None)
+        if due and due.get("runs", 0) >= 1 and any(b.get("name") == "auto1"
+                                                   for b in state.get("backups", [])):
+            break
+    ran = bool(due and due.get("runs", 0) >= 1 and
+               any(b.get("name") == "auto1" for b in state.get("backups", [])) and
+               any("scheduler" in l and "running websched" in l for l in state.get("logs", [])))
+    check("web scheduler runs task in background",
+          r.get("ok") is True and ran and due.get("intervalText") == "1s" and
+          due.get("onEvent") == "/system backup save name=auto1" and
+          due.get("comment") == "web", str(due)[:600])
+    if due:
+        exec_cmd("/system scheduler remove %d" % due.get("i"))
+    exec_cmd("/system backup remove name=auto1")
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    check("web scheduler/backup cleaned up",
+          not any(s.get("name") == "websched" for s in state.get("scheduler", [])) and
+          not any(b.get("name") == "auto1" for b in state.get("backups", [])),
+          str(state.get("scheduler"))[:400])
+
+    # --- SNMP settings over the web --------------------------------------
+    r = exec_cmd('/snmp set enabled=yes port=1161 community=webmon '
+                 'contact="web ops" location="Rack 7"')
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    snmp_s = state.get("snmp", {})
+    check("web snmp settings",
+          r.get("ok") is True and snmp_s.get("enabled") is True and
+          snmp_s.get("port") == 1161 and snmp_s.get("community") == "webmon" and
+          snmp_s.get("contact") == "web ops" and snmp_s.get("location") == "Rack 7",
+          str(snmp_s)[:600])
+    r = exec_cmd("/snmp set enabled=no port=161 community=public contact= location=")
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    check("web snmp reset",
+          r.get("ok") is True and state.get("snmp", {}).get("enabled") is False and
+          state.get("snmp", {}).get("port") == 161 and
+          state.get("snmp", {}).get("community") == "public",
+          str(state.get("snmp"))[:600])
+
+    # --- netwatch over the web: live probe, up-script and cleanup --------
+    # Drop-ICMP rules left over from the CLI firewall checks would block the
+    # echo replies of the router's own probes: remove them first.
+    for _ in range(8):
+        state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+        drops = [x for x in state.get("firewall", [])
+                 if x.get("action") == "drop" and x.get("proto") == "icmp"]
+        if not drops:
+            break
+        exec_cmd("/ip firewall filter remove %d" % drops[0].get("i"))
+    r = exec_cmd('/tool netwatch add host=10.0.2.2 interval=1s '
+                 'up-script="/system backup save name=nwup" comment=webgw')
+    nw = None
+    backups = []
+    for _ in range(80):
+        time.sleep(0.25)
+        state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+        nw = next((w for w in state.get("netwatch", []) if w.get("host") == "10.0.2.2"), None)
+        backups = state.get("backups", [])
+        if nw and nw.get("status") == "up" and nw.get("checks", 0) >= 1 and \
+                any(b.get("name") == "nwup" for b in backups):
+            break
+    nw_ok = bool(nw and r.get("ok") is True and nw.get("status") == "up" and
+                 nw.get("checks", 0) >= 1 and nw.get("up", 0) >= 1 and
+                 nw.get("intervalText") == "1s" and nw.get("comment") == "webgw" and
+                 nw.get("upScript") == "/system backup save name=nwup" and
+                 any(b.get("name") == "nwup" for b in backups) and
+                 any("netwatch" in l and "10.0.2.2 up" in l for l in state.get("logs", [])))
+    check("web netwatch probes host and runs up-script", nw_ok, str(nw)[:600])
+    if nw:
+        exec_cmd("/tool netwatch remove %d" % nw.get("i"))
+    exec_cmd("/system backup remove name=nwup")
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    check("web netwatch cleaned up",
+          not any(w.get("host") == "10.0.2.2" for w in state.get("netwatch", [])) and
+          not any(b.get("name") == "nwup" for b in state.get("backups", [])),
+          str(state.get("netwatch"))[:400])
+    # Restore the drop-icmp rule the web firewall tests expect to find.
+    exec_cmd("/ip firewall filter add chain=input action=drop protocol=icmp")
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    check("drop-icmp rule restored for web firewall tests",
+          any(x.get("action") == "drop" and x.get("proto") == "icmp"
+              for x in state.get("firewall", [])),
+          str(state.get("firewall", []))[:400])
 
     r = exec_cmd("/system license print")
     check("web license print", r.get("ok") is True and
@@ -584,6 +940,89 @@ def run_web_tests(port, version, newer):
                  all(d.get("name") != "web.lan" for d in state.get("dnsStatic", [])))
     check("web dns static add/remove", static_ok, str(static))
 
+    r = exec_cmd('/ip dns static add name=web6.lan type=AAAA address=2001:db8::90 ttl=120')
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    static = [d for d in state.get("dnsStatic", []) if d.get("name") == "web6.lan"]
+    idx = static[0].get("i") if static else None
+    r2 = exec_cmd("/ip dns static remove %d" % idx) if idx is not None else {"ok": False}
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    static_ok = (r.get("ok") is True and len(static) == 1 and
+                 static[0].get("type") == "AAAA" and
+                 static[0].get("address") == "2001:db8::90" and
+                 r2.get("ok") is True and
+                 all(d.get("name") != "web6.lan" for d in state.get("dnsStatic", [])))
+    check("web dns static add/remove AAAA", static_ok, str(static))
+
+    r1 = exec_cmd("/ipv6 address add address=2001:db8:88::1/64 interface=ether1 comment=web6")
+    r2 = exec_cmd("/ipv6 route add dst-address=2001:db8:88:1::/64 gateway=2001:db8:88::2 distance=7 comment=web6rt")
+    r3 = exec_cmd("/ipv6 firewall filter add chain=forward action=drop protocol=tcp dst-port=23 src-address=2001:db8:dead::/48 comment=web6fw")
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    v6a = [a for a in state.get("ipv6Addrs", []) if a.get("address") == "2001:db8:88::1/64"]
+    v6r = [x for x in state.get("ipv6Routes", []) if x.get("dst") == "2001:db8:88:1::/64"]
+    v6f = [x for x in state.get("ipv6Filters", []) if x.get("comment") == "web6fw"]
+    check("web ipv6 add (address, route, filter)",
+          r1.get("ok") is True and r2.get("ok") is True and r3.get("ok") is True and
+          len(v6a) == 1 and v6a[0].get("iface") == "ether1" and v6a[0].get("comment") == "web6" and
+          len(v6r) == 1 and v6r[0].get("gateway") == "2001:db8:88::2" and v6r[0].get("active") is True and
+          len(v6f) == 1 and v6f[0].get("action") == "drop" and v6f[0].get("dstPort") == "23" and
+          v6f[0].get("src") == "2001:db8:dead::/48",
+          "%s %s %s / %s / %s / %s" % (r1, r2, r3, v6a, v6r, v6f))
+    export6 = opener.open(base + "/api/export", timeout=5).read().decode("utf-8", "replace")
+    check("web export ipv6",
+          '/ipv6 address add address="2001:db8:88::1/64" interface="ether1" comment="web6"' in export6 and
+          '/ipv6 route add dst-address="2001:db8:88:1::/64" gateway="2001:db8:88::2" distance=7 comment="web6rt"' in export6 and
+          '/ipv6 firewall filter add chain="forward" action="drop"' in export6 and
+          'src-address="2001:db8:dead::/48"' in export6, export6)
+    r1 = exec_cmd("/ipv6 address remove %d" % v6a[0].get("i")) if v6a else {"ok": False}
+    r2 = exec_cmd("/ipv6 route remove %d" % v6r[0].get("i")) if v6r else {"ok": False}
+    r3 = exec_cmd("/ipv6 firewall filter remove %d" % v6f[0].get("i")) if v6f else {"ok": False}
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    check("web ipv6 remove",
+          r1.get("ok") is True and r2.get("ok") is True and r3.get("ok") is True and
+          all(a.get("address") != "2001:db8:88::1/64" for a in state.get("ipv6Addrs", [])) and
+          all(x.get("dst") != "2001:db8:88:1::/64" for x in state.get("ipv6Routes", [])) and
+          all(x.get("comment") != "web6fw" for x in state.get("ipv6Filters", [])),
+          "%s %s %s" % (r1, r2, r3))
+
+    # IPv6 phase 2: ND (RA), DHCPv6 client and NAT66 through the web API.
+    r1 = exec_cmd("/ipv6 nd add interface=ether1 prefix=2001:db8:88::/64 "
+                  "ra-interval=300 ra-preference=high comment=web6nd")
+    r2 = exec_cmd("/ipv6 dhcp-client add interface=ether1 request=address,prefix "
+                  "prefix-interface=ether1 comment=web6dhcp")
+    r3 = exec_cmd("/ipv6 firewall nat add chain=srcnat action=masquerade "
+                  "out-interface=ether1 comment=web6nat")
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    v6nd = [n for n in state.get("ipv6Nd", []) if n.get("comment") == "web6nd"]
+    v6dc = [c for c in state.get("ipv6DhcpClients", []) if c.get("comment") == "web6dhcp"]
+    v6nat = [n for n in state.get("ipv6Nats", []) if n.get("comment") == "web6nat"]
+    check("web ipv6 phase2 add (nd, dhcp-client, nat66)",
+          r1.get("ok") is True and r2.get("ok") is True and r3.get("ok") is True and
+          len(v6nd) == 1 and v6nd[0].get("iface") == "ether1" and
+          v6nd[0].get("prefix") == "2001:db8:88::/64" and v6nd[0].get("raInterval") == 300 and
+          v6nd[0].get("preference") == "high" and
+          len(v6dc) == 1 and v6dc[0].get("interface") == "ether1" and
+          v6dc[0].get("prefixIface") == "ether1" and v6dc[0].get("request") == "address,prefix" and
+          len(v6nat) == 1 and v6nat[0].get("chain") == "srcnat" and
+          v6nat[0].get("action") == "masquerade" and v6nat[0].get("outIf") == "ether1",
+          "%s %s %s / %s / %s / %s" % (r1, r2, r3, v6nd, v6dc, v6nat))
+    export6 = opener.open(base + "/api/export", timeout=5).read().decode("utf-8", "replace")
+    check("web export ipv6 phase2",
+          '/ipv6 nd add interface="ether1" prefix="2001:db8:88::/64"' in export6 and
+          'ra-interval=300' in export6 and 'ra-preference=high' in export6 and
+          '/ipv6 dhcp-client add interface="ether1" prefix-interface="ether1"' in export6 and
+          '/ipv6 firewall nat add chain="srcnat" action="masquerade" out-interface="ether1"' in export6,
+          export6)
+    r1 = exec_cmd("/ipv6 nd remove %d" % v6nd[0].get("i")) if v6nd else {"ok": False}
+    r2 = exec_cmd("/ipv6 dhcp-client remove %d" % v6dc[0].get("i")) if v6dc else {"ok": False}
+    r3 = exec_cmd("/ipv6 firewall nat remove %d" % v6nat[0].get("i")) if v6nat else {"ok": False}
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    check("web ipv6 phase2 remove",
+          r1.get("ok") is True and r2.get("ok") is True and r3.get("ok") is True and
+          all(n.get("comment") != "web6nd" for n in state.get("ipv6Nd", [])) and
+          all(c.get("comment") != "web6dhcp" for c in state.get("ipv6DhcpClients", [])) and
+          all(n.get("comment") != "web6nat" for n in state.get("ipv6Nats", [])),
+          "%s %s %s" % (r1, r2, r3))
+
     r = exec_cmd("/system ntp client set enabled=yes servers=192.0.2.1")
     state = json.loads(opener.open(base + "/api/state", timeout=5).read())
     ntp = state.get("ntp", {})
@@ -709,7 +1148,9 @@ def main():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
     web_port = free_port()
-    s = Serial(web_port, "rw.update_url=%s/latest.json" % feed_base)
+    snmp_port = free_port()
+    s = Serial(web_port, "rw.update_url=%s/latest.json" % feed_base,
+               snmp_port=snmp_port)
     try:
         s.login("")
         pass_msg("login admin with empty password")
@@ -1039,14 +1480,121 @@ def main():
         check("print where substring", "192.168.88.0/24" in out, out)
 
         s.command("/ip dns static add name=router.lan address=192.168.88.1 ttl=60")
+        s.command("/ip dns static add name=router.lan type=AAAA address=2001:db8::1 ttl=60")
+        s.command("/ip dns static add name=alias.lan type=CNAME address=router.lan ttl=60")
         out = s.command("/ip dns static print")
         check("dns static", "router.lan" in out and "192.168.88.1" in out and "60" in out, out)
+        check("dns static record types",
+              "AAAA" in out and "2001:db8::1" in out and "CNAME" in out and
+              "alias.lan" in out and "router.lan" in out, out)
 
         s.command("/system ntp client set enabled=yes servers=192.0.2.1")
         out = s.command("/system ntp client print")
         check("ntp client", "enabled: yes" in out and "servers: 192.0.2.1" in out and
               "mode: unicast" in out, out)
         s.command("/system ntp client set enabled=no servers=")
+
+        # --- SNMP v2c agent over real UDP (hostfwd udp -> guest 161) -------
+        s.command('/snmp set enabled=yes port=161 community=routermon '
+                  'contact=noc@example.com location=lab')
+        out = s.command("/snmp print")
+        check("snmp agent configured",
+              "enabled: yes" in out and "port: 161" in out and
+              "community: routermon" in out and "contact: noc@example.com" in out and
+              "location: lab" in out, out)
+        r = snmp_query(snmp_port, "routermon", 0xa0, [(1, 3, 6, 1, 2, 1, 1, 1, 0)])
+        check("snmp GET sysDescr.0",
+              r is not None and r["reqid"] == 1337 and r["err"] == 0 and
+              r["varbinds"][0][0] == (1, 3, 6, 1, 2, 1, 1, 1, 0) and
+              r["varbinds"][0][1] == 0x04 and
+              ("RouterWR %s" % version).encode() in snmp_value(r["varbinds"][0]),
+              str(r)[:500])
+        r = snmp_query(snmp_port, "routermon", 0xa0,
+                       [(1, 3, 6, 1, 2, 1, 1, 3, 0), (1, 3, 6, 1, 2, 1, 1, 4, 0),
+                        (1, 3, 6, 1, 2, 1, 1, 5, 0), (1, 3, 6, 1, 2, 1, 1, 6, 0),
+                        (1, 3, 6, 1, 2, 1, 1, 5, 1)], reqid=42)
+        vals = [snmp_value(v) for v in r["varbinds"]] if r else []
+        check("snmp GET uptime/contact/identity/location and noSuchObject",
+              r is not None and r["err"] == 0 and
+              isinstance(vals[0], int) and vals[0] >= 0 and
+              r["varbinds"][0][1] == 0x43 and
+              vals[1] == b"noc@example.com" and vals[2] == b"RouterWR" and
+              vals[3] == b"lab" and r["varbinds"][4][1] == 0x80, str(r)[:600])
+        r = snmp_query(snmp_port, "routermon", 0xa1,
+                       [(1, 3, 6, 1, 2, 1, 1, 1, 0)], reqid=7)
+        check("snmp GETNEXT sysDescr.0 -> sysObjectID.0",
+              r is not None and r["err"] == 0 and
+              r["varbinds"][0][0] == (1, 3, 6, 1, 2, 1, 1, 2, 0) and
+              r["varbinds"][0][1] == 0x06, str(r)[:500])
+        # Walk ifDescr column and locate ether1/ether2; check ifPhysAddress.
+        oid = (1, 3, 6, 1, 2, 1, 2, 2, 1, 2)
+        descrs = []
+        for _ in range(12):
+            r = snmp_query(snmp_port, "routermon", 0xa1, [oid], reqid=8)
+            if r is None or r["varbinds"][0][1] != 0x04:
+                break
+            oid = r["varbinds"][0][0]
+            descrs.append(snmp_value(r["varbinds"][0]))
+        check("snmp GETNEXT walks ifDescr", b"ether1" in descrs and b"ether2" in descrs,
+              str(descrs))
+        r = snmp_query(snmp_port, "routermon", 0xa0, [(1, 3, 6, 1, 2, 1, 2, 2, 1, 6, 1)])
+        mac = snmp_value(r["varbinds"][0]) if r else None
+        check("snmp GET ifPhysAddress.1", isinstance(mac, bytes) and len(mac) == 6,
+              str(r)[:400])
+        r = snmp_query(snmp_port, "routermon", 0xa1, [(1, 3, 6, 1, 2, 1, 2, 2, 1, 10, 1)])
+        rx = snmp_value(r["varbinds"][0]) if r else None
+        check("snmp GETNEXT ifInOctets.1 counter",
+              r is not None and r["varbinds"][0][1] == 0x41 and isinstance(rx, int) and rx >= 0,
+              str(r)[:400])
+        r = snmp_query(snmp_port, "routermon", 0xa5, [(1, 3, 6, 1, 2, 1, 1)], a=0, b=6, reqid=9)
+        bulk_oids = [v[0][7] for v in r["varbinds"]] if r else []
+        check("snmp GETBULK returns system group",
+              r is not None and r["err"] == 0 and len(r["varbinds"]) == 6 and
+              bulk_oids == [1, 2, 3, 4, 5, 6], str(r)[:600])
+        r = snmp_query(snmp_port, "routermon", 0xa3, [(1, 3, 6, 1, 2, 1, 1, 5, 0)], reqid=10)
+        check("snmp SET refused as notWritable",
+              r is not None and r["err"] == 17 and r["errIndex"] == 1, str(r)[:400])
+        wrong = snmp_query(snmp_port, "public", 0xa0, [(1, 3, 6, 1, 2, 1, 1, 1, 0)],
+                           retries=3, timeout=0.3)
+        check("snmp wrong community ignored", wrong is None, str(wrong)[:300])
+        s.command("/snmp set enabled=no port=161 community=public contact= location=")
+        time.sleep(1.2)
+        gone = snmp_query(snmp_port, "public", 0xa0, [(1, 3, 6, 1, 2, 1, 1, 1, 0)],
+                          retries=3, timeout=0.3)
+        check("snmp agent stops when disabled", gone is None, str(gone)[:300])
+
+        # --- netwatch over serial: up/down detection and scripts -----------
+        s.command('/tool netwatch add host=10.0.2.2 interval=1s '
+                  'up-script="/system backup save name=nwserial" comment=gw')
+        s.command('/tool netwatch add host=192.0.2.99 interval=1s '
+                  'down-script="/system backup save name=nwdown"')
+        nw_out = ""
+        for _ in range(60):
+            time.sleep(0.3)
+            nw_out = s.command("/tool netwatch print detail")
+            if re.search(r'host="10\.0\.2\.2"[^\n]*status=up|status=up[^\n]*host="10\.0\.2\.2"', nw_out) and \
+               re.search(r'host="192\.0\.2\.99"[^\n]*status=down|status=down[^\n]*host="192\.0\.2\.99"', nw_out) and \
+               "checks=0" not in nw_out:
+                break
+        blocks = nw_out.split("host=")
+        gw_block = next((b for b in blocks if b.startswith('"10.0.2.2"')), "")
+        bad_block = next((b for b in blocks if b.startswith('"192.0.2.99"')), "")
+        check("netwatch marks reachable host up and unreachable host down",
+              "status=up" in gw_block and "status=down" in bad_block and
+              "checks=0" not in gw_block and "checks=0" not in bad_block and
+              "status=unknown" not in gw_block, nw_out)
+        out = s.command("/system backup print")
+        check("netwatch up-script and down-script ran",
+              "nwserial" in out and "nwdown" in out, out)
+        out = s.command("/log print")
+        check("netwatch logs up/down transitions",
+              "netwatch" in out and "10.0.2.2 up" in out and "192.0.2.99 down" in out, out)
+        s.command("/tool netwatch remove 1")
+        s.command("/tool netwatch remove 0")
+        s.command("/system backup remove name=nwserial")
+        s.command("/system backup remove name=nwdown")
+        out = s.command("/tool netwatch print")
+        check("netwatch entries removed", "10.0.2.2" not in out and "192.0.2.99" not in out, out)
 
         s.command("/ip firewall filter add chain=input action=drop protocol=icmp")
         out = s.command("/ip firewall filter print")

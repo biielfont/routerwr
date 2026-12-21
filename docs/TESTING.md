@@ -1,5 +1,107 @@
 # Registro de pruebas
 
+> La revocación de licencias se eliminó por completo en v0.17.0; las
+> menciones de entradas anteriores se retiraron al quitar la función.
+
+## 2026-12-17 — v0.17.0: sin revocación, login y logo nuevos, Inter incrustada y fix de carrera de licencia
+
+**Cambios probados**
+
+- Revocación eliminada por completo, sin compatibilidad: fuera
+  `license_apply_revocation`, `license_add_revoked`, `license_add_revoked_before`,
+  `license_is_revoked`, `license_revoked_before_read` y el estado `revoked`
+  (`src/license.c`/`license.h`); fuera `apply_revocations()` y
+  `refresh_revocations()` de `src/update.c` (el manifiesto firmado solo firma
+  checksums); fuera `cmd_license_revoke` y el subcomando `revoke` de
+  `/system license` (`src/commands.c`, `src/cli.c`, `src/cli_internal.h`); fuera
+  `revoke`, `revoke-all`, `verify-revocation`, `RW-REV1` y sus funciones de
+  `tools/license.py`; fuera la UI de revocación de `web/app.js`; fuera checks,
+  manifiestos y fixtures de revocación de `tests/test_host.py`,
+  `scripts/qemu-demo.py` y `docs/`. `rg -i 'revok|revoc|REV1'` no da resultados
+  en `src/`, `web/`, `tools/`, `tests/`, `scripts/` ni `.github/`.
+- Carrera de licencia: `license_load()` verifica sobre una copia local, aplica
+  el trial con `license_update_access(rw_license *)` e intercambia la licencia
+  bajo `g_license_mu`; todos los lectores usan `license_snapshot(&lic)` (CLI,
+  web, `license_has_feature`, `license_enforce`, etc.) y
+  `license_effective_level()` usa `_Thread_local`. Antes el hilo monitor
+  (cada 2 s) dejaba `g_license` vacía durante la verificación y, de forma
+  intermitente, `address list blocks ping` / `vlan requires a license` fallaban
+  con `access` vacío.
+- Web: `web/app.css` incrusta Inter variable (subconjunto latino, `woff2`
+  base64, OFL, `font-weight:100 900`, `font-display:swap`) y usa
+  `--font-family-body: "Inter","Segoe UI",system-ui,…`; se quitaron las dos
+  `@font-face` con `font-family:"MT"`. Ya no hay peticiones de fuentes externas:
+  la tipografía es idéntica en cualquier equipo sin Internet.
+- Logo y login: `web/login.html` rehecho (fondo teal oscuro con rejilla y
+  degradados, tarjeta blanca de 404 px, marca SVG propia `brand-mark` con "R",
+  campos de 46 px, botón mostrar/ocultar contraseña `#pw-toggle` con
+  `aria-pressed`, `<button class="btn btn-dark-green btn-login">Log in</button>`,
+  pie "RouterWR · Offline licensing · Free updates", favicon propio, mismo
+  `class="login"`, `name="username"`, `error=1`/`error=2`); `web/index.html` con
+  favicon y `#logo` SVG propio visible en la cabecera (`.logo` 24 px,
+  `border-radius:6px`). `src/web_assets.c`/`.h` regenerados con
+  `python scripts/mkweb.py`.
+- `src/web.c`: `authority_matches()`/`post_is_same_origin()` aceptan
+  `Host …:80`/`Origin` sin puerto, mayúsculas y `Sec-Fetch-Site: same-origin`;
+  los POST cross-site siguen 403 y se registran en el log.
+- `src/util.h` → `0.17.0`; `CHANGELOG.md` con la entrada 0.17.0; README,
+  `docs/COMPATIBILITY.md`, `docs/GAP_ASSESSMENT.md`, `AGENTS.md` al día sin
+  revocación.
+- `docs/screenshots/01-login.png` regenerada desde el servidor en vivo 0.17.0 a
+  1280×800 (Chrome headless); el login también se revisó a 500×860 (móvil).
+
+**Comandos**
+
+```bash
+sh scripts/build.sh                     # 0 warnings (host + MIPS + initramfs)
+node --check web/app.js                 # rc=0
+python3 tests/test_host.py              # 173 PASS
+python3 tools/license.py selftest       # selftest ok
+python3 scripts/qemu-demo.py > out/qemu-demo-run.log 2>&1   # rc=0
+RW_RELEASE=1 sh scripts/build.sh        # 0 warnings (clave de producción)
+sh scripts/build.sh                     # build de test restaurado
+ROUTERWR_LAB_PASSWORD=… python3 scripts/qemu-web-live.py --bind 127.0.0.1 \
+  --web-port 18080 --serial-port 18081  # + live_v17.py
+```
+
+**Resultado host (`tests/test_host.py`, 173 PASS)**
+
+- `Host license/update tests: 173 PASS` sin fallos; `tools/license.py selftest`
+  → `selftest ok` (subcomandos disponibles: `genkey`, `mkhdr`, `sign`,
+  `sign-file`, `verify-file`, `verify`, `inspect`, `selftest`).
+- Build de test y build `RW_RELEASE=1` terminan sin warnings ni errores; tras
+  las pruebas se restaura el build de test.
+
+**Resultado QEMU (`out/qemu-demo-run.log`: 255 PASS, 0 FAIL)**
+
+- Suite completa en verde incluyendo `web login page` (login nuevo: `RouterWR`,
+  `Router management`, `class="login"`, `name="username"`), `web assets`,
+  `web security headers`, `web cross-origin POST rejected`,
+  `web cross-site header rejected`, `web same-origin POST with default :80 host
+  allowed`, `web same-origin Sec-Fetch-Site POST allowed behind proxy`,
+  `web login throttled after failures`, licencias/niveles/trial, updates gratis
+  sin licencia, TAP real, multi-WAN con dos TAP y fallback socket.
+
+**QEMU en vivo (0.17.0, `live_v17.py`: 20 PASS)**
+
+- Lab de test con `ROUTERWR_LAB_PASSWORD=… python3 scripts/qemu-web-live.py
+  --bind 127.0.0.1 --web-port 18080 --serial-port 18081`.
+- Login en vivo con el diseño nuevo (`brand-mark`, `#pw-toggle`, "Offline
+  licensing", sin `MikroTik`/`RouterOS`) y cabeceras de seguridad; `/app.css`
+  contiene `@font-face` de Inter (`font-weight:100 900`, `data:font/woff2;base64`)
+  y ninguna fuente `MT`; `/app.js` sin rastro de revocación y con el aviso de
+  contraseña; `/` con `#logo` SVG en la cabecera; `/api/state` con
+  `version: 0.17.0`, `defaultPassword: false` y licencia sin campos de
+  revocación; `/system license print` sin estado `revoked`.
+- `/system license revoke key=RW-REV1.abc.def` → `ok: false` (el subcomando ya
+  no existe); `Origin: http://evil.example` en `/api/exec` → 403; usuario
+  `operator` (`group=read`) lee estado y recibe 403 al ejecutar; `/export` con
+  cabecera RouterWR y `password-hash="p2…"`; cambio de contraseña del admin y
+  re-login con la nueva (KDF) OK; `/log print` conserva `has no password`.
+- Al terminar las comprobaciones el lab se detuvo (`--stop`) y se volvió a
+  arrancar el 0.17.0 con la contraseña de laboratorio para el uso del usuario
+  (`http://127.0.0.1:18080/` y relay LAN `http://192.168.31.187/`).
+
 ## 2026-12-17 — v0.16.0: marca propia, endurecimiento web y KDF de contraseñas
 
 **Cambios probados**
@@ -54,7 +156,7 @@ python3 scripts/qemu-demo.py            # ver resultado abajo
 **Resultado QEMU (`out/qemu-demo-run.log`)
 
 - Consola y red: toda la suite previa sigue verde (firewall `connection-state`,
-  reservas DHCP estáticas, licencias/niveles/trial/revocación, update firmado,
+  reservas DHCP estáticas, licencias/niveles/trial, update firmado,
   TAP, multi-WAN, fallback, DHCP/DNS/NTP).
 - Web: `web login page` comprueba `RouterWR` y `Router management` y la
   ausencia de `MikroTik`/`RouterOS`; `web security headers` valida
@@ -154,7 +256,7 @@ python3 scripts/qemu-demo.py            # ver resultado abajo
   sigue siendo `static`/`never`/`staticclient` tras el handshake DHCP
   (`static lease survives client handshake`).
 - Total: **261 PASS, 0 FAIL** (`out/qemu-demo-run.log`). El resto de la suite
-  (licencias, trial, revocación, updates, multi-WAN) sigue verde sin cambios.
+  (licencias, trial, updates, multi-WAN) sigue verde sin cambios.
 
 **QEMU en vivo (0.15.0, web por `127.0.0.1:18080`, 14 PASS)**
 
@@ -172,7 +274,7 @@ python3 scripts/qemu-demo.py            # ver resultado abajo
   `export` sin `expires=`; lease eliminada y estado limpio.
 - QEMU detenido al final (sin procesos `qemu-system-mips` vivos).
 
-## 2026-12-17 — v0.14.0: niveles free/basic/pro, trial 24 h, updates gratis y revocación offline
+## 2026-12-17 — v0.14.0: niveles free/basic/pro, trial 24 h y updates gratis
 
 **Cambios probados**
 
@@ -184,16 +286,16 @@ python3 scripts/qemu-demo.py            # ver resultado abajo
   las features; después `access: locked` (`ip_forward=0`, features a 0,
   firewall/NAT vaciados, DHCP/DNS no responden, `check-gateway` ignorado).
   `license_enforce()` + `license_monitor_thread` (cada 2 s) aplican el cambio en
-  caliente. Revocación offline: token
-  `RW-REV1.<b64url(v=1;before=<unix>|id=<id>)>.<firma>` persistido en
-  `routerwr.revoked`/`routerwr.revoked-before`. `license_update_allowed()`
-  eliminada: `update_install()` ya no pide licencia.
-- `tools/license.py`: niveles nuevos, `normalize_features()` nuevo, subcomandos
-  `revoke`, `revoke-all`, `verify-revocation`, `selftest` ampliado.
-- `web/app.js`: System → License con Access/Effective Level/Trial Remaining y
-  Revocation Token (`revkey`, `#revoke-file`, `#license-revoke-btn` → `/api/exec`
-  `/system license revoke key=...`); System → Update con
-  "Updates: Free for everyone".
+  caliente. `license_update_allowed()` eliminada: `update_install()` ya no pide
+  licencia.
+- `tools/license.py`: niveles nuevos, `normalize_features()` nuevo, `selftest`
+  ampliado.
+- `web/app.js`: System → License con Access/Effective Level/Trial Remaining;
+  System → Update con "Updates: Free for everyone".
+
+> Nota (v0.17.0): las funciones de revocación que existieron entre v0.13 y
+> v0.16 se eliminaron por completo; los checks correspondientes ya no están en
+> la suite ni en las herramientas.
 
 **Comandos**
 
@@ -207,16 +309,11 @@ python3 scripts/qemu-demo.py            # 252 PASS
 
 **Resultado QEMU (`out/qemu-demo-run.log`)**
 
-- Licencia/trial/revocación en consola: `unlicensed router starts 24h trial`,
+- Licencia/trial en consola: `unlicensed router starts 24h trial`,
   `license valid` (pro con las 7 features, `access: licensed`,
   `effective-level: pro`), `update detail` con `updates: free`,
   `update installs without a license (free updates)`,
-  `update install with license`, `license revoked from signed manifest`,
-  `revoked license still gets free updates`,
-  `offline token revokes current license`, `offline-revoked license reported`,
-  `revoke-all token applies`, `revoke-all leaves no valid license`,
-  `license issued after cutoff survives revoke-all`,
-  `fresh license valid after revoke-all`.
+  `update install with license`.
 - Arranque con `rw.trial_start=1` (trial vencido): `expired trial boots locked`
   (`access: locked`, `effective-level: locked`, `features: -`),
   `locked router refuses bridge feature`, `locked router refuses vlan feature`,
@@ -228,21 +325,13 @@ python3 scripts/qemu-demo.py            # 252 PASS
 **Resultado host (`tests/test_host.py`, 174 PASS)**
 
 - Actualizaciones gratis: `update print detail` muestra `updates: free`;
-  `install` sin licencia deja `staged-update: yes`; con licencia revocada
-  también instala.
+  `install` sin licencia deja `staged-update: yes`.
 - Niveles: `free` importa y queda `features: -`, `bridge` y `vlan` rechazados
   (`bridge feature`/`vlan feature`); `basic` → `dhcp-server,dns-server,firewall,nat`
   y sigue sin bridge/vlan; `pro` → las 7.
 - Trial/bloqueo con `ROUTERWR_ROOT` nuevo: al arrancar `access: trial`,
   `effective-level: pro`, `trial-remaining:`; con `ROUTERWR_TRIAL_START=1`
   queda `access: locked`, `features: -`.
-- Revocación offline: token `RW-REV1.` verificado por `tools/license.py`;
-  token basura rechazado (`format`); revocar `RW-PRO-0002` → `status=revoked`,
-  `access=locked`, no reimportable; una licencia posterior importa válida;
-  `revoke-all` con `before` futuro revoca la actual y una licencia emitida
-  después del corte sobrevive.
-- Manifiesto firmado: `revoke-before 1` persiste `routerwr.revoked-before`.
-
 **QEMU en vivo (0.14.0, web por `/api/exec` y `/api/state`, 21 PASS)**
 
 - Build de test (`sh scripts/build.sh`); QEMU con `scripts/qemu-web-live.py`
@@ -252,11 +341,9 @@ python3 scripts/qemu-demo.py            # 252 PASS
   `01-free-este-equipo.lic`, `02-basic-este-equipo.lic`,
   `03-pro-este-equipo.lic`, `04-pro-caduca-en-2h.lic`,
   `05-rechazo-otro-equipo.lic`, `06-rechazo-ya-caducada.lic`,
-  `07-rechazo-hw-any.lic`, `08-revocacion-individual.rev` (id `RW-LAB-PRO-03`),
-  `09-revocacion-todas.rev` (`before` = instante de generación) y `LEEME.txt`.
-- Comprobaciones: `/app.js` servido contiene "Revocation Token",
-  "Apply Revocation", "Trial Remaining", "Effective Level", "Free for
-  everyone"; estado inicial `status: missing`, `access: trial`,
+  `07-rechazo-hw-any.lic` y `LEEME.txt`.
+- Comprobaciones: `/app.js` servido contiene "Trial Remaining", "Effective
+  Level" y "Free for everyone"; estado inicial `status: missing`, `access: trial`,
   `effectiveLevel: pro`, `trialRemaining > 80000`, 7 features; update
   `licenseOk: true`, `updatesFree: true`.
 - Rechazos por `/api/exec`: 05 → `hardware-mismatch`, 06 → `expired`,
@@ -265,10 +352,7 @@ python3 scripts/qemu-demo.py            # 252 PASS
   `features: []`; `features: -` en print; `/interface bridge add` rechazado con
   `bridge feature`. 02 → `features: [dhcp-server, dns-server, firewall, nat]`.
   03 → las 7 features.
-- `08-revocacion-individual.rev` vía `/system license revoke key=...` →
-  `status=revoked`, `access=locked`, `RW-LAB-PRO-03` y no reimportable.
-- 04 importa válida; `09-revocacion-todas.rev` → `status=revoked` para
-  `RW-LAB-EXP-04`; `print detail` de update sigue diciendo `updates: free`.
+- 04 importa válida; `print detail` de update sigue diciendo `updates: free`.
 - `remove` → vuelve a `status: missing`, `access: trial`.
 - Estado final del router en vivo: **sin licencia** (trial de 24 h activo),
   `software-id: 4722a11205d01502`, versión servida `0.14.0`; el QEMU en vivo
@@ -585,13 +669,9 @@ python3 scripts/qemu-net-demo.py  # 57 PASS, 0 FAIL (out/qemu-net-demo-v14.log)
 - `update_boot_apply()` reverifica el manifiesto firmado y el SHA-256 del
   binario staged al arrancar; editar el binario staged o el manifiesto en disco
   impide la aplicación (probado en host).
-- Revocación: líneas `revoke <license-id>` dentro del manifiesto firmado. Se
-  aplican al hacer `check-for-updates`/`install` a `routerwr.revoked` junto a la
-  licencia; la licencia pasa a `status: revoked`, sin nivel ni features, no se
-  puede reimportar y bloquea `install`. Otras licencias siguen siendo válidas.
-- `license_update_allowed()` reverifica la licencia desde disco en cada
-  llamada (firma, hardware, revocación, caducidad y feature), no confía en la
-  copia en memoria.
+- `license_update_allowed()` reverificaba la licencia desde disco en cada
+  llamada (firma, hardware, caducidad y feature), sin confiar en la copia en
+  memoria (retirada en v0.14.0: las actualizaciones son gratis).
 - Anti-rollback de reloj: `routerwr.seen` guarda el último instante visto; si
   el reloj retrocede más de 300 s se evalúa la caducidad con ese instante
   (`routerwr.seen` con fecha futura + licencia de 1 año → `expired`).
@@ -621,9 +701,7 @@ python3 tests/test_host.py     # 111 PASS
 
 - `tests/test_host.py` — 111 PASS: los 70 checks anteriores más manifiesto sin
   firmar rechazado, manifiesto firmado con clave que no es la de updates
-  rechazado, revocación aplicada desde manifiesto firmado (lista persistida,
-  `status: revoked`, sin features, no reimportable, bloquea `install`, otra
-  licencia sigue válida), reloj atrasado → `expired`, `id` generado, `hw` con
+  rechazado, reloj atrasado → `expired`, `id` generado, `hw` con
   guiones normalizado, y `update_boot_apply` que no aplica un binario staged
   manipulado ni un manifiesto manipulado y sí aplica el auténtico tras
   reinstalar.
@@ -676,11 +754,9 @@ python3 tests/test_host.py     # 111 PASS
 python3 scripts/qemu-demo.py   # registro: out/demo-v13-security.log
 ```
 
-- 6 checks nuevos respecto a v0.12 en la sección de actualizaciones: licencia
-  revocada válida antes, revocación desde manifiesto firmado, bloqueo de
-  `install`, otra licencia sigue válida, release sin firmar rechazado, release
-  firmado con otra clave rechazado; en `print detail`, `signature-url` y
-  `signed-manifest: yes`.
+- 4 checks nuevos respecto a v0.12 en la sección de actualizaciones: release
+  sin firmar rechazado, release firmado con otra clave rechazado, y en
+  `print detail`, `signature-url` y `signed-manifest: yes`.
 - Resto de la demo (consola/web, TAP real, multi-WAN con dos TAP, fallback
   socket): sin regresiones.
 
@@ -1725,6 +1801,683 @@ Qué demuestra cada bloque:
 - `export` genera líneas reimportables.
 - Cambiar la contraseña y volver a entrar funciona.
 - La configuración permanece en memoria y se puede listar tras el login.
+
+## Importación directa de licencia pegada en la terminal (2026-12-18)
+
+`src/cli.c` detecta una clave `RW1.<payload>.<firma>` pegada (con o sin comillas,
+espacios o saltos de línea) y la instala sin escribir ningún comando:
+
+- En `exec_line_internal()` (consola serie, `/api/exec` y terminal web): si la
+  línea normalizada es una clave, llama a `license_install()` y muestra
+  `imported license: id=... level=... features=...`; una clave mal formada o con
+  firma inválida responde `failure: ...`. Respeta el grupo `read`.
+- En `cli_term_feed()`: si en un prompt vacío llega un bloque de texto que es
+  una clave (pegado en la web), la muestra en verde y la importa al instante,
+  sin pulsar Enter. Las claves no se guardan en el historial (`Up`).
+- Banner de trial/bloqueo: "Paste your license key (RW1...) right here to
+  install it, or use WebFig." (sustituye la referencia a `/system license import`).
+- Web: System > License solo tiene **License File** (`Load from file...`) y
+  **Import**; no hay textarea para pegar la clave, se pega en Terminal o se
+  carga el archivo.
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build.sh
+python3 tests/test_host.py
+```
+
+**Resultado**
+
+- `sh scripts/build.sh`: 0 warnings/errors (host, MIPS, initramfs).
+- `tests/test_host.py`: **184 PASS**. Casos nuevos: `pasted license key imported
+  without command`, `pasted key persisted`, `pasted key with quotes and
+  whitespace imported`, `pasted tampered key rejected`, `pasted malformed key
+  rejected` (invocando `out/routerwr-host --exec "<clave>"` sin comando).
+- En vivo (`http://127.0.0.1:18080/#terminal`, QEMU Malta, `admin`): pegado el
+  bloque de 561 caracteres `RW1...` con `vtSend` sin Enter -> aparece
+  `imported license: id=RW-LAB-PASTE level=pro
+  features=dhcp-server,dns-server,firewall,nat,bridge,vlan,multiwan`;
+  `/system license print` -> `status: valid`, `access: licensed`; después
+  `/system license remove` -> `status: missing` (el lab queda en trial).
+  Captura de trabajo (no versionada): `rw3-terminal-paste.png`.
+
+## v0.18.0: rendimiento web y Tools nuevos (2026-12-18)
+
+**Qué se probó**
+
+- Servidor web con hilo por conexión (máx. 16, aceptación inline si está
+  lleno), HTTP/1.1 keep-alive (`Keep-Alive: timeout=20, max=1000`,
+  `Connection: close` si el cliente lo pide), `SO_RCVTIMEO`/`SO_SNDTIMEO` de
+  20 s.
+- Captura de stdout de `/api/exec` y del terminal serializada con
+  `cli_io_lock()` (recursivo por hilo, envuelve `cli_lock`).
+- `GET /api/state?light=1`: solo `ok`, `identity`, `uptime` e `interfaces`
+  (`name`, `present`, `up`, `rxBytes`, `txBytes`); los contadores se leen con
+  `net_if_counters()` (un ioctl + dos lecturas sysfs por interfaz).
+- `POST /api/exec` con `state=1`: devuelve `"state":{...}` completo en la
+  misma respuesta (una petición por acción en la UI).
+- Frontend (`web/app.js`): `exec()` y los formularios aplican `res.state` sin
+  segundo viaje; `pollTraffic()` cada 1 s con `/api/state?light=1` (fusiona
+  contadores sin re-render); `applyState()` centraliza identidad, tasas y
+  render.
+- Terminal: mutex por sesión (`term_mu` + `gen`) en vez de retener
+  `g_session_lock`; orden de bloqueo `g_session_lock` → `term_mu` →
+  `cli_io_lock` (nunca al revés); sesiones nuevas/borradas incrementan `gen`
+  y destruyen su terminal bajo `term_mu`.
+- `/tool traceroute`, `/tool dns-lookup` y `/tool wol`: `cmd_tool_action()`
+  (`src/commands.c`), `net_traceroute()`/`net_wol()`/`resolve_v4()`
+  (`src/net.c`), `services_dns_lookup()` (`src/services.c`), sin entrar en
+  `g_menus` (se despachan directamente desde `M_TOOL`, `[1/2]` como `ping`);
+  corren sin `config_lock` (solo lo toman para resolver la interfaz de `wol`).
+  `dns-lookup` acepta `server=IP` o `server=IP:puerto`.
+- Web: Tools → Traceroute, DNS Lookup, Wake-on-LAN (`renderTraceroute`,
+  `renderDnsLookup`, `renderWol`, `toolResults`/`toolForm`, acciones
+  `traceroute-run`, `dns-lookup-run`, `wol-run`), badges `FINISHED`/`SENT`,
+  salida en `<pre class="ping-output">`; entradas en `MENU`, `ALIASES`,
+  `routeInfo`/`currentMenuRoute`, `SEARCH_INDEX`, `render()`.
+- `send_json_error()` ahora emite JSON válido (faltaba la `{` inicial).
+- `Content-Security-Policy` añade `font-src 'self' data:` para que la fuente
+  Inter incrustada cargue sin errores de consola.
+- `app.css`/`app.js` con `ETag` por versión y respuesta `304 Not Modified`
+  ante `If-None-Match`.
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build.sh
+python3 tests/test_host.py
+python3 scripts/qemu-demo.py
+node --check web/app.js
+```
+
+**Resultado**
+
+- `sh scripts/build.sh`: 0 errores/avisos nuevos (solo el aviso conocido de
+  `getaddrinfo` en el enlace estático MIPS).
+- `tests/test_host.py`: **208 PASS** (184 → 208). Casos nuevos con servidor
+  DNS UDP local del propio test: `tool dns-lookup A record`, `AAAA record`,
+  `MX record`, `TXT record`, `NXDOMAIN reported`, `rejects unknown type`,
+  `reports unreachable server`; `tool traceroute reaches loopback`,
+  `rejects bad host`; `tool wol rejects bad mac`, `sends magic packet`
+  (`-` -> `wake-on-lan: magic packet sent to aa:bb:cc:dd:ee:ff`),
+  `rejects unknown interface`.
+- `scripts/qemu-demo.py`: **261 PASS / 0 FAIL** (`out/qemu-demo-run.log`).
+  Casos web nuevos: `web keep-alive reuses one connection`,
+  `web exec returns fresh state in one round-trip`,
+  `web asset ETag revalidation`, `web /tool traceroute`, `web /tool wol`,
+  `web concurrent client served during slow tool` (ping de 900 ms en un
+  cliente mientras otro obtiene `/api/state?light=1` en <500 ms).
+- Sonda en vivo contra el lab (`bench2.py`, QEMU Malta, `admin`):
+  - keep-alive: cabecera `keep-alive`, socket reutilizado;
+  - `/api/state?light=1`: **419 B** y media **4,7 ms** (mín 3,4 / máx 17,2)
+    frente a **5699 B** y ~10-30 ms de `/api/state` completo;
+  - `exec` + `state=1`: **~11 ms**, `state` presente en la respuesta;
+  - 30 sondeos light por una conexión keep-alive: **125 ms** (12,2 KB);
+  - mientras corre un `traceroute` de **1176 ms**, los sondeos light tardan
+    **6,2 / 3,9 / 3,9 ms** (antes quedaban bloqueados tras el comando);
+  - `app.js`: 103769 B, `ETag="rw-0.18.0-js"`, revalidación → **HTTP 304**,
+    0 bytes;
+  - `/tool traceroute address=10.0.2.2 hop-limit=3 count=1 timeout=500`:
+    `ok=true`, salida con `# ADDRESS LOSS SENT AVG STATUS`;
+  - `/tool dns-lookup name=example.com type=A server=10.0.2.3`: `ok=true`,
+    `example.com A 172.66.147.243 135s ...`;
+  - `/tool wol mac=aa:bb:cc:dd:ee:ff interface=ether1 address=192.168.88.255`:
+    `ok=true`, `wake-on-lan: magic packet sent ... interface: eth0`;
+  - usuario `group=read` en `/api/exec` → HTTP 403
+    `read-only user cannot execute commands`.
+- Navegador (Chrome headless 1440×900 contra el lab):
+  - menú Tools: `ping=Ping, traceroute=Traceroute, dns-lookup=DNS Lookup,
+    wol=Wake-on-LAN`;
+  - Traceroute a `10.0.2.2`, hops 3, 1 sonda: salida y badge `FINISHED`;
+  - DNS Lookup `example.com` A con `server=10.0.2.3`: 82 ms, tabla
+    `NAME TYPE DATA TTL`;
+  - Wake-on-LAN `aa:bb:cc:dd:ee:ff` por `ether1`: 62 ms, badge `SENT`;
+  - `exec()` de la UI (alta+baja de entrada en address-list ×5):
+    74-172 ms por acción completa con estado y re-render (una sola petición
+    por acción); petición `pollTraffic` medida desde la página: **419 B**;
+  - **0 errores de consola** (antes la CSP bloqueaba la fuente `data:`).
+  Capturas de trabajo (no versionadas): `rw-tools-traceroute.png`,
+  `rw-tools-dns.png`, `rw-tools-wol.png`.
+- `node --check web/app.js`: OK.
+
+## v0.19.0: logging configurable, backup/restore real y scheduler (2026-12-18)
+
+**Qué se probó**
+
+- `/system logging action add/set/remove/enable/disable/print`:
+  `target=memory|disk|remote`, `remote-address=IP[:puerto]` (IP validada),
+  `syslog-facility=kern|user|daemon|local0..local7`, `comment`, `disabled`;
+  una acción usada por una regla no se puede borrar; renombrar actualiza las
+  reglas. `/system logging add/set/remove/enable/disable/print`:
+  `topics=...` (lista separada por comas: `all`, `info`, `warning`, `error` o
+  nombre de topic), `action=`, `prefix=`, `comment`, `disabled`;
+  `print detail`/`print where`, `export`/`import`.
+- Logger (`src/util.c`): con reglas configuradas solo escribe a las acciones
+  que casan (`log_topics_match`), con `nlog_rules==0` mantiene memoria+disco;
+  `config_log_defaults()` crea `memory`, `disk` y `remote` (desactivada, 514,
+  local0); `config_log_sync()` aplica la configuración tras cada cambio y al
+  cargar; syslog remoto real por UDP (datagrama RFC 3164 `<PRI>Mmm dd hh:mm:ss
+  host tag: mensaje`, facility local0 → PRI 134 para info); rotación del
+  fichero a `.old` al superar 256 KiB.
+- `/system backup save name=...`: exporta la configuración a
+  `<dir config>/routerwr-<name>.conf` con `fflush` + `fsync`, imprime
+  `backup saved to <ruta>` y registra `backup saved backup <name>`;
+  `name` por defecto `backup`; nombre validado (`bad backup name`).
+  `load name=...`: restaura la configuración, la guarda, reconcilia
+  direcciones/bridge ports/bridges/VLANs y reaplica firewall, interfaces,
+  rutas, `/etc/resolv.conf` y licencia (solo como PID 1); errores
+  `no such backup: <name>`, `backup name is required`, `bad backup name`.
+  `remove <índice>|name=<name>` y `print` (NAME/SIZE/CREATION-TIME).
+- `/system scheduler add/set/remove/enable/disable/print`: `interval` con
+  `rw_parse_duration()` compuesta (`s/m/h/d/w`, p. ej. `1m30s`, `1d2h`),
+  `on-event` obligatorio, `comment`, `disabled`; `scheduler_thread()`
+  (`src/services.c`) cada 1 s copia las tareas vencidas bajo `config_lock`,
+  actualiza `runs`/`last_run`/`next_run`, guarda y ejecuta
+  `cli_exec_line_quiet()` fuera del lock; log `scheduler running <name>:
+  <on-event>` en el topic `scheduler`.
+- `src/web.c`: `/api/state` añade `logging` (`rules`, `actions`,
+  `fileSize`, `fileMax`), `scheduler` (`name`, `interval`, `intervalText`,
+  `onEvent`, `lastRun`, `nextRun`, `nextIn`, `runs`, `comment`, `disabled`) y
+  `backups` (`name`, `size`, `created`); las acciones no `remote` envían
+  `remoteAddress`/`facility` vacíos.
+- `web/app.js`: System → Logging (pestañas Rules y Actions, formularios
+  `log-rule`/`log-action`, enable/disable/remove, tamaño del log en la barra
+  de estado), System → Scheduler (tabla con Interval/Next Run/Last Run/Runs/
+  On Event y formulario `scheduler`) y System → Backup (tabla con Size/
+  Creation Time, botón `Restore` por fila y formulario `backup`); entradas en
+  `MENU`, `ALIASES` (`System:Logging`, `System:Logging.Actions`,
+  `System:Scheduler`, `System:Backup`), `SEARCH_INDEX` y `renderSystem`.
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build.sh
+python3 tests/test_host.py
+python3 tools/license.py selftest
+python3 scripts/qemu-demo.py
+node --check web/app.js
+```
+
+**Resultado**
+
+- `sh scripts/build.sh`: 0 errores/avisos nuevos (solo el aviso conocido de
+  `getaddrinfo` en el enlace estático MIPS).
+- `tests/test_host.py`: **297 PASS** (208 → 297). Casos nuevos: reglas y
+  acciones por defecto, alta de acción remota, rechazo de `target`/puerto
+  inválidos y de acción remota habilitada sin dirección, regla con
+  `topics=dhcp,error`, rechazo de acción inexistente, acción en uso no se
+  borra, `disable` + `print detail`, `export` con logging, persistencia entre
+  procesos, **entrega UDP real de syslog a un socket local** (`<134>... backup:
+  SYS:saved backup syslogtest`), limpieza de la config temporal, backup
+  `save`/`print`/`load`/`remove` (identidad y logging revertidos, `no such
+  backup`, `bad backup name`), scheduler (alta, `print detail`, `bad
+  interval`, `on-event` requerido, `disabled` inválido, `export`, disable/
+  enable, `set` de intervalo, remove).
+- `tools/license.py selftest`: `selftest ok`.
+- `scripts/qemu-demo.py`: **266 PASS / 0 FAIL** (`out/qemu-demo-run.log`).
+  Casos web nuevos: `/api/state` incluye `logging`, `scheduler` y `backups`;
+  `web logging rules and actions` (acción remota y regla visibles en el
+  estado con `fileMax=262144`), `web logging rejects unknown action`,
+  `web backup save/restore/remove` (identidad restaurada), `web scheduler runs
+  task in background` (tarea `1s` que ejecuta `/system backup save name=auto1`
+  y aparece en el log) y limpieza posterior.
+- Sonda en vivo contra el lab 0.19.0 (`probe_v19.py`, `probe_v19b.py`,
+  QEMU Malta, `admin`): versión `0.19.0`, estado con `logging`/`scheduler`/
+  `backups`; alta de acción `probe` (`127.0.0.1:5514`, `local4`, desactivada)
+  y regla `dhcp,error` → `probe` con prefijo `PRB:` visibles en el estado y
+  borrables; `backup save name=live1` (`backup saved to etc/routerwr-live1.conf`,
+  `size=2028`) → `identity set ProbeAfter` → `backup load name=live1` →
+  identidad `ProbeBefore`; scheduler `interval=1s` con
+  `on-event="/system backup save name=auto1"`: `runs=4`, backup `auto1` creado
+  y log `scheduler running live1s`; todo limpiado después.
+- Navegador (Chrome headless 1440×900 contra el lab, `snap_v19.py`):
+  - System: `Backup`, `Logging`, `Scheduler` en el submenú;
+  - Logging → Rules: alta de regla `dhcp,error`/`disk`/`UIRULE:`/`from ui`
+    desde New, selección + Disable (fila `disabled`) y Remove;
+    Actions: alta de acción `uisys` remota (`127.0.0.1:5514`, `local2`) y
+    Remove; en el estado las acciones `memory`/`disk` ya no muestran facility;
+  - Scheduler: alta de `uisched` (`2s`, `/system backup save name=uiauto`,
+    `from ui`); en segundo plano se crea el backup `uiauto`;
+  - Backup: New → `uiback`; botón `Restore` de la fila `uiback2` tras cambiar
+    la identidad → la cabecera y `/api/state` pasan a `UIBefore`
+    (log `backup restored backup uiback2`);
+  - **0 errores de consola**.
+  Capturas de trabajo (no versionadas): `rw-v19-logging.png`,
+  `rw-v19-logging-after.png`, `rw-v19-logrule-form.png`,
+  `rw-v19-logactions.png`, `rw-v19-logactions-after.png`,
+  `rw-v19-scheduler.png`, `rw-v19-scheduler-running.png`,
+  `rw-v19-backup.png`, `rw-v19-backup-after.png`,
+  `rw-v19-backup-restored.png`.
+- `node --check web/app.js`: OK.
+
+## v0.20.0: agente SNMP v2c y Netwatch (2026-12-18)
+
+**Qué se probó**
+
+- `/snmp print` y `/snmp set enabled=yes|no port=<1-65535>
+  community=<texto> contact=<texto> location=<texto>` (transaccional: si un
+  campo falla no cambia nada); desactivado por defecto, puerto 161, comunidad
+  `public`; `print detail`, `export` (solo si difiere de los valores por
+  defecto) y persistencia entre procesos.
+- Agente SNMPv2c de solo lectura (`src/snmp.c`): BER propio, hilo UDP
+  `snmp_thread()` que escucha en `INADDR_ANY:<puerto>` cuando está activo
+  (reacciona en caliente a cambios de puerto o `enabled`), GET/GETNEXT/
+  GETBULK; SET → `notWritable` (17); OID desconocido → `noSuchObject` (0x80);
+  fin de MIB → `endOfMibView` (0x82); comunidad incorrecta, versión distinta
+  de v2c o paquete malformado se ignoran sin respuesta. MIB-II: grupo
+  `system` (7 objetos, incluido `sysServices`) y `ifTable` (columnas 1,2,3,
+  4,5,6,7,8,10,16 por interfaz), orden lexicográfico real.
+- Netwatch (`/tool netwatch add/set/remove/enable/disable/print [detail]`):
+  `host=`, `interval=` (`rw_parse_duration`, 1s..1d; errores `bad interval` /
+  `interval is out of range (1s..1d)`), `up-script=`, `down-script=`,
+  `comment=`, `disabled`; `print` muestra STATE/SINCE/INTERVAL/LAST-CHECK/
+  CHECKS/UP/DOWN, `status=up|down|unknown`, `checks`, `up`, `down`, `since`,
+  `last-check`; `print where host=...`; `export`/`import`; como mucho 16
+  entradas (`RW_MAX_NETWATCH`). El hilo `netwatch_thread()` revisa cada 1 s
+  las entradas vencidas, hace ping ICMP real fuera de `config_lock`
+  (`net_probe_host()`), actualiza contadores, registra `netwatch <host>
+  up|down` y ejecuta `up-script`/`down-script` con `cli_exec_line_quiet()`.
+- `/api/state` añade `snmp` (`enabled`, `port`, `community`, `contact`,
+  `location`) y `netwatch[]` (`i`, `host`, `interval`, `intervalText`,
+  `status`, `since`, `lastCheck`, `checks`, `up`, `down`, `upScript`,
+  `downScript`, `comment`, `disabled`).
+- `web/app.js`: System → SNMP (formulario `snmp-set`) y Tools → Netwatch
+  (tabla con State/Since/Interval/Last Check/Checks/Up/Down y scripts,
+  formulario `netwatch-add`, enable/disable/remove). Mientras la página
+  Netwatch está abierta, el sondeo periódico repinta la tabla si cambia
+  alguna fila, conservando la selección.
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build.sh
+python3 tests/test_host.py
+python3 tools/license.py selftest
+python3 tests/snmp_selftest.py    # tras borrar out/snmp-harness
+python3 scripts/qemu-demo.py
+node --check web/app.js
+```
+
+**Resultado**
+
+- `sh scripts/build.sh`: 0 errores/avisos nuevos (solo el aviso conocido de
+  `getaddrinfo` en el enlace estático MIPS).
+- `tests/test_host.py`: **351 PASS** (297 → 351). Casos nuevos: SNMP valores
+  por defecto, `set`/validaciones/export/persistencia; netwatch alta,
+  `print detail`, rechazos de host/intervalo, `set`, export, disable/enable,
+  remove y reemplazo por mismo host.
+- `tests/snmp_selftest.py` (`tests/snmp_harness.c` con dos interfaces
+  simuladas `ether0`/`ether1`): **15 checks, 0 failed** (GET sysDescr y
+  multi-varbind, comunidad mala ignorada, SNMPv1 ignorado, GETNEXT,
+  `endOfMibView`, SET `notWritable`, OID malformado ignorado, GETBULK,
+  `noSuchObject`, `ifNumber` → `ifIndex.1`, caminata de `ifDescr`,
+  `ifPhysAddress`/`ifInOctets`/`ifOutOctets`/`ifAdminStatus`/
+  `ifOperStatus`, caminata completa de 7 + 2×10 objetos).
+- `tools/license.py selftest`: `selftest ok`.
+- `scripts/qemu-demo.py`: **286 PASS / 0 FAIL** (`out/qemu-demo-run.log`).
+  Casos nuevos: SNMP real por UDP contra el QEMU (`hostfwd=udp` puerto 161):
+  GET de identidad/contacto/ubicación/uptime, GETNEXT, caminata de
+  `ifDescr`/`ifPhysAddress`/`ifInOctets`/`ifOutOctets`, GETBULK del grupo
+  `system`, SET rechazado, comunidad incorrecta ignorada y el agente deja de
+  responder al desactivarlo. Netwatch: `10.0.2.2` queda `up` y `192.0.2.99`
+  `down` con scripts `nwserial`/`nwdown` ejecutados y logs
+  `netwatch ... up/down`; versión web: alta desde `/api/exec`, sonda en vivo
+  con `up-script` creando el backup `nwup`, limpieza posterior. Se restaura la
+  regla `drop icmp` que esperan las pruebas de firewall web.
+- Navegador (Chrome headless 1440×900 contra el lab 0.20.0, `snap_v20.py`):
+  - System muestra `SNMP` y Tools muestra `Netwatch`;
+  - SNMP: valores iniciales (desactivado, 161, `public`, contacto y
+    ubicación vacíos); tras Apply con Enabled/1161/`uimon`/`ops@example.com`/
+    `Rack 42` el estado los refleja y el formulario recuerda `Agent: SNMPv2c
+    read-only · UDP 1161`;
+  - Netwatch: alta de `10.0.2.2` (`1s`, up-script `/system backup save
+    name=uiup`, comentario `from ui`); la fila pasa de `unknown` a `up` (U,
+    4 checks, 4 up) **sin recargar la página**; selección + Disable (fila
+    `disabled`) y Remove; limpieza: SNMP vuelve a valores por defecto,
+    netwatch vacío y backup `uiup` borrado;
+  - **0 errores de consola**.
+  Capturas de trabajo (no versionadas): `rw-v20-snmp.png`,
+  `rw-v20-snmp-after.png`, `rw-v20-netwatch.png`,
+  `rw-v20-netwatch-live.png`.
+- `node --check web/app.js`: OK.
+
+## v0.21.0: multiplataforma / multiarquitectura y modo servicio (2026-12-20)
+
+**Qué se probó**
+
+- `scripts/build-arch.sh`: compila el mismo código para todas las toolchains
+  presentes en `out/`: `routerwr-x86_64` (host `cc`), `routerwr-mips`
+  (`/opt/toolchain/.../mips-buildroot-linux-gnu-gcc`), `routerwr-arm64`
+  (`aarch64-linux-gnu-gcc`), `routerwr-armhf` (`arm-linux-gnueabihf-gcc`),
+  `routerwr-i686` (`i686-linux-gnu-gcc`), `routerwr-riscv64`
+  (`riscv64-linux-gnu-gcc`) y `routerwr-powerpc` (`powerpc-linux-gnu-gcc`),
+  todos estáticos (`-static -pthread`). Omite con `[skip]` las toolchains que
+  falten; `RW_RELEASE=1` quita símbolos y comprueba que no haya material de la
+  clave de test.
+- `--service` (`src/main.c`, `src/util.c`, `src/config.c`, `src/license.c`,
+  `src/commands.c`): arranque completo (firewall, interfaces, rutas, licencia,
+  servicios y web) fuera de PID 1 cuando `rw_service_mode` está activo; acceso a
+  hardware permitido para root; bucle de daemon sin consola. `--web-port` y
+  `--web-bind` (`web_set_port`/`web_set_bind` en `src/web.c`) cambian el socket
+  de la web (80 y todas las direcciones por defecto); `--web-port 0` se rechaza
+  antes de arrancar.
+- `scripts/install.sh`: detecta la arquitectura con `uname -m`, copia el binario
+  correspondiente a `/usr/sbin/routerwr`, instala `scripts/routerwr.service`
+  (sustituyendo `ExecStart` con `--service` y los flags de puerto/bind) o un
+  servicio OpenRC, con `--uninstall`, `--from`, `--bindir`, `--no-start`.
+- `src/update.c` (`update_asset_name`): selecciona `routerwr-arm64`,
+  `routerwr-armhf`, `routerwr-i686`, `routerwr-riscv64` o `routerwr-powerpc`
+  según `uname -m`, además de `routerwr-mips` y `routerwr-x86_64`.
+- CI (`.github/workflows/build.yml`): instala las toolchains cruzadas, ejecuta
+  `scripts/build-arch.sh` con `RW_RELEASE=1`, publica todos los binarios en
+  `dist/` con `SHA256SUMS`, corre `tests/arch_selftest.py` y comprueba que
+  ningún binario contiene la clave de test.
+- `scripts/release_notes.py`: lista las siete arquitecturas.
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build-arch.sh
+python3 tests/arch_selftest.py
+sh scripts/build.sh
+python3 tests/test_host.py
+python3 tools/license.py selftest
+python3 scripts/qemu-demo.py
+```
+
+**Resultado**
+
+- `sh scripts/build-arch.sh` (`RW_NO_INITRAMFS=1`): **7 binarios**, 0 errores y
+  0 avisos nuevos (solo el `getaddrinfo` conocido del enlace estático).
+- `tests/arch_selftest.py` (qemu-user, sin QEMU de sistema): **48 checks,
+  0 failed** para x86_64, arm64, armhf, i686, riscv64 y powerpc: `--version`,
+  `architecture-name` correcto (`aarch64`, `armv7l`, `i686`, `riscv64`, `ppc`,
+  `x86_64`), `board-name`, guardado/export de configuración, código de salida
+  de error, rechazo de `--web-port 0`, `--help` con `--service` y elección del
+  asset correcto en `check-for-updates` + `print detail` contra un release JSON
+  falso. `out/routerwr-mips` arranca con `qemu-mips` (`RouterWR 0.21.0`).
+- Modo servicio (`unshare -n -u`, host x86_64): `--service --web-port 18099
+  --web-bind 127.0.0.1` responde `200` en `/login` en menos de 0,25 s, no ocupa
+  el 18080, el log registra `RouterWR 0.21.0 running as service on generic
+  (x86_64)` y `management UI listening on TCP 18099`, y el proceso termina
+  limpio con `kill`; `--help` documenta `--service`, `--web-port` y
+  `--web-bind`.
+- `scripts/install.sh`: `sh -n` OK; en un montaje temporal de `/etc/systemd`
+  instala `/tmp/instbin/routerwr` desde `out/`, detecta la unidad, `--uninstall`
+  la retira; nunca toca `/usr/sbin/routerwr` real de la máquina de pruebas.
+- `tests/test_host.py`: **351 PASS**; `tools/license.py selftest`: `selftest ok`.
+- `tests/snmp_selftest.py`: **15 checks, 0 failed**.
+- `scripts/qemu-demo.py` con el binario 0.21.0 (`sh scripts/build.sh` +
+  `python3 scripts/qemu-demo.py`): **286 PASS / 0 FAIL** (`out/qemu-demo-run.log`),
+  sin dejar QEMU ni TAP abiertos.
+- `node --check web/app.js`: OK.
+
+## v0.22.0: registros DNS estáticos A/AAAA/CNAME/NS/MX/TXT (2026-12-21)
+
+**Qué se probó**
+
+- `scripts/build.sh` (host con `-DRW_LICENSE_TEST_KEY`) compila sin avisos
+  nuevos; `web/app.js` regenerado a `src/web_assets.c` con `scripts/mkweb.py`.
+- `src/services.c`: `dns_static_answer()` responde A, AAAA, CNAME, NS, MX y
+  TXT con `dns_put_rr()` y `dns_encode_name()`; CNAME contesta a cualquier
+  tipo de consulta del nombre, ANY (255) devuelve todos los registros, un
+  nombre existente sin el tipo pedido devuelve NOERROR con 0 respuestas
+  (NODATA) y los wildcards `*.` aplican a todos los tipos.
+- `src/commands.c`: `dns_record_type()` normaliza el tipo (minúsculas
+  aceptadas), `dns_record_value_ok()` valida el valor por tipo (A IPv4, AAAA
+  IPv6, CNAME/NS nombre de host, MX `"<pref> <host>"` 0..65535, TXT hasta 127
+  caracteres); `add`/`set` fallan con mensajes explícitos, `set` valida tipo y
+  dirección antes de escribir (no deja el registro a medias) y los duplicados
+  se detectan por nombre+tipo+valor; `print`/`print detail` muestran el tipo
+  real y el comentario; `export` escribe `type=` para todo lo que no sea A.
+- `src/web.c` + `web/app.js`: `dnsStatic` en `/api/state` incluye `type`, la
+  tabla muestra el tipo y el formulario "New Static DNS Entry" tiene selector
+  Type (A/AAAA/CNAME/NS/MX/TXT).
+- `tests/dns_selftest.py` (nuevo): reejecuta el test entero dentro de
+  `unshare -n` (solo `lo` levantado, sin tocar el puerto 53 del host),
+  configura con `--exec`, arranca el binario real con `--service` y consulta
+  el servidor DNS integrado por UDP 53 con un cliente DNS propio en Python.
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build.sh
+python3 tests/dns_selftest.py
+python3 tests/test_host.py
+python3 tests/arch_selftest.py
+python3 scripts/qemu-demo.py
+```
+
+**Resultado**
+
+- `tests/dns_selftest.py`: **29 checks, 0 failed**:
+  - rechazo de A con IPv4 inválida, AAAA con IPv4, CNAME con nombre inválido,
+    MX sin preferencia y con preferencia > 65535, tipo SRV no soportado, TXT
+    sin valor y `set` a AAAA con IPv4 (el registro A original queda intacto);
+  - duplicado por nombre+tipo+valor rechazado;
+  - `print` con los seis tipos, `print detail` con `type=`, `address=`, `ttl`
+    y `comment`; `/export` conserva las líneas de todos los tipos (incluidos
+    valores con espacios como `"10 router.lan"` y `"v=spf1 -all"`, y comillas
+    escapadas en un TXT `v=spf1 include:"mail.lan" -all`); reimportar el
+    export en una raíz nueva mantiene MX, TXT y el TXT con comillas;
+  - TXT con comillas se responde tal cual por UDP 53;
+  - respuestas reales por UDP 53: A `192.168.88.1` ttl 60, AAAA
+    `2001:db8::1`, ANY con A+AAAA (2 respuestas), NODATA para AAAA de un
+    nombre TXT, CNAME `alias.lan -> router.lan.` (también en consulta A),
+    tipo en minúsculas aceptado, MX `10 router.lan.`, TXT `v=spf1 -all`, NS
+    `ns1.lan.`, wildcard `host.wild.lan -> 10.0.0.7` con el nombre de la
+    consulta como owner, eco del id de consulta y nombre desconocido →
+    SERVFAIL (rcode 2) sin upstream.
+- `tests/test_host.py`: **351 PASS**; `tools/license.py selftest`: `selftest ok`.
+- `tests/arch_selftest.py`: **48 checks, 0 failed** (7 binarios con la
+  versión 0.22.0).
+- `tests/snmp_selftest.py`: **15 checks, 0 failed**.
+- `scripts/qemu-demo.py`: **288 PASS / 0 FAIL** (`out/qemu-demo-run.log`),
+  con las dos comprobaciones nuevas (tipos mixtos en consola y alta/baja de
+  AAAA por la API web).
+- `node --check web/app.js`: OK.
+
+## v0.23.0: IPv6 dual-stack real (2026-12-21)
+
+**Qué se probó**
+
+- `src/net.c`/`src/net.h`: direcciones IPv6 reales por netlink `AF_INET6`
+  (`net_ip6_add`/`net_ip6_del`), rutas IPv6 (`net_route6_add`/`net_route6_del`
+  con `route6_talk`), volcado de la tabla IPv6 del kernel (`net_route6_list`),
+  lista de direcciones vivas (`net_ipv6_addr_list`), caché NDP de solo lectura
+  (`net_ndp_list` vía `RTM_GETNEIGH`) y sysctls de forwarding/accept-ra
+  (`net_ipv6_forward_set`); `nl_addattr` marcado `noinline` para evitar
+  `-Wstringop-overflow` en `route6_talk`.
+- `src/config.c`: `config_apply_ipv6()` es **sin estado**: lee las tablas
+  vivas del kernel, añade las direcciones y rutas estáticas configuradas,
+  elimina las direcciones globales y rutas estáticas (`RTPROT_STATIC`) que ya
+  no se quieren (quitadas, deshabilitadas o con interfaz caída) y marca
+  `active` en cada ruta; activa el forwarding IPv6 solo si hay direcciones
+  aplicadas y la licencia no está bloqueada. `config_apply_ipv6_firewall()`
+  vacía `filter` de `ip6tables` (políticas ACCEPT) y añade cada regla
+  habilitada con `-t filter -A CHAIN -s -d -p --dport -m state --state -i -o -j`;
+  usa `rw_run_path(path, "ip6tables", ...)` sobre el binario multi-call; sin
+  backend legacy registra un aviso una vez y deja las reglas guardadas.
+  `reset_keep_physical()` limpia IPv6 y `config_export()` escribe
+  `/ipv6 address`, `/ipv6 route` y `/ipv6 firewall filter`. `license_enforce()`
+  apaga el forwarding IPv6 y reaplica firewall/IPv6 al bloquear.
+- `src/commands.c` + `src/cli.c`: `/ipv6 address`, `/ipv6 route`,
+  `/ipv6 neighbor` y `/ipv6 firewall filter` completos (`add/set/remove/
+  enable/disable/print/print detail/print where/export/import`, `move` en
+  firewall), validación (IPv6 CIDR, gateway IPv6, prefijo 0..128, cadena de
+  firewall, acción, protocolo tcp/udp/icmpv6/any, `dst-port` solo tcp/udp,
+  `connection-state`, interfaz existente), duplicados, `set` atómico con
+  rollback y aplicación al kernel fuera del replay.
+- `src/web.c` + `web/app.js`: `/api/state` añade `ipv6Filters`,
+  `ipv6Neighbors` y `active` en `ipv6Routes`; menú IP → IPv6 Addresses,
+  Routes, Neighbors (solo lectura) y Firewall con formularios, acciones
+  enable/disable/remove/move y `SEARCH_INDEX`; `web_assets.c` regenerado.
+- `tests/ipv6_selftest.py` (nuevo): se reejecuta dentro de `unshare -n` con
+  `lo` y una interfaz `dummy0` (mapeada a `ether1`) levantadas, configura por
+  `--exec`, comprueba el kernel con `ip -6`, lee NDP real y arranca el servicio
+  con `--service` para validar la API web.
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build.sh
+python3 tests/ipv6_selftest.py
+python3 tests/test_host.py
+python3 tests/dns_selftest.py
+python3 tests/snmp_selftest.py
+python3 tests/arch_selftest.py
+python3 scripts/qemu-demo.py
+```
+
+**Resultado**
+
+- `tests/ipv6_selftest.py`: **68 checks, 0 failed, 1 skipped**:
+  - rechazos: IPv6 inválida/IPv4/`/129`/interfaz inexistente/sin dirección,
+    ruta con dst/gateway inválidos, sin gateway ni interfaz, distancia fuera
+    de rango, cadena/acción/protocolo/connection-state/interfaz de firewall
+    inválidos, `dst-port` con `icmpv6`, protocolo `icmp` rechazado en IPv6;
+  - direcciones IPv6 reales en el kernel (`2001:db8::1/64`,
+    `2001:db8:2::1/64`) verificadas con `ip -6 addr show dev dummy0`,
+    duplicado rechazado;
+  - rutas IPv6 reales (`2001:db8:10::/64 via 2001:db8::2`, `::/0`, ruta por
+    interfaz) verificadas con `ip -6 route show`; duplicado rechazado;
+  - `print`, `print detail`, `print where`; `disable`/`enable` de dirección y
+    ruta retiran/restauran en el kernel; `set` inválido no deja cambios y
+    `set` válido actualiza;
+  - firewall IPv6: alta de 3 reglas, `print`, `print detail`, `print where`,
+    `set`, `enable`, `disable`, `move`, `remove`;
+  - `export` escribe direcciones, rutas y firewall IPv6; reimportar en una
+    raíz nueva restaura direcciones, rutas y reglas con sus comentarios;
+  - `ip -6 neigh replace` → `/ipv6 neighbor print` muestra dirección, MAC,
+    estado y `dummy0`; `set` sobre vecinos se rechaza (solo lectura);
+  - `--service` arranca en el namespace aislado, login web OK,
+    `/api/state` trae `ipv6Addrs`, `ipv6Routes` (con `active: true`),
+    `ipv6Filters` e `ipv6Neighbors`; forwarding IPv6 en `1`; por
+    `/api/exec` se añade y quita una dirección y una ruta IPv6 reflejadas en
+    el kernel; al quitar todas las direcciones el forwarding vuelve a `0`;
+  - `ip6tables`: **skip** en el host WSL por no haber backend legacy funcional
+    (el test lo detecta y omite la comprobación de reglas aplicadas; el
+    binario registra el aviso y conserva las reglas guardadas).
+- `tests/test_host.py`: **351 PASS**; `tools/license.py selftest`: `selftest ok`.
+- `tests/dns_selftest.py`: **29 checks, 0 failed**.
+- `tests/snmp_selftest.py`: **15 checks, 0 failed**.
+- `tests/arch_selftest.py`: **48 checks, 0 failed** (7 binarios con la
+  versión 0.23.0).
+- `scripts/qemu-demo.py`: **291 PASS / 0 FAIL** (`out/qemu-demo-run.log`),
+  con las tres comprobaciones web nuevas (alta IPv6 por la API, export IPv6 y
+  baja IPv6).
+- `node --check web/app.js`: OK.
+
+## v0.24.0: IPv6 fase 2 — ND/RA, DHCPv6 cliente, NAT66, check-gateway y ping IPv6 (2026-12-21)
+
+**Qué se probó**
+
+- `src/net.c`: `net_ping6()` (ICMPv6 Echo real con bucle de recepción por
+  `poll` que filtra por tipo, id, secuencia y dirección de origen, y lee
+  `IPV6_HOPLIMIT`), `net_ping_gateway6()` (sondeo del gateway atado a la
+  interfaz con `SO_BINDTODEVICE`, misma validación de origen) y
+  `net_ra_send()` (Router Advertisement ICMPv6 134 crudo con hop limit 255,
+  flags M/O, preferencia, MTU, Source Link-Layer Address y Prefix Information;
+  destino `ff02::1` con scope). `/ping` y Tools → Ping usan IPv6 cuando el
+  host contiene `:`.
+- `src/config.h`/`.c`: `rw_ipv6_nd`, `rw_dhcp6_client`, `ipv6_nats[]`
+  (`RW_MAX_IPV6_NAT 32`), export `/ipv6 nd`, `/ipv6 dhcp-client` y
+  `/ipv6 firewall nat`; `config_apply_ipv6()` conserva las direcciones
+  dinámicas DHCPv6 (`dynamic`, `owner=dhcp6:<iface>`);
+  `config_apply_ipv6_firewall()` añade la tabla `nat` de `ip6tables`
+  (dstnat → PREROUTING, srcnat → POSTROUTING con MASQUERADE/SNAT/DNAT);
+  `config_route_health_tick()` sondea los gateways IPv6 con
+  `check-gateway=ping` (feature `multiwan`): 1 acierto → `reachable`,
+  2 fallos → `unreachable` y la ruta sale del kernel al final del tick.
+- `src/commands.c` + `src/cli.c` + `src/cli_internal.h`: menús
+  `M_IPV6_FW_NAT`, `M_IPV6_ND`, `M_IPV6_DHCP_CLIENT` con validación,
+  duplicados, `set` atómico, `print detail`/`print where`, `move` en NAT66 y
+  autocompletado; `nat6_read_args` lee `to-ports` y valida que IPv6 no lo
+  admite.
+- `src/services.c`: hilo `ra_thread` (cada 250 ms, envía RA cuando toca según
+  `ra-interval`, resuelve el `/64` del `/ipv6 dhcp-client` bound con el mismo
+  interfaz si `prefix` está vacío, log topic `ipv6/nd`) y cliente DHCPv6 UDP
+  546/547 `dhcp6_client_thread` (DUID-LL, IA_NA/IA_PD, Rapid Commit,
+  Solicit/Advertise/Request/Reply, Server ID, DNS, Status; aplica dirección
+  `/128` y prefijo `/64` al kernel, retira dinámicas al deshabilitar/borrar).
+- `src/web.c` + `web/app.js`: IP → IPv6 ND, IPv6 DHCP Client, IPv6 Firewall
+  con pestañas Filter Rules/NAT, columna Check Gateway/flag en IPv6 Routes;
+  `/api/state` añade `ipv6Nd`, `ipv6DhcpClients`, `ipv6Nats` y
+  `checkGateway`/`reachable` en `ipv6Routes`; `web_assets.c` regenerado.
+- `tests/ipv6_phase2_selftest.py` (nuevo): se reejecuta en `unshare -n` con
+  `dummy0` (ether1), un veth `eth0`/`peer0` (ether2) y un responder
+  AF_PACKET que hace de gateway on-link; arranca `--service` para web, RA y
+  DHCPv6 reales.
+
+**Comando**
+
+```bash
+cd routerwr
+sh scripts/build.sh
+python3 tests/ipv6_phase2_selftest.py
+python3 tests/ipv6_selftest.py
+python3 tests/test_host.py
+python3 tests/dns_selftest.py
+python3 tests/snmp_selftest.py
+python3 tools/license.py selftest
+sh scripts/build-arch.sh
+python3 tests/arch_selftest.py
+node --check web/app.js
+python3 scripts/qemu-demo.py
+```
+
+**Resultado**
+
+- `sh scripts/build.sh`: OK (host, MIPS big-endian estático e initramfs).
+- `sh scripts/build-arch.sh`: los 7 binarios estáticos
+  (`x86_64`, `mips`, `arm64`, `armhf`, `i686`, `riscv64`, `powerpc`).
+- `tests/ipv6_phase2_selftest.py`: **74 checks, 0 failed, 1 skipped**
+  (ejecutado 3 veces seguidas con el mismo resultado):
+  - rechazos de validación CLI de `/ipv6 nd`, `/ipv6 dhcp-client`,
+    `/ipv6 firewall nat` y `check-gateway` en rutas;
+  - ping IPv6 por CLI a `::1` y a una dirección global local;
+  - CRUD, `print where`, `move`, export/import de nd, dhcp-client, nat66 y
+    ruta con `check-gateway=ping`;
+  - Router Advertisement real capturado con AF_PACKET en `dummy0` (cabecera
+    IPv6 y checksum ICMPv6 válidos, hop limit 255, flags M/O, preferencia
+    high, vidas útil/preferida, MTU 1500, SLLA con la MAC real de `dummy0`,
+    PIO `/64 2001:db8:1::` L+A y sin repetición antes de `ra-interval`);
+  - DHCPv6 real contra un servidor falso en Python: Solicit con ClientID
+    (DUID-LL), IA_NA, IA_PD, Elapsed, ORO(DNS) y Rapid Commit; Request tras
+    Advertise con ServerID y ClientID; estado `bound` en la web con
+    dirección `2001:db8:77::10/128`, prefijo `2001:db8:8800::/56`, DNS y
+    caducidad; el kernel recibe la dirección IA_NA y `2001:db8:8800::1/64`;
+    las dinámicas sobreviven a la reconciliación; al deshabilitar el cliente
+    desaparecen del kernel y de la configuración;
+  - `check-gateway=ping` IPv6: la ruta hacia el gateway respondido queda
+    `reachable`, activa y en el kernel (`2001:db8:50::/64 via
+    2001:db8:bb::2 dev eth0`); la del gateway que no responde queda
+    `reachable=no`, inactiva y fuera del kernel;
+  - `/api/state` (ipv6Nd con `sent`, ipv6DhcpClients, ipv6Nats,
+    `checkGateway`/`reachable`) y `/api/exec` (alta/baja de NAT66, print de
+    nd, ping IPv6);
+  - NAT66 en `ip6tables`: **skip** en el host WSL (no hay backend legacy
+    funcional; el binario registra el aviso `IPv6 NAT table unavailable;
+    NAT66 rules are stored but not applied` y conserva las reglas).
+- `tests/ipv6_selftest.py`: **68 checks, 0 failed, 1 skipped**.
+- `tests/test_host.py`: **351 PASS**.
+- `tests/dns_selftest.py`: **29 checks, 0 failed**.
+- `tests/snmp_selftest.py`: **15 checks, 0 failed**.
+- `tests/arch_selftest.py`: **48 checks, 0 failed** (7 binarios con la
+  versión 0.24.0).
+- `tools/license.py selftest`: `selftest ok`.
+- `node --check web/app.js`: OK.
+- `scripts/qemu-demo.py`: **294 PASS / 0 FAIL** (`out/qemu-demo-run.log`),
+  con las tres comprobaciones web nuevas (alta, export y baja de nd,
+  dhcp-client y nat66 por la API).
 
 ## Próximas pruebas obligatorias
 

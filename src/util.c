@@ -5,11 +5,14 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -18,12 +21,18 @@
 
 #define RW_LOG_MAX 256
 #define RW_LOG_LEN 256
+#define RW_LOG_FILE_MAX (256 * 1024)
 
 static char g_log[RW_LOG_MAX][RW_LOG_LEN];
 static int g_log_head = 0;
 static int g_log_count = 0;
 static int g_log_console = 1;
 static int g_log_fd = -1;
+static char g_log_path[512];
+static rw_log_action g_log_actions[RW_MAX_LOG_ACTIONS];
+static int g_log_nactions;
+static rw_log_rule g_log_rules[RW_MAX_LOG_RULES];
+static int g_log_nrules;
 static pthread_t g_main_thread;
 static int g_main_thread_valid;
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -274,33 +283,52 @@ void rw_format_mac(const unsigned char mac[6], char *out, size_t n)
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
+/* Parses durations such as "90", "30s", "10m", "1h" or compound forms like
+ * "1m30s" / "1d2h". A bare number means seconds. */
 int rw_parse_duration(const char *s, int *seconds)
 {
-    char *end = NULL;
-    long v;
-    long mult = 1;
+    const char *p = s;
+    long total = 0;
+    int any = 0;
 
-    if (s == NULL || s[0] == '\0')
+    if (s == NULL)
         return -1;
-    errno = 0;
-    v = strtol(s, &end, 10);
-    if (errno != 0 || end == s || v < 0)
-        return -1;
-    if (*end != '\0') {
-        if (end[1] != '\0')
+    while (*p) {
+        char *end = NULL;
+        long v, mult = 1;
+
+        while (isspace((unsigned char)*p))
+            p++;
+        if (*p == '\0')
+            break;
+        errno = 0;
+        v = strtol(p, &end, 10);
+        if (errno != 0 || end == p || v < 0)
             return -1;
-        switch (tolower((unsigned char)*end)) {
-        case 's': mult = 1; break;
-        case 'm': mult = 60; break;
-        case 'h': mult = 3600; break;
-        case 'd': mult = 86400; break;
-        default: return -1;
+        p = end;
+        if (*p != '\0' && !isspace((unsigned char)*p) &&
+            !isdigit((unsigned char)*p)) {
+            switch (tolower((unsigned char)*p)) {
+            case 's': mult = 1; break;
+            case 'm': mult = 60; break;
+            case 'h': mult = 3600; break;
+            case 'd': mult = 86400; break;
+            case 'w': mult = 7 * 86400; break;
+            default: return -1;
+            }
+            p++;
         }
+        total += v * mult;
+        if (total > 2147483647L)
+            return -1;
+        any = 1;
+        if (*p != '\0' && !isspace((unsigned char)*p) &&
+            !isdigit((unsigned char)*p))
+            return -1;
     }
-    v *= mult;
-    if (v > 2147483647L)
+    if (!any)
         return -1;
-    *seconds = (int)v;
+    *seconds = (int)total;
     return 0;
 }
 
@@ -405,12 +433,67 @@ int rw_run(char *const argv[], char *out, size_t outn)
     return -1;
 }
 
+int rw_run_path(const char *path, const char *argv0, char *const args[],
+                char *out, size_t outn)
+{
+    int fds[2];
+    pid_t pid;
+    int status = 0;
+    size_t used = 0;
+    char *argv[32];
+    int i, n = 0;
+
+    if (path == NULL || path[0] == '\0')
+        return -1;
+    if (out != NULL && outn > 0)
+        out[0] = '\0';
+    argv[n++] = (char *)(argv0 != NULL && argv0[0] ? argv0 : path);
+    for (i = 0; args != NULL && args[i] != NULL && n < 30; i++)
+        argv[n++] = args[i];
+    argv[n] = NULL;
+    if (pipe(fds) != 0)
+        return -1;
+    pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(fds[0]);
+        dup2(fds[1], 1);
+        dup2(fds[1], 2);
+        close(fds[1]);
+        execv(path, argv);
+        _exit(127);
+    }
+    close(fds[1]);
+    for (;;) {
+        char buf[256];
+        ssize_t r = read(fds[0], buf, sizeof(buf));
+        if (r <= 0)
+            break;
+        if (out != NULL && used + (size_t)r + 1 < outn) {
+            memcpy(out + used, buf, (size_t)r);
+            used += (size_t)r;
+            out[used] = '\0';
+        }
+    }
+    close(fds[0]);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        ;
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    return -1;
+}
+
 void rw_log_init(const char *path)
 {
     g_main_thread = pthread_self();
     g_main_thread_valid = 1;
     if (path != NULL && path[0] != '\0') {
         char dir[512];
+        rw_strlcpy(g_log_path, path, sizeof(g_log_path));
         rw_strlcpy(dir, path, sizeof(dir));
         char *slash = strrchr(dir, '/');
         if (slash != NULL) {
@@ -418,7 +501,7 @@ void rw_log_init(const char *path)
             if (dir[0] != '\0')
                 rw_mkdir_p(dir, 0755);
         }
-        g_log_fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        g_log_fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     }
 }
 
@@ -427,21 +510,132 @@ void rw_log_set_console(int on)
     g_log_console = on;
 }
 
-static int log_level_from_text(const char *fmt)
+void rw_log_set_config(const rw_log_action *actions, int nactions,
+                       const rw_log_rule *rules, int nrules)
 {
-    (void)fmt;
+    pthread_mutex_lock(&g_log_lock);
+    memset(g_log_actions, 0, sizeof(g_log_actions));
+    memset(g_log_rules, 0, sizeof(g_log_rules));
+    g_log_nactions = 0;
+    g_log_nrules = 0;
+    if (actions != NULL) {
+        if (nactions > RW_MAX_LOG_ACTIONS)
+            nactions = RW_MAX_LOG_ACTIONS;
+        for (int i = 0; i < nactions; i++)
+            g_log_actions[i] = actions[i];
+        g_log_nactions = nactions;
+    }
+    if (rules != NULL) {
+        if (nrules > RW_MAX_LOG_RULES)
+            nrules = RW_MAX_LOG_RULES;
+        for (int i = 0; i < nrules; i++)
+            g_log_rules[i] = rules[i];
+        g_log_nrules = nrules;
+    }
+    pthread_mutex_unlock(&g_log_lock);
+}
+
+/* A rule's "topics" list matches when it names the message's subsystem
+ * (e.g. "dhcp"), its severity ("info", "warning", "error") or "all". */
+static int log_topics_match(const char *topics, int level, const char *topic)
+{
+    const char *lvl = level == 2 ? "error" : level == 1 ? "warning" : "info";
+    const char *p = topics;
+
+    if (topics == NULL || topics[0] == '\0')
+        return 0;
+    while (*p) {
+        char tok[32];
+        size_t n = 0;
+
+        while (*p == ',' || isspace((unsigned char)*p))
+            p++;
+        if (*p == '\0')
+            break;
+        while (*p && *p != ',' && !isspace((unsigned char)*p) && n + 1 < sizeof(tok))
+            tok[n++] = (char)tolower((unsigned char)*p++);
+        tok[n] = '\0';
+        if (n == 0)
+            continue;
+        if (!strcmp(tok, "all"))
+            return 1;
+        if (!strcmp(tok, lvl))
+            return 1;
+        if (topic != NULL && strcasecmp(tok, topic) == 0)
+            return 1;
+    }
     return 0;
+}
+
+static void log_rotate_if_needed(void)
+{
+    struct stat st;
+    char old[560];
+
+    if (g_log_fd < 0 || g_log_path[0] == '\0')
+        return;
+    if (fstat(g_log_fd, &st) != 0 || st.st_size < RW_LOG_FILE_MAX)
+        return;
+    close(g_log_fd);
+    snprintf(old, sizeof(old), "%s.old", g_log_path);
+    rename(g_log_path, old);
+    g_log_fd = open(g_log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+}
+
+/* RFC 3164 syslog datagram over UDP. Called without g_log_lock held. */
+static void log_send_remote(const char *server, int port, int facility,
+                            int level, const char *ts_mon, const char *topic,
+                            const char *msg)
+{
+    struct sockaddr_in sa;
+    char pkt[512];
+    int pri, sev, len, fd;
+
+    if (server == NULL || server[0] == '\0' || port <= 0 || port > 65535)
+        return;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, server, &sa.sin_addr) != 1)
+        return;
+    sev = level == 2 ? 3 : level == 1 ? 4 : 6; /* err, warning, info */
+    pri = ((facility & 31) * 8) + sev;
+    len = snprintf(pkt, sizeof(pkt), "<%d>%s RouterWR %s: %s", pri, ts_mon,
+                   topic ? topic : "system", msg);
+    if (len <= 0)
+        return;
+    if (len > (int)sizeof(pkt))
+        len = (int)sizeof(pkt);
+    fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return;
+    (void)sendto(fd, pkt, (size_t)len, MSG_DONTWAIT,
+                 (struct sockaddr *)&sa, sizeof(sa));
+    close(fd);
 }
 
 void rw_log(int level, const char *topic, const char *fmt, ...)
 {
     char msg[RW_LOG_LEN];
-    char line[RW_LOG_LEN + 64];
+    char line[RW_LOG_LEN + 128];
     char ts[32];
+    char ts_mon[32];
     va_list ap;
     time_t now;
     struct tm tmv;
-    int idx;
+    int idx, i, j;
+    int do_memory = 0, do_disk = 0;
+    int matched[RW_MAX_LOG_ACTIONS];
+    char matched_prefix[RW_MAX_LOG_ACTIONS][32];
+    struct {
+        char server[64];
+        int port;
+        int facility;
+        char prefix[32];
+    } remote[RW_MAX_LOG_ACTIONS];
+    int nremote = 0;
+    const char *tname = topic ? topic : "system";
+    const char *lvl_text = level == 2 ? "error" : level == 1 ? "warning" : "info";
 
     va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
@@ -450,17 +644,96 @@ void rw_log(int level, const char *topic, const char *fmt, ...)
     now = time(NULL);
     localtime_r(&now, &tmv);
     strftime(ts, sizeof(ts), "%H:%M:%S", &tmv);
-    snprintf(line, sizeof(line), "%s %s %s", ts, topic ? topic : "system", msg);
+    strftime(ts_mon, sizeof(ts_mon), "%b %d %H:%M:%S", &tmv);
 
     pthread_mutex_lock(&g_log_lock);
-    idx = (g_log_head + g_log_count) % RW_LOG_MAX;
-    if (g_log_count == RW_LOG_MAX) {
-        g_log_head = (g_log_head + 1) % RW_LOG_MAX;
-        idx = (g_log_head + g_log_count - 1) % RW_LOG_MAX;
+    for (i = 0; i < RW_MAX_LOG_ACTIONS; i++)
+        matched[i] = 0;
+    if (g_log_nrules == 0) {
+        /* No rules configured: keep the built-in memory + disk behaviour. */
+        for (i = 0; i < g_log_nactions; i++) {
+            if (g_log_actions[i].target == 0)
+                matched[i] = 1;
+            else if (g_log_actions[i].target == 1)
+                matched[i] = 1;
+        }
     } else {
-        g_log_count++;
+        for (i = 0; i < g_log_nrules; i++) {
+            rw_log_rule *r = &g_log_rules[i];
+            if (r->disabled)
+                continue;
+            if (!log_topics_match(r->topics, level, tname))
+                continue;
+            for (j = 0; j < g_log_nactions; j++) {
+                if (!strcmp(g_log_actions[j].name, r->action)) {
+                    if (!matched[j]) {
+                        matched[j] = 1;
+                        rw_strlcpy(matched_prefix[j], r->prefix,
+                                   sizeof(matched_prefix[j]));
+                    }
+                    break;
+                }
+            }
+        }
     }
-    rw_strlcpy(g_log[idx], line, RW_LOG_LEN);
+    for (i = 0; i < g_log_nactions; i++) {
+        rw_log_action *a = &g_log_actions[i];
+        if (!matched[i] || a->disabled)
+            continue;
+        if (a->target == 0) {
+            do_memory = 1;
+        } else if (a->target == 1) {
+            do_disk = 1;
+        } else if (a->target == 2 && nremote < RW_MAX_LOG_ACTIONS) {
+            rw_strlcpy(remote[nremote].server, a->server,
+                       sizeof(remote[nremote].server));
+            remote[nremote].port = a->port;
+            remote[nremote].facility = a->facility;
+            rw_strlcpy(remote[nremote].prefix, matched_prefix[i],
+                       sizeof(remote[nremote].prefix));
+            nremote++;
+        }
+    }
+    if (do_memory) {
+        const char *pref = "";
+        /* Prefix of the first enabled matching memory action, when set. */
+        for (i = 0; i < g_log_nactions; i++) {
+            if (matched[i] && !g_log_actions[i].disabled &&
+                g_log_actions[i].target == 0) {
+                pref = matched_prefix[i];
+                break;
+            }
+        }
+        snprintf(line, sizeof(line), "%s %s %s%s", ts, tname, pref, msg);
+        idx = (g_log_head + g_log_count) % RW_LOG_MAX;
+        if (g_log_count == RW_LOG_MAX) {
+            g_log_head = (g_log_head + 1) % RW_LOG_MAX;
+            idx = (g_log_head + g_log_count - 1) % RW_LOG_MAX;
+        } else {
+            g_log_count++;
+        }
+        rw_strlcpy(g_log[idx], line, RW_LOG_LEN);
+    }
+    if (do_disk && g_log_fd >= 0) {
+        char pref[32] = "";
+        for (i = 0; i < g_log_nactions; i++) {
+            if (matched[i] && !g_log_actions[i].disabled &&
+                g_log_actions[i].target == 1) {
+                rw_strlcpy(pref, matched_prefix[i], sizeof(pref));
+                break;
+            }
+        }
+        dprintf(g_log_fd, "%s %s %s%s\n", ts, tname, pref, msg);
+        log_rotate_if_needed();
+    }
+    pthread_mutex_unlock(&g_log_lock);
+
+    for (i = 0; i < nremote; i++) {
+        char pmsg[RW_LOG_LEN + 40];
+        snprintf(pmsg, sizeof(pmsg), "%s%s", remote[i].prefix, msg);
+        log_send_remote(remote[i].server, remote[i].port,
+                        remote[i].facility, level, ts_mon, tname, pmsg);
+    }
 
     if (g_log_console &&
         (!g_main_thread_valid || pthread_equal(pthread_self(), g_main_thread))) {
@@ -472,12 +745,7 @@ void rw_log(int level, const char *topic, const char *fmt, ...)
             fprintf(stdout, "%s\n", msg);
         fflush(stdout);
     }
-    if (g_log_fd >= 0) {
-        (void)level;
-        (void)log_level_from_text(fmt);
-        dprintf(g_log_fd, "%s\n", line);
-    }
-    pthread_mutex_unlock(&g_log_lock);
+    (void)lvl_text;
 }
 
 void rw_log_print(void)
@@ -526,12 +794,15 @@ void rw_log_flush(void)
         fsync(g_log_fd);
 }
 
+int rw_service_mode = 0;
+
 int rw_hw_allowed(void)
 {
     static int cached = -1;
 
     if (cached < 0)
-        cached = (getpid() == 1 || getenv("ROUTERWR_HW") != NULL) ? 1 : 0;
+        cached = (getpid() == 1 || rw_service_mode ||
+                  getenv("ROUTERWR_HW") != NULL) ? 1 : 0;
     return cached;
 }
 

@@ -1,5 +1,102 @@
 # RouterWR Changelog
 
+## RouterWR 0.24.0 build (2026-12-21)
+
+RouterWR 0.24.0 build
+
+Architectures: mipsbe, x86_64, arm64, armhf, i686, riscv64, powerpc (all static).
+
+What's new in 0.24.0 (2026-12-21):
+
+*) ipv6-ping - /ping, /api/exec and Tools -> Ping detect IPv6 hosts (an address containing ':') and send real ICMPv6 Echo Requests with hop-limit reporting; net_ping6 filters incoming raw ICMPv6 packets in a poll loop by type, id, sequence and source address, so multicast listener reports, neighbor discovery and replies from other hosts no longer cause timeouts or false successes;
+*) ipv6-check-gateway - /ipv6 route check-gateway=ping probes the router's IPv6 gateways with raw ICMPv6 Echo Requests bound to the resolved interface (multiwan license feature); a route is marked reachable after a reply and unreachable (and withdrawn from the kernel) after two failed probes; the health tick re-applies IPv6 routes after probing and ipv6 route print / web state show reachable;
+*) ipv6-nd - /ipv6 nd add/set/remove/enable/disable/print/print detail/print where/export with interface, prefix, ra-interval, ra-lifetime, hop-limit, mtu, managed-address-configuration, other-configuration, reachable-time, retransmit-time, prefix-valid-lifetime, prefix-preferred-lifetime, autonomous, on-link, ra-preference (low/medium/high), comment and disabled; a background thread sends real ICMPv6 Router Advertisements (type 134, hop limit 255, ff02::1) with MTU, Source Link-Layer Address and Prefix Information options, honouring ra-interval and prefix lifetimes; when prefix is empty it advertises the /64 delegated by a bound /ipv6 dhcp-client on the same interface; disabling, changing or removing an entry resets its schedule and logs ipv6/nd events;
+*) ipv6-dhcp-client - /ipv6 dhcp-client add/set/remove/enable/disable/print/print detail/print where/export with interface, request=address/prefix/address,prefix, prefix-interface, comment and disabled; a UDP (546/547) DHCPv6 client using DUID-LL, IA_NA and IA_PD, Rapid Commit, Solicit/Advertise/Request/Reply, Server ID, DNS servers (option 23) and status codes; bound leases add dynamic addresses to the kernel (owner dhcp6:<iface>: IA_NA as /128 on the client interface, the delegated prefix as /64 address on the prefix interface) that survive config reconciliation; disabling or removing the client withdraws them; /api/state exposes status, address, prefix, dns and expires;
+*) ipv6-nat66 - /ipv6 firewall nat add/set/remove/enable/disable/print/print detail/print where/move/export with chain dstnat/srcnat, action masquerade/src-nat/dst-nat, src-address, dst-address, protocol, dst-port, in-interface, out-interface, to-addresses, comment and disabled; applied to the ip6tables nat table (dstnat to PREROUTING, srcnat to POSTROUTING) gated by the firewall and nat license features, degrading with a logged warning and stored rules when the legacy ip6tables backend or nat table is unavailable;
+*) web - IP -> IPv6 ND and IPv6 DHCP Client pages, IPv6 Firewall with Filter Rules / NAT tabs, IPv6 Routes shows Check Gateway and Reachable; forms and actions for nd, dhcp-client and nat66; /api/state adds ipv6Nd, ipv6DhcpClients, ipv6Nats and checkGateway/reachable in ipv6Routes;
+*) tests - new tests/ipv6_phase2_selftest.py runs in a private network namespace (unshare -n) with dummy0 (ether1), a veth pair eth0/peer0 (ether2) and a fake on-link gateway responder; 74 checks: CLI validation rejections, IPv6 ping (::1 and a local global address), CRUD/print/export/import for nd, dhcp-client, nat66 and check-gateway routes, real Router Advertisement frames captured with AF_PACKET (IPv6 header, checksum, hop limit, M/O flags, preference, lifetimes, MTU, SLLA, PIO, repeat interval), a fake DHCPv6 server (IA_NA, IA_PD, DNS) checking Solicit/Request contents and that the kernel gets the dynamic addresses, check-gateway=ping with one reachable and one unreachable gateway (active/installed vs inactive/absent), NAT66 ip6tables rules when a legacy backend exists (skipped otherwise), /api/state and /api/exec for the new pages, and address withdrawal when the client is disabled; scripts/qemu-demo.py adds web IPv6 phase 2 add/export/remove checks;
+
+## RouterWR 0.23.0 build (2026-12-21)
+
+RouterWR 0.23.0 build
+
+Architectures: mipsbe, x86_64, arm64, armhf, i686, riscv64, powerpc (all static).
+
+What's new in 0.23.0 (2026-12-21):
+
+*) ipv6 - real IPv6 dual-stack: /ipv6 address and /ipv6 route configure real kernel addresses and routes through netlink AF_INET6 (RTM_NEWADDR/DELADDR, RTM_NEWROUTE/DELROUTE), with add/set/remove/enable/disable/print/print detail/print where/export/import; addresses validate as IPv6 CIDR, gateways as IPv6, duplicates are rejected, set validates the whole change before writing and rolls back on error, and continuity between CLI invocations is stateless (config_apply_ipv6() reads the live kernel tables and reconciles addresses and static routes, so removing or disabling an entry withdraws it from the kernel on the next pass);
+*) ipv6-forwarding - IPv6 forwarding is enabled while IPv6 addresses are configured and the router is not locked by licensing (and turned off when the last configured address goes away or the trial expires); IPv6 route print shows active/inactive per route;
+*) ipv6-ndp - /ipv6 neighbor print lists the kernel NDP cache (address, MAC, state, interface) read-only via RTM_GETNEIGH AF_INET6;
+*) ipv6-firewall - /ipv6 firewall filter add/set/remove/enable/disable/print/print detail/print where/move/export with chain input/forward/output, action accept/drop/reject, IPv6 CIDR src-address/dst-address, protocol tcp/udp/icmpv6/any, dst-port for tcp/udp, in/out-interface, connection-state and comment; applied with ip6tables (the same multi-call iptables binary invoked as ip6tables via rw_run_path), gated by the firewall license feature; on hosts without a working legacy ip6tables backend a warning is logged once and the rules stay saved;
+*) web - IP menu adds IPv6 Addresses, Routes, Neighbors and Firewall pages with the native WebFig style, add/edit/remove/enable/disable/move and forms; /api/state gains ipv6Filters and ipv6Neighbors and ipv6Routes entries carry active;
+*) tests - new tests/ipv6_selftest.py runs inside a private network namespace (unshare -n) with a dummy interface driven through ether1, checks 68 items: CLI validation rejections, real kernel addresses/routes via netlink (ip -6), print/detail/where, disable/enable reconciliation, set rollback, IPv6 firewall rules and move, export/import round trip, live NDP neighbors, --service startup with web login and /api/state contents, /api/exec add/remove reflected in the kernel, IPv6 forwarding on/off, and ip6tables contents when a legacy backend exists (skipped otherwise); scripts/qemu-demo.py adds web IPv6 add/export/remove checks;
+
+## RouterWR 0.22.0 build (2026-12-21)
+
+RouterWR 0.22.0 build
+
+Architectures: mipsbe, x86_64, arm64, armhf, i686, riscv64, powerpc (all static).
+
+What's new in 0.22.0 (2026-12-21):
+
+*) dns-static - /ip dns static now supports A, AAAA, CNAME, NS, MX and TXT records and answers them for real on UDP and TCP (previously only A was answered and AAAA was accepted but ignored): AAAA returns the 16-byte IPv6 address, CNAME (also returned for A/AAAA queries so clients follow the alias) and NS return encoded target names, MX takes address="<preference> <host>" and returns the 2-byte preference plus host, TXT returns length-prefixed strings up to 127 characters; ANY returns every matching record, a name that exists without the requested type returns NOERROR with zero answers (NODATA), wildcards *.name apply to every type; the record value buffer grows to 128 characters;
+*) dns-static-cli - /ip dns static add/set validate the type (lower-case accepted, error "unsupported DNS record type" for anything else) and the value per type (IPv4 for A, IPv6 for AAAA, host name for CNAME/NS, "<preference> <host>" up to 65535 for MX, text for TXT) with explicit failure messages; set validates type and address together and leaves the record untouched on error; duplicates are detected per name+type+value; print shows the real type and print detail/where include type, address, ttl, disabled and comment; export writes type= for every non-A record, escapes quotes/backslashes in the value and import round-trips values with spaces and quoted text;
+*) web - IP -> DNS -> Static shows the real record type, the "New Static DNS Entry" form has a Type selector (A, AAAA, CNAME, NS, MX, TXT) and /api/state dnsStatic entries include type;
+*) tests - new tests/dns_selftest.py runs the real service inside an isolated network namespace (unshare -n) and checks 29 items: CLI validation rejections for every type, duplicate detection, print/detail/export, export/import round trip with spaces and escaped quotes, and live UDP 53 answers for A, AAAA, ANY, NODATA, CNAME (on CNAME and A queries, lower-case type), MX, TXT (including quotes), NS, wildcard and query-id echo; scripts/qemu-demo.py adds checks for mixed record types in the console and AAAA add/remove over the web API;
+
+## RouterWR 0.21.0 build (2026-12-20)
+
+RouterWR 0.21.0 build
+
+Architectures: mipsbe, x86_64, arm64, armhf, i686, riscv64, powerpc (all static).
+
+What's new in 0.21.0 (2026-12-20):
+
+*) platform - the same code now builds for seven architectures with scripts/build-arch.sh: routerwr-x86_64, routerwr-mips (big-endian static), routerwr-arm64, routerwr-armhf, routerwr-i686, routerwr-riscv64 and routerwr-powerpc; missing toolchains are skipped with a notice, RW_RELEASE=1 strips the binaries and rejects any test-key material, and the CI builds and publishes all of them plus the SHA256SUMS manifest;
+*) service mode - new --service flag runs RouterWR as a full router on a normal Linux boot (systemd, OpenRC, container, VM) instead of requiring PID 1: firewall, interfaces, routes, license enforcement, DHCP, DNS, NTP, scheduler, netwatch, SNMP and the web UI all start in the background; --web-port PORT and --web-bind ADDR set the management UI socket (default TCP 80 on all addresses); scripts/install.sh picks the binary for the running architecture and installs it as /usr/sbin/routerwr with a systemd unit (scripts/routerwr.service) or OpenRC service, with --uninstall and --port/--web-bind options;
+*) updates - update_asset_name() selects the matching release asset for aarch64/arm64, armv7l/arm, i386..i686, riscv64 and ppc/powerpc in addition to mips and x86_64, so check-for-updates and install work on every published architecture;
+*) tests - tests/arch_selftest.py runs every built binary through QEMU user-mode emulation and checks --version, architecture-name and board-name, config save/export, error exit codes, --web-port validation, --service in --help and that each architecture's update check picks the right asset (48 checks); the CI runs it after the release build;
+
+## RouterWR 0.20.0 build (2026-12-18)
+
+RouterWR 0.20.0 build
+
+Architectures: mipsbe (static), x86_64.
+
+What's new in 0.20.0 (2026-12-18):
+
+*) snmp - read-only SNMPv2c agent on UDP (disabled by default, port 161, community public, contact and location configurable with /snmp set enabled= port= community= contact= location= and /snmp print); a dedicated thread answers GET, GETNEXT and GETBULK over a basic MIB-II (system: sysDescr, sysObjectID, sysUpTime, sysContact, sysName, sysLocation, sysServices; interfaces: ifIndex, ifDescr, ifType, ifMtu, ifSpeed, ifPhysAddress, ifAdminStatus, ifOperStatus, ifInOctets, ifOutOctets with real kernel counters); wrong community is ignored, unknown objects return noSuchObject, SET is refused with notWritable, SNMPv1 is ignored; web page System -> SNMP and /api/state snmp;
+*) netwatch - /tool netwatch add/set/remove/enable/disable/print with host (IPv4 or hostname), interval (compound 1s..1d, default 30s), up-script, down-script, comment and disabled; a background thread probes each host with ICMP when due and records status up/down/unknown, since, checks, up and down counters and last-check; up-script/down-script run once on every state change, transitions are logged in the netwatch topic; web page Tools -> Netwatch with New, Enable, Disable, Remove and /api/state netwatch; the table refreshes live while the page is open, keeping the selection;
+
+## RouterWR 0.19.0 build (2026-12-18)
+
+RouterWR 0.19.0 build
+
+Architectures: mipsbe (static), x86_64.
+
+What's new in 0.19.0 (2026-12-18):
+
+*) logging - configurable logging with /system logging rules (topics -> action, optional prefix, comment, disabled) and /system logging action (memory, disk, remote syslog over UDP RFC 3164 with remote-address=IP[:port] and syslog-facility=kern,user,daemon,local0..local7); topics match all, info, warning, error or a topic name; the log file rotates to .old at 256 KiB; the default configuration keeps the previous behaviour (info,warning,error to memory and disk); full CLI (add/set/remove/enable/disable/print/print detail/print where/export/import) and web page System -> Logging (Rules and Actions tabs);
+*) backup - /system backup save, load, remove and print store real configuration snapshots as routerwr-<name>.conf next to the configuration and listed with size and creation time; load replays the snapshot live (tearing down and rebuilding addresses, bridge ports, bridges and VLANs, then firewall, routes, DNS resolver and license state) and reports rejected lines; web page System -> Backup with New, Remove and a Restore button per backup;
+*) scheduler - /system scheduler add/set/remove/enable/disable/print with compound intervals (1m30s, 1d2h, w), on-event commands run in the background every second, run counter, last run and next run times, export/import and web page System -> Scheduler;
+*) web - System menu adds Backup, Logging and Scheduler pages in the native WebFig style, /api/state includes logging (rules, actions, log file size and rotation size), scheduler (with nextIn/runs/lastRun) and backups; logging actions only show a syslog facility and remote address when their target is remote;
+
+## RouterWR 0.18.0 build (2026-12-18)
+
+RouterWR 0.18.0 build
+
+Architectures: mipsbe (static), x86_64.
+Workflow run: https://github.com/biielfont/routerwr/actions
+
+What's new in 0.18.0 (2026-12-18):
+
+*) web - the interface follows the MikroTik WebFig layout with RouterWR branding in a sober dark purple palette (#382057 / #291542 / #523678), a large bold router identity in the header, the hexagonal R mark and an Inter wordmark while the ANSI terminal colours are kept;
+*) terminal - a real interactive ANSI terminal engine in C (src/cli.c, exposed at /api/term) shared by the serial console and the web Terminal: VT100/ANSI parser, cursor movement, colours, scrollback, line editing, history, Tab completion and F1 help;
+*) license - paste a license key (RW1...) directly into the Terminal and it is installed immediately without pressing Enter or typing a command (quotes and stray spaces are tolerated); the web License page only keeps "Load from file..." + Import;
+*) tools - new /tool commands with CLI, web pages and search: traceroute (ICMP/UDP path trace with per-hop loss and latency), dns-lookup (A, AAAA, CNAME, MX, NS, PTR, SRV, TXT against the configured servers or an explicit server) and wol (Wake-on-LAN magic packet, optional interface and broadcast address);
+*) performance - the web server now uses one thread per connection (up to 16, keep-alive HTTP/1.1 with 20 s idle timeout), so a slow ping/traceroute/DNS never blocks the UI; network diagnostics run without the global configuration lock; state-changing actions take one round-trip (/api/exec state=1 returns the fresh state with the result); the traffic poll asks only for interface counters (/api/state?light=1, about 420 bytes instead of 5.7 KB) and refreshes once per second; app.css/app.js are revalidated with ETag/304; the light state reads counters with a single ioctl and two sysfs reads per interface;
+*) web - Tools menu adds Traceroute, DNS Lookup and Wake-on-LAN pages with Finished/Sent status badges and monospace output; the Content-Security-Policy now allows the embedded data: font (font-src 'self' data:) so the Inter font loads without console errors;
+
 ## RouterWR 0.17.0 build (2026-12-17)
 
 RouterWR 0.17.0 build

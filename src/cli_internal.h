@@ -44,9 +44,11 @@ enum {
     M_SYSTEM_CLOCK,
     M_SYSTEM_ROUTERBOARD,
     M_SYSTEM_LOGGING,
+    M_SYSTEM_LOGGING_ACTION,
     M_SYSTEM_NTP,
     M_SYSTEM_NTP_CLIENT,
     M_SYSTEM_BACKUP,
+    M_SYSTEM_SCHEDULER,
     M_SYSTEM_LICENSE,
     M_SYSTEM_PACKAGE,
     M_SYSTEM_PACKAGE_UPDATE,
@@ -56,6 +58,14 @@ enum {
     M_IPV6_ADDRESS,
     M_IPV6_ROUTE,
     M_IPV6_NEIGHBOR,
+    M_IPV6_FIREWALL,
+    M_IPV6_FW_FILTER,
+    M_IPV6_FW_NAT,
+    M_IPV6_ND,
+    M_IPV6_DHCP_CLIENT,
+    M_TOOL,
+    M_TOOL_NETWATCH,
+    M_SNMP,
     M_COUNT
 };
 
@@ -84,6 +94,7 @@ int cmd_monitor(Menu *m, Args *a);
 int cmd_export(Menu *m, Args *a);
 int cmd_import(Menu *m, Args *a);
 int cmd_ping(Menu *m, Args *a);
+int cmd_tool_action(Menu *m, const char *cmd, Args *a);
 int cmd_system_action(Menu *m, const char *cmd, Args *a);
 int cmd_update_action(Menu *m, const char *cmd, Args *a);
 int cmd_log_action(Menu *m, const char *cmd, Args *a);

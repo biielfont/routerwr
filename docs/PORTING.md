@@ -1,10 +1,64 @@
 # Portar RouterWR a otra placa
 
+## Un binario, todas las arquitecturas
+
+RouterWR es C11 + POSIX sin dependencias externas (solo la libc y pthreads), así
+que el mismo código compila para cualquier arquitectura con un toolchain de
+Linux. `scripts/build-arch.sh` genera los binarios estáticos y los nombra igual
+que los assets que busca el auto-actualizador (`src/update.c`):
+
+| Binario            | Compilador                     | `uname -m` típico     |
+|--------------------|--------------------------------|-----------------------|
+| `routerwr-x86_64`  | `cc` (host)                    | `x86_64`              |
+| `routerwr-mips`    | `mips-buildroot-linux-gnu-gcc` | `mips`                |
+| `routerwr-arm64`   | `aarch64-linux-gnu-gcc`        | `aarch64` / `arm64`   |
+| `routerwr-armhf`   | `arm-linux-gnueabihf-gcc`      | `armv7l` / `armv6l`   |
+| `routerwr-i686`    | `i686-linux-gnu-gcc`           | `i386..i686`          |
+| `routerwr-riscv64` | `riscv64-linux-gnu-gcc`        | `riscv64`             |
+| `routerwr-powerpc` | `powerpc-linux-gnu-gcc`        | `ppc` / `ppc64`       |
+
+```bash
+sh scripts/build-arch.sh                 # compila todas las toolchains disponibles
+sh scripts/build-arch.sh routerwr-arm64  # solo una
+RW_RELEASE=1 RW_NO_INITRAMFS=1 sh scripts/build-arch.sh   # release, clave de producción
+python3 tests/arch_selftest.py           # ejecuta cada binario con qemu-user
+```
+
+Si falta una toolchain, el script la omite con `[skip]` y sigue; la CI instala
+`gcc-*-linux-gnu` y `libc6-dev-*-cross` para todas. Los binarios son estáticos
+(`-static -pthread`), por lo que funcionan igual en sistemas glibc o musl.
+
+## Modo servicio: RouterWR sobre cualquier Linux
+
+Además de correr como `init` (PID 1) dentro de un initramfs, RouterWR puede
+ejecutarse como **servicio** en un Linux normal (systemd, OpenRC, contenedor,
+máquina virtual) con el mismo binario:
+
+```bash
+routerwr --service                      # demonio: servicios + web en segundo plano
+routerwr --service --web-port 8080 --web-bind 127.0.0.1
+sudo sh scripts/install.sh              # instala en /usr/sbin/routerwr + unidad systemd/OpenRC
+sudo sh scripts/install.sh --from dist  # desde un release descargado
+sudo sh scripts/install.sh --uninstall
+```
+
+`--service` activa el acceso a hardware (netlink, iptables, sysctls) sin exigir
+PID 1 — hay que lanzarlo como root — y arranca lo mismo que en PID 1: firewall,
+interfaces, rutas, licencia, DHCP, DNS, NTP, scheduler, netwatch, SNMP y web.
+La configuración vive en `/etc/routerwr.conf` y el log en
+`/var/log/routerwr.log`. `scripts/routerwr.service` es la unidad systemd de
+referencia (admite `NetworkNamespacePath=/run/netns/routerwr` para no tocar la
+red del host). Sin systemd/OpenRC el instalador deja el comando manual.
+
+La web escucha por defecto en TCP 80 (todas las direcciones); `--web-port` y
+`--web-bind` permiten cambiarlo sin tocar el código ni la configuración.
+
 ## Contrato de hardware
 
 RouterWR necesita que Linux ya vea la placa. Como mínimo:
 
-- Consola serie y `/dev/console`.
+- Consola serie y `/dev/console` (o ningún dispositivo de consola en modo
+  servicio).
 - `/proc`, `/sys` y `devtmpfs`.
 - IPv4 y netlink.
 - Interfaz por puerto físico (DSA, switch o NIC normal).
@@ -24,6 +78,29 @@ que Linux exponga la interfaz con su nombre real y que el perfil la traduzca a
 
 RouterWR no carga drivers de hardware. Esa es tarea del kernel o de módulos
 propios. Esto mantiene el sistema pequeño y portable.
+
+## Arranque en modo servicio (systemd)
+
+```ini
+[Unit]
+Description=RouterWR router
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/sbin/routerwr --service
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+En un host que ya tiene su red gestionada por NetworkManager/systemd-networkd,
+ejecuta RouterWR en su propio network namespace (`ip netns add routerwr`,
+`NetworkNamespacePath=/run/netns/routerwr` en la unidad, o
+`unshare -n routerwr --service`) para que sus direcciones, rutas y firewall no
+choquen con los del host. En un router dedicado, en cambio, interesa que gestione
+las interfaces reales.
 
 ## Añadir un perfil de placa
 

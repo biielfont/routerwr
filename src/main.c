@@ -75,15 +75,26 @@ static void print_banner(void)
 
 static void usage(const char *argv0)
 {
-    printf("usage: %s [--cli] [--no-login] [--exec command] [--version]\n", argv0);
+    printf("usage: %s [--cli] [--no-login] [--exec command] [--service]\n"
+           "       [--web-port PORT] [--web-bind ADDR] [--version]\n"
+           "\n"
+           "  --service        run the full router on a normal Linux boot\n"
+           "                   (systemd, OpenRC, container, VM) instead of\n"
+           "                   PID 1; services and web stay in the background\n"
+           "  --web-port PORT  management UI port (default 80)\n"
+           "  --web-bind ADDR  management UI listen address (default any)\n",
+           argv0);
 }
 
 int main(int argc, char **argv)
 {
     const char *exec_cmd = NULL;
+    const char *web_bind = NULL;
+    int web_port = 0;
     int no_login = 0;
     int force_cli = 0;
-    int is_pid1 = (getpid() == 1);
+    int pid1 = (getpid() == 1);
+    int svc = 0;
     int i;
     char logpath[512];
 
@@ -98,6 +109,16 @@ int main(int argc, char **argv)
             no_login = 1;
         } else if (!strcmp(argv[i], "--cli")) {
             force_cli = 1;
+        } else if (!strcmp(argv[i], "--service")) {
+            svc = 1;
+        } else if (!strcmp(argv[i], "--web-port") && i + 1 < argc) {
+            web_port = atoi(argv[++i]);
+            if (web_port < 1 || web_port > 65535) {
+                fprintf(stderr, "bad --web-port: %s\n", argv[i]);
+                return 1;
+            }
+        } else if (!strcmp(argv[i], "--web-bind") && i + 1 < argc) {
+            web_bind = argv[++i];
         } else if (!strcmp(argv[i], "--exec") && i + 1 < argc) {
             exec_cmd = argv[++i];
             force_cli = 1;
@@ -108,11 +129,17 @@ int main(int argc, char **argv)
         }
     }
 
+    rw_service_mode = svc;
+    if (web_port > 0)
+        web_set_port(web_port);
+    if (web_bind != NULL)
+        web_set_bind(web_bind);
+
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stdin, NULL, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
 
-    if (is_pid1)
+    if (pid1)
         init_pid1();
 
     board_detect();
@@ -121,7 +148,7 @@ int main(int argc, char **argv)
     license_init();
     update_init();
     config_init_defaults();
-    if (is_pid1)
+    if (pid1)
         net_module_init();
 
     rw_log_set_console(0);
@@ -134,7 +161,7 @@ int main(int argc, char **argv)
         config_add_user("admin", "", "full", NULL);
     if (g_cfg.identity[0] == '\0')
         rw_strlcpy(g_cfg.identity, RW_NAME, sizeof(g_cfg.identity));
-    if (is_pid1 && config_has_default_password()) {
+    if ((pid1 || svc) && config_has_default_password()) {
         int u;
         for (u = 0; u < g_cfg.nusers; u++) {
             rw_user *usr = &g_cfg.users[u];
@@ -145,10 +172,12 @@ int main(int argc, char **argv)
                        usr->name, usr->name);
         }
     }
-    if (is_pid1) {
+    if (pid1 || svc) {
         config_apply_firewall();
+        config_apply_ipv6_firewall();
         config_bringup();
         config_apply_routes();
+        config_apply_ipv6();
         license_enforce();
         license_monitor_start();
         services_start();
@@ -168,7 +197,16 @@ int main(int argc, char **argv)
         return rc == 0 ? 0 : 1;
     }
 
-    if (!is_pid1 || force_cli) {
+    if (svc && !force_cli) {
+        /* Service mode: background daemon, no console. The router keeps
+         * running until the init system or the user stops the process. */
+        rw_log(0, "system", "%s %s running as service on %s (%s)",
+               RW_NAME, RW_VERSION, g_board.name, g_board.arch);
+        for (;;)
+            pause();
+    }
+
+    if (!pid1 || force_cli) {
         if (!no_login) {
             char user[64];
             if (!cli_login(user, sizeof(user)))

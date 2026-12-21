@@ -7,25 +7,60 @@ RouterWR es un sistema de router **propio**, con una consola y un modelo de
 configuración inspirados en RouterOS. No contiene código de MikroTik y no
 necesita licencia de MikroTik.
 
-> **Estado real:** es una **base funcional v0.14**, no un clon completo de
-> RouterOS. La consola, la configuración, las interfaces, las direcciones IPv4,
-> el enrutamiento IPv4 real con multi-WAN y failover automático
+> **Estado real:** es una **base funcional v0.24**, no un clon completo de
+> RouterOS. La consola, la configuración, las interfaces, las direcciones IPv4
+> e **IPv6 dual-stack real** (fase 1: direcciones y rutas IPv6 en el kernel por
+> netlink, vecinos NDP y firewall IPv6; fase 2: `ping` IPv6,
+> `check-gateway=ping` IPv6, Router Advertisements con `/ipv6 nd`, cliente
+> DHCPv6 IA_NA/IA_PD con `/ipv6 dhcp-client` y NAT66 con
+> `/ipv6 firewall nat`), el enrutamiento IPv4 real con
+> multi-WAN y failover automático
 > (`check-gateway=ping`), los puentes, las VLAN, los usuarios, el firewall con
 > filtrado real, el NAT real (masquerade, src-nat y dst-nat con port
 > forwarding), el servidor y el cliente DHCP, los pools nombrados, el DNS con
-> caché y registros estáticos, el cliente NTP, las **licencias firmadas con
-> RSA-2048 ligadas al hardware**, las **actualizaciones desde los releases de
-> GitHub con verificación SHA-256** y una **interfaz web de gestión en TCP 80
-> que es una copia visual exacta de WebFig 7.17** ya funcionan. Winbox y una API
-> REST completa son los siguientes bloques. La tabla exacta está en
+> caché y registros estáticos, el cliente NTP, el logging configurable con
+> syslog UDP, el scheduler, el backup/restore real, Netwatch, el agente SNMP
+> v2c, las **licencias firmadas con RSA-2048 ligadas al hardware**, las
+> **actualizaciones desde los releases de GitHub con verificación SHA-256** y
+> una **interfaz web de gestión en TCP 80 que es una copia visual exacta de
+> WebFig 7.17** ya funcionan. El **mismo código se compila para siete
+> arquitecturas** (x86_64, MIPS BE, ARM64, ARMhf, i686, RISC-V y PowerPC) y
+> puede correr como `init` (PID 1) o como **servicio (`--service`) en cualquier
+> Linux**. Winbox, DHCPv6/SLAAC, HTTPS y una API REST completa son los
+> siguientes bloques. La tabla exacta está en
 > [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
-Probado en **QEMU Malta, MIPS big-endian**, con el kernel Linux 5.6.3 que ya
-usa el proyecto del ED500. El ED500 físico no se toca en esta fase.
+Probado en **QEMU Malta, MIPS big-endian** con el kernel Linux 5.6.3 que ya usa
+el proyecto del ED500, y los binarios de las otras seis arquitecturas en
+emulación de usuario (`qemu-user`). El ED500 físico no se toca en esta fase.
+
+## Multiplataforma y multiarquitectura
+
+```bash
+sh scripts/build-arch.sh              # x86_64, mips, arm64, armhf, i686, riscv64, powerpc
+python3 tests/arch_selftest.py        # 48 comprobaciones con qemu-user
+routerwr --service                    # router completo como servicio (root)
+routerwr --service --web-port 8080 --web-bind 127.0.0.1
+sudo sh scripts/install.sh            # /usr/sbin/routerwr + unidad systemd/OpenRC
+sudo sh scripts/install.sh --from dist --uninstall
+```
+
+- `--service` arranca firewall, interfaces, rutas, licencia, DHCP, DNS, NTP,
+  scheduler, netwatch, SNMP y web sin ser PID 1 (systemd, OpenRC, contenedor,
+  VM). Requiere root para tocar la red.
+- `--web-port` / `--web-bind` cambian el puerto (80 por defecto) y la dirección
+  de escucha de la web.
+- El auto-actualizador elige el asset de la arquitectura en ejecución
+  (`routerwr-arm64`, `routerwr-armhf`, `routerwr-i686`, `routerwr-riscv64`,
+  `routerwr-powerpc`, `routerwr-mips`, `routerwr-x86_64`).
+- `docs/PORTING.md` describe los binarios, el modo servicio y cómo añadir
+  perfiles de placa para hardware propio.
 
 ## Lo que ya funciona
 
-- Arranque como `init` de Linux (PID 1) en MIPS big-endian.
+- Arranque como `init` de Linux (PID 1) en MIPS big-endian o como servicio
+  (`--service`) en cualquier Linux (x86_64, ARM64, ARMhf, i686, RISC-V,
+  PowerPC, MIPS).
 - Login por consola: usuario `admin`, contraseña vacía en el primer arranque.
 - Consola por menús: `interface`, `ip`, `system`, `user`, `log`.
 - Navegación con `/`, `..`, `?`, `help`, historial con flechas.
@@ -41,6 +76,23 @@ usa el proyecto del ED500. El ED500 físico no se toca en esta fase.
   `export`/`import`. Las rutas conectadas y las dinámicas del DHCP cliente
   aparecen en `print`; las estáticas se reconcilian en el kernel sin dejar rutas
   huérfanas.
+- `/ipv6`: IPv6 dual-stack real con `/ipv6 address`, `/ipv6 route`,
+  `/ipv6 neighbor` (lectura de la tabla NDP del kernel), `/ipv6 firewall
+  filter` y `/ipv6 firewall nat` (NAT66: masquerade/src-nat/dst-nat con
+  `ip6tables` si el host lo tiene, degradando con aviso si no). Direcciones y
+  rutas IPv6 se aplican al kernel por netlink `AF_INET6` con reconciliación
+  sin estado (quitar o deshabilitar una entrada la retira del kernel),
+  forwarding IPv6 activo mientras hay IPv6 configurado, `print detail`/`print
+  where`/`export`/`import`/`move` y páginas web IPv6
+  (Addresses/Routes/Neighbors/Firewall con pestañas Filter/NAT).
+- **IPv6 fase 2**: `ping` detecta direcciones IPv6 (`::1`, globales) por CLI
+  y web; `/ipv6 route check-gateway=ping` sondea el gateway IPv6 y retira la
+  ruta tras dos fallos; `/ipv6 nd` envía Router Advertisements reales
+  (SLAAC: prefijo, MTU, prefijo on-link/autónomo, flags M/O, preferencia); e
+  `/ipv6 dhcp-client` obtiene dirección (IA_NA) y prefijo delegado (IA_PD)
+  por DHCPv6 real (UDP 546/547, DUID-LL, Rapid Commit, DNS), los instala en
+  el kernel como direcciones dinámicas y los retira al deshabilitar o borrar
+  el cliente. Páginas web IP → IPv6 ND e IPv6 DHCP Client.
 - **Multi-WAN con failover automático**: varias rutas por defecto con distinta
   `distance`; un hilo de salud hace ping ICMP al gateway (`check-gateway=ping`,
   2 fallos consecutivos → inactiva, 1 éxito → recuperada) y retira/instala la
@@ -78,17 +130,21 @@ usa el proyecto del ED500. El ED500 físico no se toca en esta fase.
   leases, DHCP, DNS estático y usuarios.
 - `/ip firewall filter move <n> destination=<m>` y el equivalente en NAT
   reordenan reglas y reaplican el firewall; la web tiene botones de subir/bajar.
-- Web con **Tools → Ping** real, **System → Password** para cambiar la contraseña
-  del usuario actual, tráfico Rx/Tx en vivo por interfaz, filtro de Log y Quick
-  Set con la disposición real de WebFig 7.17 (una columna, 900 px).
+- Web con **Tools → Ping**, Traceroute, DNS Lookup y Wake-on-LAN reales,
+  **System → Password** para cambiar la contraseña del usuario actual,
+  **System → Logging/Scheduler/Backup/SNMP**, **Tools → Netwatch**, tráfico Rx/Tx en vivo por interfaz,
+  filtro de Log y Quick Set con la disposición real de WebFig 7.17 (una
+  columna, 900 px).
 - `/ip dhcp-client`: cliente DHCP real; aplica dirección, máscara, gateway y
   DNS del servidor externo a la interfaz y a la tabla de rutas.
 - `/ip pool`: pools nombrados con rango IPv4; el servidor DHCP los acepta con
   `pool=<nombre>` o `address-pool=<nombre>`.
 - `/ip dns`: servidor DNS en UDP/TCP 53 con reenvío a upstreams y caché
   consultable con `/ip dns cache print`.
-- `/ip dns static`: registros A estáticos con TTL, wildcard `*.` simple y
-  respuesta NODATA para otros tipos; se responden de verdad en UDP y TCP.
+- `/ip dns static`: registros **A, AAAA, CNAME, NS, MX y TXT** con TTL,
+  wildcard `*.` simple y respuesta NODATA para otros tipos; se responden de
+  verdad en UDP y TCP (CNAME contesta a cualquier consulta del nombre, ANY
+  devuelve todos los registros, MX usa `address="<preferencia> <host>"`).
 - `/system ntp client`: cliente SNTP real en UDP 123 con `enabled`, `servers`,
   estado `synced/status/server/stratum/last-sync` y ajuste del reloj del
   sistema.
@@ -99,10 +155,16 @@ usa el proyecto del ED500. El ED500 físico no se toca en esta fase.
   140 px con `#nav-menu`; `#page.grid`; Quick Set y Terminal ocultando la
   sidebar. Las pantallas usan las clases y el DOM de WebFig: `.wndw`,
   `.wndw--titlebar`, `.wndw--tools`, `.table`, `.form--item-width`, `.acc`,
-  `.f-item`, `.form--confirm`, `.toolbar`, `.terminal`. La capa visual usa la hoja
-  de estilos, fuentes e iconos reales de WebFig 7.17 capturados de CHR; el
-  logo, el título, el HTML, el JavaScript, la API y la lógica son propios de
-  RouterWR (marca RouterWR en login/cabecera y `/export`). Endurecimiento web:
+  `.f-item`, `.form--confirm`, `.toolbar`, `.terminal`. La hoja de estilos e
+  iconos vienen de WebFig 7.17 capturados de CHR; la tipografía es **Inter
+  variable** (OFL, subconjunto latino) incrustada en `app.css` como `woff2`
+  base64, así que la interfaz no depende de fuentes del sistema ni de Internet
+  y los acentos y símbolos se ven igual en cualquier equipo. El logo, la página
+  de login, el HTML, el JavaScript, la API y la lógica son propios de RouterWR:
+  login rediseñado (fondo oscuro con rejilla, tarjeta blanca, marca SVG propia
+  con la "R" de rutas, botón de mostrar/ocultar contraseña y pie con
+  "Offline licensing · Free updates"), marca RouterWR en cabecera
+  (`#logo`) y `/export`. Endurecimiento web:
   cabeceras `X-Frame-Options: DENY`, CSP, `Referrer-Policy: no-referrer`,
   `Permissions-Policy` y `nosniff`; POST de otro origen rechazado con 403;
   bloqueo de 60 s tras 5 fallos de login (HTTP 429); usuarios `group=read`
@@ -113,13 +175,15 @@ usa el proyecto del ED500. El ED500 físico no se toca en esta fase.
   Quick Set, Search, Interfaces (Interface/Ethernet/VLAN), Bridge
   (Bridge/Ports), IP (ARP, Addresses, DHCP Client, DHCP Server con
   DHCP/Networks/Leases, DNS con Settings/Static/Cache, Firewall con Filter
-  Rules/NAT/Address Lists, Pool, Routes), System (Export, Identity, License,
-  NTP Client, Password, Resources, Update, Users), Log, Tools → Ping y
-  Terminal.
+  Rules/NAT/Address Lists, Pool, Routes), System (Backup, Export, Identity,
+  License, Logging con Rules/Actions, NTP Client, Password, Resources,
+  Scheduler, SNMP, Update, Users), Log, Tools → Ping, Traceroute, DNS Lookup,
+  Wake-on-LAN, Netwatch y Terminal.
 - **API HTTP mínima**: `/api/state`, `/api/exec`, `/api/export`, `/login` y
   `/logout`. La misma sesión web protege la API. `/api/state` incluye user,
   resources, logs, arp, users, nat, addrLists, bridgePorts, dnsCache, pools,
-  dnsStatic, dhcpNetworks y ntp, además de interfaces con tráfico, velocidad, dúplex y
+  dnsStatic, dhcpNetworks, ntp, logging, scheduler, backups, snmp y netwatch, además de
+  interfaces con tráfico, velocidad, dúplex y
   estado. `/api/exec`
   devuelve `ok` y `output` con lo que imprime la consola.
 - **Terminal web real**: ejecuta comandos de RouterWR y muestra la salida en la
@@ -127,8 +191,9 @@ usa el proyecto del ED500. El ED500 físico no se toca en esta fase.
 - `/ip arp`: tabla ARP real del kernel, en modo lectura.
 - `/system license`: `print` (estado, id, titular, nivel, `access`,
   `effective-level`, features efectivas, hardware licenciado, `software-id`,
-  `trial-remaining` y caducidad), `import key=...|file=...|<posición>`,
-  `remove` y `revoke key=...|file=...|<posición>` (token de revocación offline).
+  `trial-remaining` y caducidad), `import key=...|file=...|<posición>` y
+  `remove`. No existe revocación: una licencia firmada válida para este equipo
+  sigue siendo válida hasta su caducidad.
   La clave se guarda en `routerwr.lic` junto a la configuración; una clave
   inválida conserva el archivo pero no concede ninguna feature. Sin licencia hay
   24 h de prueba completa y después el router queda bloqueado.
@@ -138,8 +203,37 @@ usa el proyecto del ED500. El ED500 físico no se toca en esta fase.
   en staging (`staged-status: installed`) y en el siguiente arranque lo aplica
   al destino (`staged-status: active`). Las actualizaciones son **gratis para
   todo el mundo**: `check-for-updates` e `install` no dependen de la licencia
-  (funcionan sin licencia, con licencia revocada o caducada).
-- `/system identity`, `resource`, `clock`, `routerboard`, `logging`, `backup`.
+  (funcionan sin licencia, con licencia caducada o en router bloqueado).
+- `/system identity`, `resource`, `clock`, `routerboard`.
+- `/system logging`: reglas `topics` → `action` con prefijo, `comment` y
+  `disabled`; acciones `memory`, `disk` y `remote` (syslog UDP RFC 3164 con
+  `remote-address=IP[:puerto]` y `syslog-facility=kern|user|daemon|local0..local7`);
+  rotación del fichero a `.old` al pasar de 256 KiB. `add`, `set`, `remove`,
+  `enable`, `disable`, `print`, `print detail`, `print where`, `export` e
+  `import`; acciones y reglas tienen páginas propias en System → Logging.
+- `/system backup`: `save name=...` escribe `routerwr-<name>.conf` junto a la
+  configuración, `load name=...` restaura la configuración en caliente
+  (direcciones, bridges, VLANs, firewall, rutas y servicios), `remove` y
+  `print` con tamaño y fecha; página System → Backup con `Restore` por fila.
+- `/system scheduler`: tareas con intervalo compuesto (`1m30s`, `1d2h`, `w`) y
+  `on-event` ejecutado en segundo plano cada segundo, con `runs`, `last-run` y
+  `next-run`; `add`, `set`, `remove`, `enable`, `disable`, `print`, `export` e
+  `import`, y página System → Scheduler.
+- `/tool traceroute`, `/tool dns-lookup` y `/tool wol`, con páginas propias en
+  Tools.
+- `/tool netwatch`: monitorización de hosts con ping ICMP periódico
+  (`interval` compuesto, 1s..1d, 30s por defecto), estado `up`/`down`/`unknown`,
+  contadores `checks`/`up`/`down`, `since`, `last-check`, `up-script` y
+  `down-script` ejecutados al cambiar de estado (en segundo plano, vía
+  `cli_exec_line_quiet`), logs en el topic `netwatch`, `add`, `set`, `remove`,
+  `enable`, `disable`, `print detail`, `export`/`import`; página Tools → Netwatch.
+- `/snmp`: agente SNMPv2c de solo lectura por UDP (desactivado por defecto,
+  puerto 161, comunidad `public`, `contact`, `location`); responde GET,
+  GETNEXT y GETBULK sobre MIB-II básica (`system`: sysDescr, sysObjectID,
+  sysUpTime, sysContact, sysName, sysLocation, sysServices; e `interfaces`:
+  ifIndex, ifDescr, ifType, ifMtu, ifSpeed, ifPhysAddress, ifAdminStatus,
+  ifOperStatus, ifInOctets, ifOutOctets) con contadores reales, ignora
+  comunidades incorrectas y rechaza SET con `notWritable`; página System → SNMP.
 - `/user`: alta, cambio de contraseña, grupos, habilitar/deshabilitar.
 - Configuración de texto en `/etc/routerwr.conf` (en el ED500, si existe
   `/flash/rw`, en `/flash/rw/routerwr/routerwr.conf`), guardado atómico y
@@ -185,6 +279,16 @@ sh scripts/build.sh
 sh scripts/qemu-run.sh
 ```
 
+Para las demás arquitecturas (ARM64, ARMhf, i686, RISC-V, PowerPC) y el modo
+servicio:
+
+```bash
+sh scripts/build-arch.sh                  # todas las toolchains disponibles
+RW_NO_INITRAMFS=1 sh scripts/build-arch.sh
+python3 tests/arch_selftest.py            # ejecuta cada binario con qemu-user
+./out/routerwr-x86_64 --service --web-port 8080 --web-bind 127.0.0.1
+```
+
 Login inicial:
 
 ```text
@@ -203,12 +307,17 @@ python3 scripts/qemu-demo.py
 
 El registro de la consola queda en `out/qemu-demo.log`; las pruebas de red
 escriben `out/qemu-net-demo-tap.log`, `out/qemu-net-demo-socket.log` y
-`out/qemu-multiwan-demo.log`. Resultado actual: **264 PASS, 0 FAIL**
-(v0.16.0, 2026-12-17), incluyendo `connection-state` en filtros (bloqueo real
-de ping con `-m state`), reserva DHCP estática entregada a un cliente real
-fuera del pool, marca RouterWR en la web, cabeceras de seguridad, POST
-cross-origin rechazado, usuario `read` sin permiso de ejecución y bloqueo del
-login tras fallos. Registro: `out/qemu-demo-run.log`.
+`out/qemu-multiwan-demo.log`. Resultado actual: **294 PASS, 0 FAIL**
+(v0.24.0, 2026-12-21), incluyendo `connection-state` en filtros, reserva DHCP
+estática entregada a un cliente real fuera del pool, registros DNS estáticos
+A/AAAA/CNAME/NS/MX/TXT, alta/baja IPv6 (dirección, ruta, regla de firewall,
+`/ipv6 nd`, `/ipv6 dhcp-client` y NAT66) por la API web, cabeceras de
+seguridad, POST cross-origin rechazado, usuario `read` sin permiso de
+ejecución y bloqueo del login tras fallos. Registro: `out/qemu-demo-run.log`.
+Las pruebas de host incluyen `tests/ipv6_selftest.py` (68 checks en
+`unshare -n`, red IPv6 real por netlink), `tests/ipv6_phase2_selftest.py`
+(74 checks en `unshare -n`: ping IPv6, RA real capturado, DHCPv6,
+`check-gateway=ping` y NAT66) y `tests/dns_selftest.py` (29 checks).
 
 La prueba de red crea un puente temporal en el host con dos TAP y conecta dos
 QEMU Malta: RouterWR y un cliente BusyBox real (`udhcpc`, `ping`, `nslookup`,
@@ -289,8 +398,7 @@ reflejan el estado real del router:
   salida.
 - **System**: Export (descarga), Identity, License (estado, id, titular, nivel,
   Access, Effective Level, Trial Remaining, features, hardware, caducidad;
-  importar clave, quitar y Revocation Token con Load from file / Apply
-  Revocation), NTP Client (Enabled, Servers, Status, Synced, Synced Server,
+  importar clave y quitar), NTP Client (Enabled, Servers, Status, Synced, Synced Server,
   Synced Stratum, Last Sync), Password (New/Confirm), Resources (uptime,
   memoria, CPU, disco, arquitectura, placa, versión) y Update (versión
   instalada, última disponible, estado, staged, "Updates: Free for everyone" y
@@ -405,32 +513,21 @@ Niveles y features (aplicadas de verdad por el backend):
   nada.
 - **Actualizaciones gratis para todo el mundo**: `check-for-updates` e
   `install` no dependen de la licencia (funcionan sin licencia o con una
-  licencia revocada/caducada).
+  licencia caducada).
 
 Sin licencia: el router arranca con **24 h de prueba completa** (todas las
 features, como `pro`), guardadas en `routerwr.trial`. Pasadas las 24 h queda
 `access: locked`: `ip_forward` a 0, todas las features a 0, firewall/NAT se
 vacían, DHCP/DNS dejan de responder y `check-gateway` se ignora. CLI y web
-siguen accesibles para importar una licencia o una revocación.
+siguen accesibles para importar una licencia.
 
 Endurecimiento de licencias:
 
 - La licencia se reverifica desde disco en cada acción privilegiada y un hilo
   (`license_monitor_thread`) recarga y reaplica el enforcement cada 2 s, así que
-  un cambio de licencia/revocación se nota en caliente.
+  un cambio de licencia se nota en caliente.
 - Anti-rollback de reloj: `routerwr.seen` guarda el último instante visto y la
   caducidad y el trial nunca se evalúan con un reloj anterior (margen 300 s).
-- Revocación offline: tokens `RW-REV1.<payload>.<firma>` firmados con la clave
-  de licencias. El payload es `v=1;before=<unix>` (todo lo emitido hasta esa
-  fecha) y/o `v=1;id=<license-id>`. Se aplican con
-  `/system license revoke key=...|file=...` o desde System → License
-  (Revocation Token / Apply Revocation), se guardan en `routerwr.revoked`
-  (ids) y `routerwr.revoked-before` (unix) y no necesitan red. Una licencia con
-  `issued <= revoked-before` o cuyo id esté en la lista pasa a
-  `status: revoked` y pierde nivel y features.
-- Las líneas `revoke <license-id>` y `revoke-before <unix>` de un manifiesto de
-  actualización firmado (`SHA256SUMS`) se aplican igualmente al comprobar,
-  instalar o aplicar en arranque.
 - En builds `RW_RELEASE=1` no existen overrides de entorno (`ROUTERWR_HWID`,
   `ROUTERWR_ROOT`, URL/asset/target de update, `rw.update_url=`,
   `ROUTERWR_TRIAL_START`, `rw.trial_start=`).
@@ -441,10 +538,6 @@ python3 tools/license.py sign --key tests/keys/test-key.json \
     --holder "Test" --hw 0123456789abcdef --level pro --expires 0
 # --level free|basic|pro; --id es opcional (RW-YYYYMMDD-XXXXXX);
 # --hw acepta 0123-4567-89ab-cdef
-# Revocar sin red (id concreto o todo lo emitido hasta una fecha):
-python3 tools/license.py revoke --key keys/signing-key.json --id RW-2026-0001
-python3 tools/license.py revoke-all --key keys/signing-key.json --before 1797516274
-python3 tools/license.py verify-revocation --key keys/signing-key.json --file revoke.rev
 ```
 
 Claves privadas offline (no versionadas, en `keys/`, ignorada por git):
@@ -459,7 +552,6 @@ locales y de test también aceptan `tests/keys/test-key.json` y
 /system license print
 /system license import key=RW1....      # CLI; or web: System > License > Load from file... / paste
 /system license remove
-/system license revoke key=RW-REV1....   # web: System > License > Revocation Token
 /system package update print
 /system package update check-for-updates
 /system package update install
@@ -477,9 +569,7 @@ Integridad de actualizaciones (no depende de TLS): cada release debe publicar
 con `src/update_prod_key.h` antes de leer los checksums; después compara el
 SHA-256 del binario descargado y, al arrancar, `update_boot_apply()` vuelve a
 verificar el manifiesto firmado y el hash del binario staged antes de
-reemplazar el ejecutable. Las líneas `revoke <license-id>` y
-`revoke-before <unix>` del manifiesto firmado se aplican a la lista de
-revocación. Un release sin `.sig` o con firma
+reemplazar el ejecutable. Un release sin `.sig` o con firma
 inválida no se instala (TLS solo protege la confidencialidad, no la
 autenticidad).
 
@@ -513,7 +603,7 @@ Detalle: [docs/PORTING.md](docs/PORTING.md).
 |---|---|
 | `src/board.c` | Detección de placa, serie y mapa de puertos (HAL). |
 | `src/rsa.c` | Verificación RSA-2048 PKCS#1 v1.5 SHA-256 en C puro (licencias y manifiestos). |
-| `src/license.c` | Licencias, hardware-id, revocación, anti-rollback de reloj y persistencia. |
+| `src/license.c` | Licencias, hardware-id, trial/bloqueo, anti-rollback de reloj y persistencia. |
 | `src/update.c` | Check/install/apply de actualizaciones, manifiesto firmado y SHA-256. |
 | `src/net.c` | Interfaces, bridge, VLAN, IP, rutas, vecinos, ping y módulos. |
 | `src/config.c` | Modelo, replay, guardado, export y backend de firewall. |
@@ -524,6 +614,13 @@ Detalle: [docs/PORTING.md](docs/PORTING.md).
 | `src/commands.c` | Comandos y tablas de `print`. |
 | `scripts/mkweb.py` | Genera `src/web_assets.c` y `src/web_assets.h` desde `web/`. |
 | `scripts/build.sh` | Build host + MIPS + initramfs de router y cliente. |
+| `scripts/build-arch.sh` | Build estático para todas las arquitecturas disponibles (x86_64, mips, arm64, armhf, i686, riscv64, powerpc). |
+| `scripts/install.sh` | Instala el binario de la arquitectura en ejecución como servicio (systemd/OpenRC). |
+| `scripts/routerwr.service` | Unidad systemd de referencia para `--service`. |
+| `tests/arch_selftest.py` | Ejecuta cada binario multiarquitectura con `qemu-user`. |
+| `tests/ipv6_selftest.py` | IPv6 dual-stack real en `unshare -n`: netlink, NDP, `--service`, API web e `ip6tables` si existe. |
+| `tests/ipv6_phase2_selftest.py` | IPv6 fase 2 en `unshare -n`: ping IPv6, RA real (AF_PACKET), DHCPv6 cliente, `check-gateway=ping` IPv6, NAT66 y API web. |
+| `tests/dns_selftest.py` | Registros DNS estáticos reales en `unshare -n` sobre UDP/TCP 53. |
 | `scripts/build-nat-modules.sh` | Compila los módulos NAT del kernel Malta en `out/nat-modules/`. |
 | `scripts/qemu-demo.py` | Suite QEMU; al final ejecuta la prueba de red. |
 | `scripts/qemu-net-demo.py` | DHCP/DNS/NAT de extremo a extremo con dos QEMU. |

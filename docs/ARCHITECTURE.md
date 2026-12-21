@@ -52,9 +52,36 @@ sistema.
   (`SO_BINDTODEVICE`) para el monitor de salud.
 - **Vecinos ARP**: netlink `RTM_NEWNEIGH`; el servidor DHCP fija el vecino del
   cliente con su MAC para evitar un ARP innecesario.
+- **IPv6**: `RTM_NEWADDR`/`RTM_DELADDR` y `RTM_NEWROUTE`/`RTM_DELROUTE` con
+  `AF_INET6` (direcciones y rutas IPv6 reales), `RTM_GETROUTE` para volcar la
+  tabla IPv6 del kernel (`net_route6_list()`), `RTM_GETNEIGH` con `AF_INET6`
+  para la caché NDP (`net_ndp_list()`, solo lectura), `getifaddrs()` para
+  enumerar direcciones IPv6 vivas (`net_ipv6_addr_list()`) y sysctls
+  `/proc/sys/net/ipv6/conf/{all,default}/forwarding` para el reenvío
+  (`net_ipv6_forward_set()`). `config_apply_ipv6()` reconoce el estado desde
+  cero en cada pasada (añade lo que falta y elimina direcciones/rutas estáticas
+  que sobran, sin caché en memoria), de modo que la consola puntual, la
+  consola serie y el servicio web convergen al mismo resultado; activa el
+  forwarding mientras hay direcciones IPv6 aplicadas y el router no está
+  bloqueado por licencia. `net_ping6()` y `net_ping_gateway6()` envían ICMPv6
+  Echo crudo con bucle `poll` que filtra por tipo, id, secuencia y dirección
+  de origen (los sockets ICMPv6 crudos reciben también MLD/ND y respuestas de
+  otros hosts); `net_ping_gateway6()` ata el socket a la interfaz con
+  `SO_BINDTODEVICE` para el sondeo `check-gateway=ping` de rutas IPv6 (el tick
+  de salud las marca `reachable`/`unreachable` y reaplica las rutas).
+  `net_ra_send()` construye y envía Router Advertisements ICMPv6 134 crudos
+  (hop limit 255, `ff02::1`, flags M/O, MTU, SLLA y PIO) desde el hilo
+  `ra_thread` de `services.c`.
+- **DHCPv6 cliente**: `dhcp6_client_thread()` (en `services.c`) abre UDP
+  `[::]:546` atado a la interfaz, construye DUID-LL, IA_NA/IA_PD y Rapid
+  Commit, hace Solicit → Advertise → Request → Reply y guarda dirección,
+  prefijo, DNS y caducidad. Las direcciones aplicadas al kernel llevan
+  `dynamic=1` y `owner="dhcp6:<iface>"`; `config_apply_ipv6()` no las purga
+  en la reconciliación y `dhcp6_gc()` las retira cuando el cliente se
+  deshabilita o se borra.
 - **Bridge**: `SIOCBRADDBR`, `SIOCBRDELBR`, `SIOCBRADDIF`, `SIOCBRDELIF`.
 - **VLAN**: `SIOCSIFVLAN` y renombrado con `SIOCSIFNAME`.
-- **Ping**: socket ICMP crudo.
+- **Ping**: socket ICMP crudo (IPv4) e ICMPv6 crudo cuando el host contiene `:`.
 - **Módulos**: carga `.ko` con `finit_module` desde `/lib/modules`.
 
 El código de red solo modifica el sistema si RouterWR corre como PID 1 o si
@@ -123,10 +150,11 @@ configuración. Los hilos de servicios de red son:
   hace DISCOVER/OFFER/REQUEST/ACK, aplica dirección, ruta y DNS dinámicos, y
   renueva antes de que expire el lease.
 - `dns_udp_thread` y `dns_tcp_thread`: escuchan en 53, responden primero
-  `/ip dns static` (A/ANY, wildcard `*.` simple, NODATA para otros tipos),
-  reenvían a los upstreams configurados (estáticos o dinámicos del DHCP
-  cliente), guardan respuestas en una caché con TTL y responden SERVFAIL si no
-  hay upstream.
+  `/ip dns static` (A, AAAA, CNAME, NS, MX y TXT; ANY devuelve todo; wildcard
+  `*.` simple; NODATA para otros tipos; `dns_static_answer()` construye cada
+  RR con `dns_put_rr()` y `dns_encode_name()`), reenvían a los upstreams
+  configurados (estáticos o dinámicos del DHCP cliente), guardan respuestas en
+  una caché con TTL y responden SERVFAIL si no hay upstream.
 - `ntp_thread`: cliente SNTP en UDP 123. Consulta los servidores de
   `/system ntp client`, guarda `synced/status/server/stratum/last-sync` y fija
   el reloj del sistema con `settimeofday` cuando la respuesta es válida.
@@ -258,6 +286,24 @@ ese `nf_conntrack` (los IDs de extensión deben coincidir con `nf_nat`) y añade
 `xt_tcpudp` y `xt_state`; `net_module_init()` en `src/net.c` carga `nf_nat`,
 `iptable_nat`, `xt_nat`, `xt_MASQUERADE` e `ipt_MASQUERADE` en ese orden. Sin
 esos módulos, las reglas NAT se guardan y exportan, pero no se aplican.
+
+El **firewall IPv6** (`/ipv6 firewall filter`, `config_apply_ipv6_firewall()`)
+reutiliza la misma vía: vacía la tabla `filter` de `ip6tables` (políticas
+ACCEPT), y por cada regla habilitada añade `-t filter -A CHAIN` con
+`-s`/`-d`, `-p`, `--dport`, `-m state --state`, `-i`/`-o` y `-j`. El binario
+`iptables` de la imagen es multi-call: `rw_run_path(path, "ip6tables", ...)`
+lanza el mismo ejecutable con `argv[0] = "ip6tables"` y el kernel escoge la
+familia IPv6. Si no hay backend `ip6tables` legacy funcional se registra un
+aviso una vez y las reglas IPv6 quedan guardadas y exportadas sin aplicar. El
+firewall IPv6 está gateado por la feature `firewall` de la licencia.
+
+El **NAT66** (`/ipv6 firewall nat`, misma función) añade tras el filtro la
+tabla `nat` de `ip6tables`: vacía `PREROUTING`/`POSTROUTING`, las reglas
+`dstnat` van a `PREROUTING` y las `srcnat` a `POSTROUTING` con
+`MASQUERADE`/`SNAT`/`DNAT`. Está gateado por las features `firewall` y `nat`;
+si la tabla `nat` no existe en el backend se registra un aviso una vez
+(`IPv6 NAT table unavailable; NAT66 rules are stored but not applied`) y las
+reglas quedan guardadas.
 
 Esto es un **puente temporal**. El objetivo es un backend propio por netlink,
 sin depender de un binario externo. El ED500 necesitará además un kernel con

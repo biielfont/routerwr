@@ -98,6 +98,15 @@ const char *update_asset_name(void)
         rw_strlcpy(name, "routerwr-x86_64", sizeof(name));
     else if (!strcmp(g_board.arch, "aarch64") || !strcmp(g_board.arch, "arm64"))
         rw_strlcpy(name, "routerwr-arm64", sizeof(name));
+    else if (rw_starts(g_board.arch, "armv") || rw_starts(g_board.arch, "arm"))
+        rw_strlcpy(name, "routerwr-armhf", sizeof(name));
+    else if (!strcmp(g_board.arch, "i386") || !strcmp(g_board.arch, "i486") ||
+             !strcmp(g_board.arch, "i586") || !strcmp(g_board.arch, "i686"))
+        rw_strlcpy(name, "routerwr-i686", sizeof(name));
+    else if (!strcmp(g_board.arch, "riscv64"))
+        rw_strlcpy(name, "routerwr-riscv64", sizeof(name));
+    else if (rw_starts(g_board.arch, "ppc") || rw_starts(g_board.arch, "powerpc"))
+        rw_strlcpy(name, "routerwr-powerpc", sizeof(name));
     else
         rw_strlcpy(name, "routerwr-host", sizeof(name));
     return name;

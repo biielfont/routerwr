@@ -22,6 +22,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -36,16 +37,27 @@
 #define WEB_LOGIN_MAX_FAILS 5
 #define WEB_LOGIN_LOCK_SECS 60
 
-/* Login throttling state. The web server handles one connection at a time,
- * so plain statics are enough. */
+/* Login throttling state, guarded by g_session_lock. */
 static int g_login_fails;
 static time_t g_login_lock_until;
+static pthread_mutex_t g_login_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Per-connection keep-alive flag (each connection runs in its own thread). */
+static _Thread_local int t_keepalive = 0;
+#define WEB_MAX_CONNS 16
+#define WEB_IDLE_TIMEOUT 20
+static int g_web_active;
+static pthread_mutex_t g_web_active_mu = PTHREAD_MUTEX_INITIALIZER;
 
 typedef struct {
     int used;
     char token[33];
     char user[32];
     time_t expires;
+    cli_term_t *term;
+    pthread_mutex_t term_mu;
+    int mu_init;
+    unsigned gen;
 } web_session;
 
 static web_session g_sessions[WEB_SESSIONS];
@@ -169,23 +181,44 @@ static void send_response(int fd, int code, const char *reason,
                  "Server: RouterWR\r\n"
                  "Content-Type: %s\r\n"
                  "Content-Length: %zu\r\n"
-                 "Connection: close\r\n"
+                 "Connection: %s\r\n"
+                 "%s"
                  "X-Content-Type-Options: nosniff\r\n"
                  "X-Frame-Options: DENY\r\n"
                  "Referrer-Policy: no-referrer\r\n"
                  "Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n"
                  "Content-Security-Policy: default-src 'self'; img-src 'self' data:; "
+                 "font-src 'self' data:; "
                  "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
                  "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
                  "form-action 'self'\r\n"
                  "%s"
                  "\r\n",
-                 code, reason, ctype, body_len, extra ? extra : "");
+                 code, reason, ctype, body_len,
+                 t_keepalive ? "keep-alive" : "close",
+                 t_keepalive ? "Keep-Alive: timeout=20, max=1000\r\n" : "",
+                 extra ? extra : "");
     if (n < 0)
         return;
     send_all(fd, hdr, (size_t)n);
     if (body != NULL && body_len > 0)
         send_all(fd, body, body_len);
+}
+
+static void send_304(int fd, const char *etag)
+{
+    char hdr[512];
+    int n = snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.1 304 Not Modified\r\n"
+                     "Server: RouterWR\r\n"
+                     "ETag: %s\r\n"
+                     "Cache-Control: no-cache\r\n"
+                     "Connection: %s\r\n"
+                     "%s\r\n",
+                     etag, t_keepalive ? "keep-alive" : "close",
+                     t_keepalive ? "Keep-Alive: timeout=20, max=1000\r\n" : "");
+    if (n > 0)
+        send_all(fd, hdr, (size_t)n);
 }
 
 static void send_text(int fd, int code, const char *reason, const char *ctype,
@@ -246,10 +279,12 @@ static void send_json_error(int fd, int code, const char *message)
     jbuf b = { 0 };
     char extra[] = "Cache-Control: no-store\r\n";
 
-    if (json_key(&b, "ok") < 0 ||
+    if (jbuf_add(&b, "{", 1) < 0 ||
+        json_key(&b, "ok") < 0 ||
         jbuf_printf(&b, "false,") < 0 ||
         json_key(&b, "error") < 0 ||
-        json_str(&b, message) < 0) {
+        json_str(&b, message) < 0 ||
+        jbuf_add(&b, "}", 1) < 0) {
         free(b.p);
         send_text(fd, 500, "Internal Server Error", "application/json",
                   "{\"ok\":false}", extra);
@@ -373,6 +408,17 @@ static int session_new(const char *user, char token[33])
     pthread_mutex_lock(&g_session_lock);
     for (i = 0; i < WEB_SESSIONS; i++) {
         if (!g_sessions[i].used || g_sessions[i].expires <= now) {
+            if (!g_sessions[i].mu_init) {
+                pthread_mutex_init(&g_sessions[i].term_mu, NULL);
+                g_sessions[i].mu_init = 1;
+            }
+            pthread_mutex_lock(&g_sessions[i].term_mu);
+            if (g_sessions[i].term != NULL) {
+                cli_term_destroy(g_sessions[i].term);
+                g_sessions[i].term = NULL;
+            }
+            g_sessions[i].gen++;
+            pthread_mutex_unlock(&g_sessions[i].term_mu);
             g_sessions[i].used = 1;
             rw_strlcpy(g_sessions[i].token, token, sizeof(g_sessions[i].token));
             rw_strlcpy(g_sessions[i].user, user, sizeof(g_sessions[i].user));
@@ -412,6 +458,13 @@ static void session_drop(const char *token)
     pthread_mutex_lock(&g_session_lock);
     for (i = 0; i < WEB_SESSIONS; i++) {
         if (g_sessions[i].used && !strcmp(g_sessions[i].token, token)) {
+            pthread_mutex_lock(&g_sessions[i].term_mu);
+            if (g_sessions[i].term != NULL) {
+                cli_term_destroy(g_sessions[i].term);
+                g_sessions[i].term = NULL;
+            }
+            g_sessions[i].gen++;
+            pthread_mutex_unlock(&g_sessions[i].term_mu);
             g_sessions[i].used = 0;
             break;
         }
@@ -532,11 +585,132 @@ static void state_ipv6(jbuf *b)
         json_key(b, "gateway"); json_str(b, r->gateway); jbuf_add(b, ",", 1);
         json_key(b, "iface"); json_str(b, r->iface); jbuf_add(b, ",", 1);
         json_key(b, "distance"); jbuf_printf(b, "%d", r->distance); jbuf_add(b, ",", 1);
+        json_key(b, "checkGateway"); json_str(b, r->check_gateway); jbuf_add(b, ",", 1);
+        json_key(b, "reachable"); jbuf_add(b, r->reachable ? "true" : "false", r->reachable ? 4 : 5); jbuf_add(b, ",", 1);
+        json_key(b, "comment"); json_str(b, r->comment); jbuf_add(b, ",", 1);
+        json_key(b, "active"); jbuf_add(b, r->active ? "true" : "false", r->active ? 4 : 5); jbuf_add(b, ",", 1);
+        json_key(b, "disabled"); jbuf_add(b, r->disabled ? "true" : "false", r->disabled ? 4 : 5);
+        jbuf_add(b, "}", 1);
+    }
+    jbuf_add(b, "],", 2);
+
+    jbuf_add(b, "\"ipv6Nd\":[", 10);
+    for (i = 0; i < g_cfg.nipv6_nd; i++) {
+        rw_ipv6_nd *d = &g_cfg.ipv6_nd[i];
+        if (i)
+            jbuf_add(b, ",", 1);
+        jbuf_add(b, "{", 1);
+        json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+        json_key(b, "iface"); json_str(b, d->iface); jbuf_add(b, ",", 1);
+        json_key(b, "prefix"); json_str(b, d->prefix); jbuf_add(b, ",", 1);
+        json_key(b, "raInterval"); jbuf_printf(b, "%d", d->ra_interval); jbuf_add(b, ",", 1);
+        json_key(b, "raLifetime"); jbuf_printf(b, "%d", d->ra_lifetime); jbuf_add(b, ",", 1);
+        json_key(b, "hopLimit"); jbuf_printf(b, "%d", d->hop_limit); jbuf_add(b, ",", 1);
+        json_key(b, "mtu"); jbuf_printf(b, "%d", d->mtu); jbuf_add(b, ",", 1);
+        json_key(b, "managed"); jbuf_add(b, d->managed ? "true" : "false", d->managed ? 4 : 5); jbuf_add(b, ",", 1);
+        json_key(b, "other"); jbuf_add(b, d->other ? "true" : "false", d->other ? 4 : 5); jbuf_add(b, ",", 1);
+        json_key(b, "reachableTime"); jbuf_printf(b, "%d", d->reachable_time); jbuf_add(b, ",", 1);
+        json_key(b, "retransTime"); jbuf_printf(b, "%d", d->retrans_time); jbuf_add(b, ",", 1);
+        json_key(b, "validLifetime"); jbuf_printf(b, "%d", d->valid_lifetime); jbuf_add(b, ",", 1);
+        json_key(b, "preferredLifetime"); jbuf_printf(b, "%d", d->preferred_lifetime); jbuf_add(b, ",", 1);
+        json_key(b, "autonomous"); jbuf_add(b, d->autonomous ? "true" : "false", d->autonomous ? 4 : 5); jbuf_add(b, ",", 1);
+        json_key(b, "onLink"); jbuf_add(b, d->on_link ? "true" : "false", d->on_link ? 4 : 5); jbuf_add(b, ",", 1);
+        json_key(b, "preference"); json_str(b, d->preference); jbuf_add(b, ",", 1);
+        json_key(b, "sent"); jbuf_printf(b, "%lu", d->sent); jbuf_add(b, ",", 1);
+        json_key(b, "comment"); json_str(b, d->comment); jbuf_add(b, ",", 1);
+        json_key(b, "disabled"); jbuf_add(b, d->disabled ? "true" : "false", d->disabled ? 4 : 5);
+        jbuf_add(b, "}", 1);
+    }
+    jbuf_add(b, "],", 2);
+
+    jbuf_add(b, "\"ipv6DhcpClients\":[", 19);
+    for (i = 0; i < g_cfg.ndhcp6_clients; i++) {
+        rw_dhcp6_client *c = &g_cfg.dhcp6_clients[i];
+        long long expires = 0;
+        time_t now = time(NULL);
+        if (i)
+            jbuf_add(b, ",", 1);
+        if (!c->disabled && c->has_lease && c->expires > now)
+            expires = (long long)(c->expires - now);
+        jbuf_add(b, "{", 1);
+        json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+        json_key(b, "interface"); json_str(b, c->interface); jbuf_add(b, ",", 1);
+        json_key(b, "request"); json_str(b, c->request); jbuf_add(b, ",", 1);
+        json_key(b, "prefixIface"); json_str(b, c->prefix_iface); jbuf_add(b, ",", 1);
+        json_key(b, "status"); json_str(b, c->status[0] ? c->status :
+                                        (c->disabled ? "disabled" : "searching"));
+        jbuf_add(b, ",", 1);
+        json_key(b, "address"); json_str(b, c->address); jbuf_add(b, ",", 1);
+        json_key(b, "prefix"); json_str(b, c->prefix); jbuf_add(b, ",", 1);
+        json_key(b, "dns"); json_str(b, c->dns); jbuf_add(b, ",", 1);
+        json_key(b, "expires"); jbuf_printf(b, "%lld", expires); jbuf_add(b, ",", 1);
+        json_key(b, "comment"); json_str(b, c->comment); jbuf_add(b, ",", 1);
+        json_key(b, "disabled"); jbuf_add(b, c->disabled ? "true" : "false", c->disabled ? 4 : 5);
+        jbuf_add(b, "}", 1);
+    }
+    jbuf_add(b, "],", 2);
+
+    jbuf_add(b, "\"ipv6Nats\":[", 12);
+    for (i = 0; i < g_cfg.nipv6_nats; i++) {
+        rw_nat *r = &g_cfg.ipv6_nats[i];
+        if (i)
+            jbuf_add(b, ",", 1);
+        jbuf_add(b, "{", 1);
+        json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+        json_key(b, "chain"); json_str(b, r->chain); jbuf_add(b, ",", 1);
+        json_key(b, "action"); json_str(b, r->action); jbuf_add(b, ",", 1);
+        json_key(b, "src"); json_str(b, r->src); jbuf_add(b, ",", 1);
+        json_key(b, "dst"); json_str(b, r->dst); jbuf_add(b, ",", 1);
+        json_key(b, "proto"); json_str(b, r->proto); jbuf_add(b, ",", 1);
+        json_key(b, "dstPort"); json_str(b, r->dst_port); jbuf_add(b, ",", 1);
+        json_key(b, "inIf"); json_str(b, r->in_if); jbuf_add(b, ",", 1);
+        json_key(b, "outIf"); json_str(b, r->out_if); jbuf_add(b, ",", 1);
+        json_key(b, "toAddr"); json_str(b, r->to_addr); jbuf_add(b, ",", 1);
         json_key(b, "comment"); json_str(b, r->comment); jbuf_add(b, ",", 1);
         json_key(b, "disabled"); jbuf_add(b, r->disabled ? "true" : "false", r->disabled ? 4 : 5);
         jbuf_add(b, "}", 1);
     }
     jbuf_add(b, "],", 2);
+
+    jbuf_add(b, "\"ipv6Filters\":[", 15);
+    for (i = 0; i < g_cfg.nipv6_filters; i++) {
+        rw_filter *f = &g_cfg.ipv6_filters[i];
+        if (i)
+            jbuf_add(b, ",", 1);
+        jbuf_add(b, "{", 1);
+        json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+        json_key(b, "chain"); json_str(b, f->chain); jbuf_add(b, ",", 1);
+        json_key(b, "action"); json_str(b, f->action); jbuf_add(b, ",", 1);
+        json_key(b, "src"); json_str(b, f->src); jbuf_add(b, ",", 1);
+        json_key(b, "dst"); json_str(b, f->dst); jbuf_add(b, ",", 1);
+        json_key(b, "proto"); json_str(b, f->proto); jbuf_add(b, ",", 1);
+        json_key(b, "dstPort"); json_str(b, f->dst_port); jbuf_add(b, ",", 1);
+        json_key(b, "inIf"); json_str(b, f->in_if); jbuf_add(b, ",", 1);
+        json_key(b, "outIf"); json_str(b, f->out_if); jbuf_add(b, ",", 1);
+        json_key(b, "connState"); json_str(b, f->conn_state); jbuf_add(b, ",", 1);
+        json_key(b, "comment"); json_str(b, f->comment); jbuf_add(b, ",", 1);
+        json_key(b, "disabled"); jbuf_add(b, f->disabled ? "true" : "false", f->disabled ? 4 : 5);
+        jbuf_add(b, "}", 1);
+    }
+    jbuf_add(b, "],", 2);
+
+    {
+        rw_ndp_entry list[RW_MAX_NDP];
+        int n = net_ndp_list(list, RW_MAX_NDP);
+        jbuf_add(b, "\"ipv6Neighbors\":[", 17);
+        for (i = 0; i < n; i++) {
+            if (i)
+                jbuf_add(b, ",", 1);
+            jbuf_add(b, "{", 1);
+            json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+            json_key(b, "address"); json_str(b, list[i].address); jbuf_add(b, ",", 1);
+            json_key(b, "mac"); json_str(b, list[i].mac); jbuf_add(b, ",", 1);
+            json_key(b, "state"); json_str(b, list[i].state); jbuf_add(b, ",", 1);
+            json_key(b, "iface"); json_str(b, list[i].iface);
+            jbuf_add(b, "}", 1);
+        }
+        jbuf_add(b, "],", 2);
+    }
 }
 
 static void state_dhcp(jbuf *b)
@@ -774,10 +948,188 @@ static void state_dns_static(jbuf *b)
         jbuf_add(b, "{", 1);
         json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
         json_key(b, "name"); json_str(b, d->name); jbuf_add(b, ",", 1);
+        json_key(b, "type"); json_str(b, d->type[0] ? d->type : "A"); jbuf_add(b, ",", 1);
         json_key(b, "address"); json_str(b, d->address); jbuf_add(b, ",", 1);
         json_key(b, "ttl"); jbuf_printf(b, "%d", d->ttl); jbuf_add(b, ",", 1);
         json_key(b, "comment"); json_str(b, d->comment); jbuf_add(b, ",", 1);
         json_key(b, "disabled"); jbuf_add(b, d->disabled ? "true" : "false", d->disabled ? 4 : 5);
+        jbuf_add(b, "}", 1);
+    }
+    jlit(b, "],");
+}
+
+static void state_logging(jbuf *b)
+{
+    int i, first = 1;
+    char lp[600];
+    long fsize = 0;
+    struct stat st;
+
+    rw_path("var/log/routerwr.log", lp, sizeof(lp));
+    if (stat(lp, &st) == 0)
+        fsize = (long)st.st_size;
+    jlit(b, "\"logging\":{\"rules\":[");
+    for (i = 0; i < g_cfg.nlog_rules; i++) {
+        rw_log_rule *r = &g_cfg.log_rules[i];
+        if (!first)
+            jbuf_add(b, ",", 1);
+        first = 0;
+        jbuf_add(b, "{", 1);
+        json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+        json_key(b, "topics"); json_str(b, r->topics); jbuf_add(b, ",", 1);
+        json_key(b, "action"); json_str(b, r->action); jbuf_add(b, ",", 1);
+        json_key(b, "prefix"); json_str(b, r->prefix); jbuf_add(b, ",", 1);
+        json_key(b, "comment"); json_str(b, r->comment); jbuf_add(b, ",", 1);
+        json_key(b, "disabled");
+        jbuf_add(b, r->disabled ? "true" : "false", r->disabled ? 4 : 5);
+        jbuf_add(b, "}", 1);
+    }
+    jlit(b, "],\"actions\":[");
+    first = 1;
+    for (i = 0; i < g_cfg.nlog_actions; i++) {
+        rw_log_action *a = &g_cfg.log_actions[i];
+        char addr[80] = "";
+        if (!first)
+            jbuf_add(b, ",", 1);
+        first = 0;
+        if (a->target == 2 && a->server[0] != '\0')
+            snprintf(addr, sizeof(addr), "%s:%d", a->server,
+                     a->port > 0 ? a->port : 514);
+        jbuf_add(b, "{", 1);
+        json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+        json_key(b, "name"); json_str(b, a->name); jbuf_add(b, ",", 1);
+        json_key(b, "target");
+        json_str(b, config_log_target_name(a->target)); jbuf_add(b, ",", 1);
+        json_key(b, "remoteAddress"); json_str(b, addr); jbuf_add(b, ",", 1);
+        json_key(b, "facility");
+        json_str(b, a->target == 2 ? config_syslog_facility_name(a->facility) : "");
+        jbuf_add(b, ",", 1);
+        json_key(b, "comment"); json_str(b, a->comment); jbuf_add(b, ",", 1);
+        json_key(b, "disabled");
+        jbuf_add(b, a->disabled ? "true" : "false", a->disabled ? 4 : 5);
+        jbuf_add(b, "}", 1);
+    }
+    jlit(b, "],");
+    json_key(b, "fileSize"); jbuf_printf(b, "%ld", fsize); jbuf_add(b, ",", 1);
+    json_key(b, "fileMax"); jbuf_printf(b, "%d", 256 * 1024);
+    jlit(b, "},");
+}
+
+static void state_scheduler(jbuf *b)
+{
+    int i, first = 1;
+    time_t now = time(NULL);
+
+    jlit(b, "\"scheduler\":[");
+    for (i = 0; i < g_cfg.nsched; i++) {
+        rw_sched *s = &g_cfg.sched[i];
+        char iv[32], last[32] = "", next[32] = "";
+        struct tm tmv;
+
+        rw_fmt_duration((uint64_t)s->interval, iv, sizeof(iv));
+        if (s->last_run > 0 && localtime_r(&s->last_run, &tmv) != NULL)
+            strftime(last, sizeof(last), "%Y-%m-%d %H:%M:%S", &tmv);
+        if (s->next_run > 0 && localtime_r(&s->next_run, &tmv) != NULL)
+            strftime(next, sizeof(next), "%Y-%m-%d %H:%M:%S", &tmv);
+        if (!first)
+            jbuf_add(b, ",", 1);
+        first = 0;
+        jbuf_add(b, "{", 1);
+        json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+        json_key(b, "name"); json_str(b, s->name); jbuf_add(b, ",", 1);
+        json_key(b, "interval"); jbuf_printf(b, "%d", s->interval); jbuf_add(b, ",", 1);
+        json_key(b, "intervalText"); json_str(b, iv); jbuf_add(b, ",", 1);
+        json_key(b, "onEvent"); json_str(b, s->on_event); jbuf_add(b, ",", 1);
+        json_key(b, "lastRun"); json_str(b, last); jbuf_add(b, ",", 1);
+        json_key(b, "nextRun"); json_str(b, next); jbuf_add(b, ",", 1);
+        json_key(b, "nextIn");
+        jbuf_printf(b, "%d", (!s->disabled && s->next_run > now)
+                    ? (int)(s->next_run - now) : -1);
+        jbuf_add(b, ",", 1);
+        json_key(b, "runs"); jbuf_printf(b, "%lu", s->runs); jbuf_add(b, ",", 1);
+        json_key(b, "comment"); json_str(b, s->comment); jbuf_add(b, ",", 1);
+        json_key(b, "disabled");
+        jbuf_add(b, s->disabled ? "true" : "false", s->disabled ? 4 : 5);
+        jbuf_add(b, "}", 1);
+    }
+    jlit(b, "],");
+}
+
+static void state_netwatch(jbuf *b)
+{
+    int i, first = 1;
+    time_t now = time(NULL);
+
+    jlit(b, "\"netwatch\":[");
+    for (i = 0; i < g_cfg.nnetwatch; i++) {
+        rw_netwatch *w = &g_cfg.netwatch[i];
+        char iv[32], since[32] = "", last[32] = "";
+        struct tm tmv;
+
+        rw_fmt_duration((uint64_t)w->interval, iv, sizeof(iv));
+        if (!w->disabled && w->status != 0 && w->since > 0)
+            rw_fmt_duration(w->since < now ? (uint64_t)(now - w->since) : 0,
+                            since, sizeof(since));
+        if (w->last_check > 0 && localtime_r(&w->last_check, &tmv) != NULL)
+            strftime(last, sizeof(last), "%Y-%m-%d %H:%M:%S", &tmv);
+        if (!first)
+            jbuf_add(b, ",", 1);
+        first = 0;
+        jbuf_add(b, "{", 1);
+        json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+        json_key(b, "host"); json_str(b, w->host); jbuf_add(b, ",", 1);
+        json_key(b, "interval"); jbuf_printf(b, "%d", w->interval); jbuf_add(b, ",", 1);
+        json_key(b, "intervalText"); json_str(b, iv); jbuf_add(b, ",", 1);
+        json_key(b, "status");
+        json_str(b, w->status == 1 ? "up" : w->status == 2 ? "down" : "unknown");
+        jbuf_add(b, ",", 1);
+        json_key(b, "since"); json_str(b, since); jbuf_add(b, ",", 1);
+        json_key(b, "lastCheck"); json_str(b, last); jbuf_add(b, ",", 1);
+        json_key(b, "checks"); jbuf_printf(b, "%lu", w->checks); jbuf_add(b, ",", 1);
+        json_key(b, "up"); jbuf_printf(b, "%lu", w->up_count); jbuf_add(b, ",", 1);
+        json_key(b, "down"); jbuf_printf(b, "%lu", w->down_count); jbuf_add(b, ",", 1);
+        json_key(b, "upScript"); json_str(b, w->up_script); jbuf_add(b, ",", 1);
+        json_key(b, "downScript"); json_str(b, w->down_script); jbuf_add(b, ",", 1);
+        json_key(b, "comment"); json_str(b, w->comment); jbuf_add(b, ",", 1);
+        json_key(b, "disabled");
+        jbuf_add(b, w->disabled ? "true" : "false", w->disabled ? 4 : 5);
+        jbuf_add(b, "}", 1);
+    }
+    jlit(b, "],");
+}
+
+static void state_snmp(jbuf *b)
+{
+    rw_snmp *s = &g_cfg.snmp;
+
+    jlit(b, "\"snmp\":{");
+    json_key(b, "enabled");
+    jbuf_add(b, s->enabled ? "true" : "false", s->enabled ? 4 : 5);
+    jbuf_add(b, ",", 1);
+    json_key(b, "port"); jbuf_printf(b, "%d", s->port); jbuf_add(b, ",", 1);
+    json_key(b, "community"); json_str(b, s->community); jbuf_add(b, ",", 1);
+    json_key(b, "contact"); json_str(b, s->contact); jbuf_add(b, ",", 1);
+    json_key(b, "location"); json_str(b, s->location);
+    jlit(b, "},");
+}
+
+static void state_backups(jbuf *b)
+{
+    rw_backup_info list[RW_MAX_BACKUPS];
+    int n = config_list_backups(list, RW_MAX_BACKUPS), i;
+
+    jlit(b, "\"backups\":[");
+    for (i = 0; i < n; i++) {
+        char when[32];
+        struct tm tmv;
+        if (i)
+            jbuf_add(b, ",", 1);
+        localtime_r(&list[i].mtime, &tmv);
+        strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &tmv);
+        jbuf_add(b, "{", 1);
+        json_key(b, "name"); json_str(b, list[i].name); jbuf_add(b, ",", 1);
+        json_key(b, "size"); jbuf_printf(b, "%ld", list[i].size); jbuf_add(b, ",", 1);
+        json_key(b, "created"); json_str(b, when);
         jbuf_add(b, "}", 1);
     }
     jlit(b, "],");
@@ -1070,6 +1422,11 @@ static int state_json(jbuf *b, const char *user)
     state_dns(b);
     state_dns_cache(b);
     state_dns_static(b);
+    state_logging(b);
+    state_scheduler(b);
+    state_netwatch(b);
+    state_snmp(b);
+    state_backups(b);
     state_ntp(b);
     state_addr_lists(b);
     state_firewall(b);
@@ -1086,12 +1443,55 @@ static int state_json(jbuf *b, const char *user)
     return 0;
 }
 
-static void handle_state(int fd, const char *user)
+/* Compact state for the periodic traffic poll: only what changes between
+ * refreshes (identity, uptime and interface byte counters). */
+static int state_json_light(jbuf *b)
+{
+    int i, first = 1;
+
+    config_lock();
+    jbuf_add(b, "{", 1);
+    json_key(b, "ok"); jbuf_add(b, "true", 4); jbuf_add(b, ",", 1);
+    json_key(b, "identity"); json_str(b, g_cfg.identity); jbuf_add(b, ",", 1);
+    json_key(b, "uptime");
+    jbuf_printf(b, "%llu", (unsigned long long)rw_uptime_sec());
+    jbuf_add(b, ",", 1);
+    jlit(b, "\"interfaces\":[");
+    for (i = 0; i < g_cfg.nifs; i++) {
+        rw_iface *ifp = &g_cfg.ifs[i];
+        int present = 0, up = 0;
+        uint64_t rx = 0, tx = 0;
+
+        net_if_counters(ifp->osname, &present, &up, &rx, &tx);
+        if (!first)
+            jbuf_add(b, ",", 1);
+        first = 0;
+        jbuf_add(b, "{", 1);
+        json_key(b, "name"); json_str(b, ifp->name); jbuf_add(b, ",", 1);
+        json_key(b, "present");
+        jbuf_add(b, present ? "true" : "false", present ? 4 : 5);
+        jbuf_add(b, ",", 1);
+        json_key(b, "up");
+        jbuf_add(b, up ? "true" : "false", up ? 4 : 5);
+        jbuf_add(b, ",", 1);
+        json_key(b, "rxBytes");
+        jbuf_printf(b, "%llu", (unsigned long long)rx);
+        jbuf_add(b, ",", 1);
+        json_key(b, "txBytes");
+        jbuf_printf(b, "%llu", (unsigned long long)tx);
+        jbuf_add(b, "}", 1);
+    }
+    jbuf_add(b, "]}", 2);
+    config_unlock();
+    return 0;
+}
+
+static void handle_state(int fd, const char *user, int light)
 {
     jbuf b = { 0 };
     char extra[] = "Cache-Control: no-store\r\n";
 
-    if (state_json(&b, user) != 0) {
+    if ((light ? state_json_light(&b) : state_json(&b, user)) != 0) {
         free(b.p);
         send_json_error(fd, 500, "out of memory");
         return;
@@ -1103,12 +1503,15 @@ static void handle_state(int fd, const char *user)
 static void handle_exec(int fd, const char *body, const char *user)
 {
     char cmd[WEB_BODY_MAX];
+    char want[8] = "";
     jbuf b = { 0 };
     int rc, capfd = -1, saved = -1;
+    int want_state;
     char *out = NULL;
     char extra[] = "Cache-Control: no-store\r\n";
     rw_user *u;
 
+    want_state = form_get(body, "state", want, sizeof(want)) && want[0] == '1';
     config_lock();
     u = config_find_user(user);
     if (u == NULL || u->disabled || !strcmp(u->group, "read")) {
@@ -1125,6 +1528,10 @@ static void handle_exec(int fd, const char *body, const char *user)
         send_json_error(fd, 400, "invalid cmd");
         return;
     }
+    /* stdout is process-wide: capture it under the shared CLI I/O lock so a
+     * concurrent web terminal cannot interleave with this command. The lock is
+     * recursive per thread, so cli_exec_line() may take it again. */
+    cli_io_lock();
     capfd = (int)syscall(SYS_memfd_create, "rw-exec", 0);
     if (capfd >= 0) {
         fflush(stdout);
@@ -1163,10 +1570,131 @@ static void handle_exec(int fd, const char *body, const char *user)
         }
         close(capfd);
     }
+    cli_io_unlock();
     jbuf_add(&b, "{\"ok\":", 6);
     jbuf_add(&b, rc == 0 ? "true" : "false", rc == 0 ? 4 : 5);
     jbuf_add(&b, ",\"output\":", 10);
     json_str(&b, out ? out : "");
+    if (want_state) {
+        jbuf_add(&b, ",\"state\":", 9);
+        state_json(&b, user);
+    }
+    jbuf_add(&b, "}", 1);
+    free(out);
+    send_response(fd, 200, "OK", "application/json", extra, b.p, b.len);
+    free(b.p);
+}
+
+static web_session *session_find_locked(const char *token)
+{
+    int i;
+
+    for (i = 0; i < WEB_SESSIONS; i++) {
+        if (g_sessions[i].used && !strcmp(g_sessions[i].token, token))
+            return &g_sessions[i];
+    }
+    return NULL;
+}
+
+static void handle_term(int fd, const char *body, const char *cookie, const char *user)
+{
+    char token[128], op[16], data[WEB_BODY_MAX];
+    char *out = NULL;
+    size_t out_len = 0;
+    int closed = 0, did_exec = 0;
+    jbuf b = { 0 };
+    char extra[] = "Cache-Control: no-store\r\n";
+    web_session *s;
+    rw_user *u;
+
+    config_lock();
+    u = config_find_user(user);
+    if (u == NULL || u->disabled) {
+        config_unlock();
+        send_json_error(fd, 403, "user disabled");
+        return;
+    }
+    config_unlock();
+    if (!cookie_get(cookie, "rw_sid", token, sizeof(token))) {
+        send_json_error(fd, 401, "not logged in");
+        return;
+    }
+    if (!form_get(body, "op", op, sizeof(op)))
+        rw_strlcpy(op, "in", sizeof(op));
+
+    /* Only the session table lookup uses g_session_lock; the terminal itself
+     * is serialized per session so a long command in one tab (e.g. ping) does
+     * not block other sessions or the rest of the router. */
+    /* Lock order is always session table -> per-session terminal. Once the
+     * terminal lock is held, the session cannot be reused (generation check
+     * under the table lock), so the pointer stays valid. */
+    pthread_mutex_lock(&g_session_lock);
+    s = session_find_locked(token);
+    if (s == NULL || !s->mu_init) {
+        pthread_mutex_unlock(&g_session_lock);
+        send_json_error(fd, 401, "not logged in");
+        return;
+    }
+    {
+        unsigned gen = s->gen;
+        int stale;
+        pthread_mutex_lock(&s->term_mu);
+        stale = !s->used || s->gen != gen;
+        pthread_mutex_unlock(&g_session_lock);
+        if (stale) {
+            pthread_mutex_unlock(&s->term_mu);
+            send_json_error(fd, 401, "not logged in");
+            return;
+        }
+        if (!strcmp(op, "close")) {
+            if (s->term != NULL) {
+                cli_term_destroy(s->term);
+                s->term = NULL;
+            }
+            pthread_mutex_unlock(&s->term_mu);
+            send_text(fd, 200, "OK", "application/json", "{\"ok\":true}", extra);
+            return;
+        }
+        if (!strcmp(op, "open") || s->term == NULL) {
+            if (s->term != NULL) {
+                cli_term_destroy(s->term);
+                s->term = NULL;
+            }
+            s->term = cli_term_create(user, 1, 1);
+            if (s->term == NULL) {
+                pthread_mutex_unlock(&s->term_mu);
+                send_json_error(fd, 500, "cannot open terminal");
+                return;
+            }
+            cli_io_lock();
+            cli_term_open(s->term, &out, &out_len);
+            closed = cli_term_is_closed(s->term);
+            cli_io_unlock();
+        } else if (!strcmp(op, "in")) {
+            data[0] = '\0';
+            (void)form_get(body, "d", data, sizeof(data));
+            cli_io_lock();
+            cli_term_feed(s->term, data, strlen(data), &out, &out_len, &did_exec);
+            closed = cli_term_is_closed(s->term);
+            if (closed) {
+                cli_term_destroy(s->term);
+                s->term = NULL;
+            }
+            cli_io_unlock();
+        } else {
+            pthread_mutex_unlock(&s->term_mu);
+            send_json_error(fd, 400, "invalid op");
+            return;
+        }
+        pthread_mutex_unlock(&s->term_mu);
+    }
+
+    jbuf_add(&b, "{\"ok\":true,\"data\":", 18);
+    json_str(&b, out ? out : "");
+    jbuf_add(&b, ",\"closed\":", 10);
+    jbuf_add(&b, closed ? "true" : "false", closed ? 4 : 5);
+    jbuf_add(&b, ",\"exec\":", 8);
+    jbuf_add(&b, did_exec ? "true" : "false", did_exec ? 4 : 5);
     jbuf_add(&b, "}", 1);
     free(out);
     send_response(fd, 200, "OK", "application/json", extra, b.p, b.len);
@@ -1213,13 +1741,18 @@ static void handle_login(int fd, const char *body)
     time_t now = time(NULL);
     int ok;
 
-    if (g_login_lock_until > now) {
-        char extra[64];
-        snprintf(extra, sizeof(extra), "Retry-After: %ld\r\nCache-Control: no-store\r\n",
-                 (long)(g_login_lock_until - now));
-        send_text(fd, 429, "Too Many Requests", "text/plain",
-                  "too many failed attempts; try again later\n", extra);
-        return;
+    pthread_mutex_lock(&g_login_mu);
+    {
+        time_t until = g_login_lock_until;
+        pthread_mutex_unlock(&g_login_mu);
+        if (until > now) {
+            char extra[64];
+            snprintf(extra, sizeof(extra), "Retry-After: %ld\r\nCache-Control: no-store\r\n",
+                     (long)(until - now));
+            send_text(fd, 429, "Too Many Requests", "text/plain",
+                      "too many failed attempts; try again later\n", extra);
+            return;
+        }
     }
     if (!form_get(body, "username", user, sizeof(user)) ||
         !form_get(body, "password", pass, sizeof(pass))) {
@@ -1230,21 +1763,29 @@ static void handle_login(int fd, const char *body)
     ok = config_check_password(user, pass);
     config_unlock();
     if (!ok) {
+        int locked_now = 0;
+
         login_log_name(user, safe, sizeof(safe));
+        pthread_mutex_lock(&g_login_mu);
         g_login_fails++;
         if (g_login_fails >= WEB_LOGIN_MAX_FAILS) {
             g_login_fails = 0;
             g_login_lock_until = now + WEB_LOGIN_LOCK_SECS;
+            locked_now = 1;
+        }
+        pthread_mutex_unlock(&g_login_mu);
+        if (locked_now)
             rw_log(1, "web", "too many failed logins for user %s; locked for %d seconds",
                    safe, WEB_LOGIN_LOCK_SECS);
-        } else {
+        else
             rw_log(1, "web", "failed login from web for user %s", safe);
-        }
         send_redirect(fd, "/login?error=1", NULL);
         return;
     }
+    pthread_mutex_lock(&g_login_mu);
     g_login_fails = 0;
     g_login_lock_until = 0;
+    pthread_mutex_unlock(&g_login_mu);
     if (!session_new(user, token)) {
         send_text(fd, 503, "Service Unavailable", "text/plain",
                   "too many sessions\n", NULL);
@@ -1265,41 +1806,21 @@ static int auth_request(const char *cookie, char *user, size_t usern)
     return session_check(token, user, usern);
 }
 
-static void web_handle(int fd)
+/* Handles one already-framed request: req holds the request line and headers
+ * followed by a NUL (the blank line terminator was overwritten), body points
+ * at the NUL-terminated request body. */
+static void web_dispatch(int fd, char *req, char *body)
 {
-    char req[WEB_REQ_MAX];
-    size_t len = 0;
-    char *hdr_end;
-    char *body;
     char method[8] = "", rawpath[512] = "", path[512] = "";
     char cookie[512] = "";
     char host[256] = "", origin[512] = "", referer[512] = "";
     char sec_fetch_site[32] = "";
+    char if_none_match[128] = "";
     char user[32] = "";
     int content_length = 0;
     char *p;
-    ssize_t r;
     int authed;
 
-    while (len < sizeof(req) - 1) {
-        r = recv(fd, req + len, sizeof(req) - 1 - len, 0);
-        if (r <= 0)
-            break;
-        len += (size_t)r;
-        req[len] = '\0';
-        if (strstr(req, "\r\n\r\n") != NULL)
-            break;
-    }
-    if (len == 0)
-        return;
-    req[len] = '\0';
-    hdr_end = strstr(req, "\r\n\r\n");
-    if (hdr_end == NULL) {
-        send_text(fd, 400, "Bad Request", "text/plain", "bad request\n", NULL);
-        return;
-    }
-    *hdr_end = '\0';
-    body = hdr_end + 4;
     if (sscanf(req, "%7s %511s", method, rawpath) != 2) {
         send_text(fd, 400, "Bad Request", "text/plain", "bad request\n", NULL);
         return;
@@ -1374,6 +1895,18 @@ static void web_handle(int fd)
                 vlen = sizeof(sec_fetch_site) - 1;
             memcpy(sec_fetch_site, h, vlen);
             sec_fetch_site[vlen] = '\0';
+        } else if (!strncasecmp(h, "If-None-Match:", 14)) {
+            h += 14;
+            while (*h == ' ' || *h == '\t')
+                h++;
+            end = h;
+            while (*end && *end != '\r' && *end != '\n')
+                end++;
+            vlen = (size_t)(end - h);
+            if (vlen >= sizeof(if_none_match))
+                vlen = sizeof(if_none_match) - 1;
+            memcpy(if_none_match, h, vlen);
+            if_none_match[vlen] = '\0';
         }
     }
     if (!strcmp(method, "POST") &&
@@ -1388,18 +1921,6 @@ static void web_handle(int fd)
         send_text(fd, 413, "Payload Too Large", "text/plain", "too large\n", NULL);
         return;
     }
-    while ((size_t)(body - req) + (size_t)content_length > len) {
-        r = recv(fd, req + len, sizeof(req) - 1 - len, 0);
-        if (r <= 0)
-            break;
-        len += (size_t)r;
-        req[len] = '\0';
-    }
-    if ((size_t)(body - req) + (size_t)content_length > len) {
-        send_text(fd, 400, "Bad Request", "text/plain", "short body\n", NULL);
-        return;
-    }
-    body[content_length] = '\0';
     authed = auth_request(cookie, user, sizeof(user));
 
     if (!strcmp(method, "GET") && (!strcmp(path, "/app.css") ||
@@ -1408,7 +1929,16 @@ static void web_handle(int fd)
         const char *ctype = !strcmp(path, "/app.css") ?
                             "text/css; charset=utf-8" :
                             "application/javascript; charset=utf-8";
-        send_text(fd, 200, "OK", ctype, asset, "Cache-Control: max-age=60\r\n");
+        const char *etag = !strcmp(path, "/app.css") ?
+                           "\"rw-" RW_VERSION "-css\"" : "\"rw-" RW_VERSION "-js\"";
+        char extra[128];
+
+        if (!strcmp(if_none_match, etag)) {
+            send_304(fd, etag);
+            return;
+        }
+        snprintf(extra, sizeof(extra), "Cache-Control: no-cache\r\nETag: %s\r\n", etag);
+        send_text(fd, 200, "OK", ctype, asset, extra);
         return;
     }
     if (!strcmp(method, "GET") && !strcmp(path, "/login")) {
@@ -1442,11 +1972,15 @@ static void web_handle(int fd)
         return;
     }
     if (!strcmp(method, "GET") && !strcmp(path, "/api/state")) {
-        handle_state(fd, user);
+        handle_state(fd, user, strstr(rawpath, "light=1") != NULL);
         return;
     }
     if (!strcmp(method, "POST") && !strcmp(path, "/api/exec")) {
         handle_exec(fd, body, user);
+        return;
+    }
+    if (!strcmp(method, "POST") && !strcmp(path, "/api/term")) {
+        handle_term(fd, body, cookie, user);
         return;
     }
     if (!strcmp(method, "GET") && !strcmp(path, "/api/export")) {
@@ -1454,6 +1988,180 @@ static void web_handle(int fd)
         return;
     }
     send_text(fd, 404, "Not Found", "text/plain", "not found\n", NULL);
+}
+
+static char *find_hdr_end(char *buf, size_t len)
+{
+    size_t i;
+
+    for (i = 0; i + 4 <= len; i++)
+        if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' &&
+            buf[i + 3] == '\n')
+            return buf + i;
+    return NULL;
+}
+
+static int hdr_content_length(const char *req)
+{
+    const char *p = req;
+
+    while ((p = strstr(p, "\r\n")) != NULL) {
+        p += 2;
+        if (!strncasecmp(p, "Content-Length:", 15))
+            return atoi(p + 15);
+    }
+    return 0;
+}
+
+static int hdr_conn_close(const char *req)
+{
+    const char *p = req;
+
+    while ((p = strstr(p, "\r\n")) != NULL) {
+        p += 2;
+        if (!strncasecmp(p, "Connection:", 11)) {
+            const char *v = p + 11;
+            size_t n = strcspn(v, "\r\n");
+            char val[64];
+            size_t i;
+
+            if (n >= sizeof(val))
+                n = sizeof(val) - 1;
+            for (i = 0; i < n; i++)
+                val[i] = (char)tolower((unsigned char)v[i]);
+            val[n] = '\0';
+            if (strstr(val, "close") != NULL)
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* Serves requests on one connection, reusing it for keep-alive requests
+ * (HTTP/1.1 by default, HTTP/1.0 only with explicit keep-alive is not
+ * needed here since browsers use 1.1). */
+static void web_conn_loop(int fd)
+{
+    char req[WEB_REQ_MAX];
+    size_t len = 0;
+
+    for (;;) {
+        char *hdr_end;
+        char *body;
+        char version[16] = "";
+        char saved;
+        int clen;
+        size_t hdr_len, consumed;
+        int keep;
+        ssize_t r;
+
+        req[len] = '\0';
+        for (;;) {
+            hdr_end = find_hdr_end(req, len);
+            if (hdr_end != NULL || len >= sizeof(req) - 1)
+                break;
+            r = recv(fd, req + len, sizeof(req) - 1 - len, 0);
+            if (r < 0 && errno == EINTR)
+                continue;
+            if (r <= 0)
+                return;
+            len += (size_t)r;
+            req[len] = '\0';
+        }
+        if (hdr_end == NULL) {
+            send_text(fd, 400, "Bad Request", "text/plain", "bad request\n", NULL);
+            return;
+        }
+        hdr_len = (size_t)(hdr_end - req);
+        *hdr_end = '\0';
+        body = hdr_end + 4;
+        clen = hdr_content_length(req);
+        if (clen < 0 || clen > WEB_BODY_MAX) {
+            send_text(fd, 413, "Payload Too Large", "text/plain", "too large\n", NULL);
+            return;
+        }
+        while ((size_t)(body - req) + (size_t)clen > len) {
+            if (len >= sizeof(req) - 1)
+                break;
+            r = recv(fd, req + len, sizeof(req) - 1 - len, 0);
+            if (r < 0 && errno == EINTR)
+                continue;
+            if (r <= 0)
+                break;
+            len += (size_t)r;
+            req[len] = '\0';
+        }
+        if ((size_t)(body - req) + (size_t)clen > len) {
+            send_text(fd, 400, "Bad Request", "text/plain", "short body\n", NULL);
+            return;
+        }
+        saved = body[clen];
+        body[clen] = '\0';
+        (void)sscanf(req, "%*s %*s %15s", version);
+        keep = strstr(version, "1.1") != NULL && !hdr_conn_close(req);
+        t_keepalive = keep;
+        web_dispatch(fd, req, body);
+        t_keepalive = 0;
+        body[clen] = saved;
+        consumed = hdr_len + 4 + (size_t)clen;
+        if (!keep)
+            return;
+        if (consumed < len) {
+            memmove(req, req + consumed, len - consumed);
+            len -= consumed;
+        } else {
+            len = 0;
+        }
+    }
+}
+
+static int web_slot_take(void)
+{
+    int ok = 0;
+
+    pthread_mutex_lock(&g_web_active_mu);
+    if (g_web_active < WEB_MAX_CONNS) {
+        g_web_active++;
+        ok = 1;
+    }
+    pthread_mutex_unlock(&g_web_active_mu);
+    return ok;
+}
+
+static void web_slot_put(void)
+{
+    pthread_mutex_lock(&g_web_active_mu);
+    if (g_web_active > 0)
+        g_web_active--;
+    pthread_mutex_unlock(&g_web_active_mu);
+}
+
+static void *web_conn_thread(void *arg)
+{
+    int fd = (int)(intptr_t)arg;
+    struct timeval tv = { WEB_IDLE_TIMEOUT, 0 };
+
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    web_conn_loop(fd);
+    close(fd);
+    web_slot_put();
+    return NULL;
+}
+
+static int g_web_port = WEB_PORT;
+static char g_web_bind[64] = "";
+
+void web_set_port(int port)
+{
+    if (port >= 1 && port <= 65535)
+        g_web_port = port;
+}
+
+void web_set_bind(const char *addr)
+{
+    if (addr != NULL)
+        rw_strlcpy(g_web_bind, addr, sizeof(g_web_bind));
 }
 
 static void *web_thread(void *arg)
@@ -1472,28 +2180,47 @@ static void *web_thread(void *arg)
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(WEB_PORT);
+    if (g_web_bind[0] != '\0' &&
+        inet_pton(AF_INET, g_web_bind, &addr.sin_addr) != 1) {
+        rw_log(2, "web", "bad bind address %s, using any", g_web_bind);
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    }
+    addr.sin_port = htons((uint16_t)g_web_port);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
-        listen(fd, 8) != 0) {
-        rw_log(2, "web", "cannot listen on TCP 80: %s", strerror(errno));
+        listen(fd, 32) != 0) {
+        rw_log(2, "web", "cannot listen on TCP %d: %s", g_web_port,
+               strerror(errno));
         close(fd);
         return NULL;
     }
-    rw_log(0, "web", "management UI listening on TCP 80");
+    rw_log(0, "web", "management UI listening on TCP %d", g_web_port);
     for (;;) {
         struct sockaddr_in from;
         socklen_t flen = sizeof(from);
         int c = accept(fd, (struct sockaddr *)&from, &flen);
-        struct timeval tv = { 5, 0 };
         if (c < 0) {
             if (errno == EINTR)
                 continue;
             break;
         }
-        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        web_handle(c);
-        close(c);
+        if (web_slot_take()) {
+            pthread_t th;
+            if (pthread_create(&th, NULL, web_conn_thread,
+                               (void *)(intptr_t)c) == 0) {
+                pthread_detach(th);
+                continue;
+            }
+            web_slot_put();
+        }
+        /* Connection limit reached: serve this one inline rather than
+         * dropping it. */
+        {
+            struct timeval tv = { WEB_IDLE_TIMEOUT, 0 };
+            setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            web_conn_loop(c);
+            close(c);
+        }
     }
     close(fd);
     return NULL;

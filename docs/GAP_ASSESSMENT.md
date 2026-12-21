@@ -1,16 +1,16 @@
 # RouterWR — Gap Assessment vs MikroTik RouterOS / OPNsense / OpenWrt
 
-Date: 2026-12-16. Version assessed: v0.11 (real routing + multi-WAN).
+Date: 2026-12-21. Version assessed: v0.24.0 (IPv6 phase 2: ND/RA, DHCPv6 client, NAT66, IPv6 check-gateway and ping).
 
 ## 1. Codebase structure
 
-- **Language:** C (C11), ~28k lines total.
+- **Platform:** v0.21.0 adds multi-architecture static builds and `--service` mode (run on any Linux boot without PID 1).
 - **Source:** `src/` — 16 modules (board, cli, commands, config, main, net, services, sha256, util, web, web_assets).
 - **Web UI:** `web/app.js` (1,662 lines) + `web/login.html` + `web/app.css` (embedded via `mkweb.py`).
 - **Scripts:** `scripts/` — build, QEMU demo, multi-WAN demo, net demo, initramfs builders.
 - **Docs:** `docs/` — ARCHITECTURE, COMPATIBILITY, TESTING, PORTING, GAP_ASSESSMENT.
-- **Binary:** static MIPS BE (`routerwr-mips`), runs as PID 1 on QEMU Malta 24Kf.
-- **Target hardware:** ED500 (MIPS) + QEMU Malta for validation.
+- **Binary:** static binaries for seven architectures built from the same code (`scripts/build-arch.sh`): `routerwr-x86_64`, `routerwr-mips` (MIPS BE), `routerwr-arm64`, `routerwr-armhf`, `routerwr-i686`, `routerwr-riscv64`, `routerwr-powerpc` (v0.21.0). Runs as PID 1 inside an initramfs or as a service (`--service`, `scripts/install.sh`) on any normal Linux (systemd/OpenRC/container/VM).
+- **Target hardware:** ED500 (MIPS) + QEMU Malta for validation; any Linux host via service mode.
 
 ## 2. Implemented subsystems
 
@@ -38,7 +38,16 @@ Date: 2026-12-16. Version assessed: v0.11 (real routing + multi-WAN).
 - Connected routes and DHCP client dynamic routes.
 - Reconciliation without orphaned routes (`config_apply_routes()`).
 - Multi-WAN failover: multiple default routes with different distance; health monitor pings gateway every 500 ms (2 failures → inactive, 1 success → recovered); traffic switches automatically.
-- No IPv6, no alternate routing tables, no VRF, no policy routing, no recursive routes, no ECMP, no dynamic routing (OSPF/BGP/RIP).
+- No alternate routing tables, no VRF, no policy routing, no recursive routes, no ECMP, no dynamic routing (OSPF/BGP/RIP).
+
+### 2.4b IPv6
+- `/ipv6 address add/set/remove/enable/disable/print/export` with netlink AF_INET6 (RTM_NEWADDR/DELADDR).
+- `/ipv6 route add/set/remove/enable/disable/print/export` with netlink AF_INET6 (RTM_NEWROUTE/DELROUTE), including `::/0` and interface-only routes.
+- Stateless reconciliation (`config_apply_ipv6()`): one-shot CLI invocations, the serial console and the web service all read the live kernel tables and add/remove addresses and static routes accordingly; `active` flag per route; IPv6 forwarding enabled while IPv6 is configured and the router is not locked.
+- `/ipv6 neighbor print` (read-only NDP cache via RTM_GETNEIGH AF_INET6).
+- `/ipv6 firewall filter` add/set/remove/enable/disable/print/move/export (input/forward/output, accept/drop/reject, IPv6 CIDR src/dst, tcp/udp/icmpv6, dst-port, in/out-interface, connection-state) applied with `ip6tables` when available (same multi-call binary as iptables), warning once and keeping the rules saved when there is no legacy backend.
+- Web: IPv6 Addresses/Routes/Neighbors/Firewall pages, state in `/api/state` (`ipv6Addrs`, `ipv6Routes`, `ipv6Filters`, `ipv6Neighbors`).
+- No DHCPv6, SLAAC/RA settings (`/ipv6 nd`), editable NDP, NAT66/masquerade IPv6 or IPv6 check-gateway.
 
 ### 2.5 Firewall
 - Filter rules: persistent, real filtering via external `iptables` binary.
@@ -68,9 +77,9 @@ Date: 2026-12-16. Version assessed: v0.11 (real routing + multi-WAN).
 
 ### 2.9 DNS
 - UDP + TCP port 53. Forwarding to upstreams. Cache with TTL.
-- Static A records, wildcard `*.`, NODATA for other types.
+- Static A, AAAA, CNAME, NS, MX and TXT records (v0.22.0), wildcard `*.`, ANY returns all, NODATA when the name exists without the type.
 - allow-remote-requests stored but socket always listens.
-- No DoH/DoT, no DNSSEC, no other record types (AAAA, MX, CNAME, etc.).
+- No DoH/DoT, no DNSSEC.
 
 ### 2.10 NTP
 - SNTP client (UDP 123). enabled, servers, synced/status/server/stratum/last-sync.
@@ -143,7 +152,7 @@ Date: 2026-12-16. Version assessed: v0.11 (real routing + multi-WAN).
 
 | Capability | MikroTik | OPNsense | OpenWrt | RouterWR status |
 |---|---|---|---|---|
-| IPv6 | Full | Full | Full | **In progress (v0.11+): address config, routes, DNS AAAA, neighbor cache, web UI** |
+| IPv6 | Full | Full | Full | Mostly (v0.24.0): real dual-stack addresses/routes, NDP read, IPv6 firewall + NAT66, ICMPv6 ping, `check-gateway=ping`, RA/SLAAC (`/ipv6 nd`), DHCPv6 client (IA_NA + IA_PD + DNS), DNS AAAA; missing `/ipv6 dhcp-server`, NPTv6, RDNSS/DNSSL, IPv6 DNS upstream transport |
 | HTTPS / TLS | Yes | Yes | Yes | **Missing** (HTTP only) |
 | SSH | Yes | Yes | Yes | **Missing** |
 | VPN (any) | Full (IPsec, WG, L2TP, PPTP, OVPN, SSTP) | Full (IPsec, OVPN, WG) | Full (WG, OVPN, IPsec) | **Missing entirely** |
@@ -157,7 +166,7 @@ Date: 2026-12-16. Version assessed: v0.11 (real routing + multi-WAN).
 
 | Capability | Status in RouterWR |
 |---|---|
-| SNMP (monitoring) | Missing |
+| SNMP (monitoring) | Partial (read-only v2c agent, MIB-II basics; v0.20.0) |
 | NTP server | Missing (client only) |
 | Scheduler / cron | Missing |
 | Packages / updates | Missing |
@@ -167,10 +176,10 @@ Date: 2026-12-16. Version assessed: v0.11 (real routing + multi-WAN).
 | Connection tracking helpers (FTP/SIP/PPTP) | Missing |
 | DHCP relay | Missing |
 | DHCP option sets / PXE / bootfile | Missing |
-| DNS: AAAA, MX, CNAME, SRV, PTR, TXT records | Missing (A only) |
+| DNS: AAAA, MX, CNAME, TXT, NS records | Implemented for /ip dns static (v0.22.0); SRV/PTR and dynamic AAAA upstream answers in cache still partial |
 | DNS over HTTPS / TLS / DNSSEC | Missing |
 | DNS allow-remote-requests enforcement | Stored but not enforced |
-| IPv6 DNS | Missing |
+| IPv6 DNS | Static AAAA records answered over UDP/TCP (v0.22.0); no IPv6 upstream transport yet |
 | Bridge: STP, VLAN filtering, hw offload | Missing |
 | Bridge: RSTP/MSTP | Missing |
 | Interface bonding / teaming | Missing |
@@ -205,7 +214,7 @@ Date: 2026-12-16. Version assessed: v0.11 (real routing + multi-WAN).
 | Console: find with combined conditions | Missing |
 | Column customization in print | Missing |
 | Custom scripts / scheduler | Missing |
-| Netwatch (host monitoring) | Missing |
+| Netwatch (host monitoring) | Implemented (ICMP probes, up/down scripts, v0.20.0) |
 | Tool: traceroute, bandwidth test | Missing (ping only) |
 | Tool: torch (traffic monitor) | Missing |
 | Hotspot / captive portal | Missing |
@@ -235,10 +244,10 @@ Date: 2026-12-16. Version assessed: v0.11 (real routing + multi-WAN).
 | VPLS / MPLS | Missing |
 | BGP / OSPF / RIP | Missing |
 | Multicast (IGMP/PIM) | Missing |
-| IPv6 (all) | Missing |
+| IPv6 DHCPv6 server / NPTv6 / RDNSS | Missing (DHCPv6 client, SLAAC/RA, NAT66, IPv6 ping and check-gateway exist since v0.24.0) |
 | PPPoE client/server | Missing |
 | LTE/modem support | Missing |
-| SNMP agent | Missing |
+| SNMP agent | Partial (v2c read-only, v0.20.0) |
 | NetFlow / sFlow / IPFIX | Missing |
 | RADIUS client/server | Missing |
 | TACACS+ | Missing |
@@ -251,44 +260,42 @@ Date: 2026-12-16. Version assessed: v0.11 (real routing + multi-WAN).
 
 ### 4.4 What RouterWR does well (competitive advantages)
 
-1. **Single binary, no dependencies** — runs as PID 1, minimal footprint.
+1. **Single binary, no dependencies** — the same C11 code builds static for seven architectures (x86_64, MIPS BE, ARM64, ARMhf, i686, RISC-V, PowerPC) and runs as PID 1 or as a systemd/OpenRC service.
 2. **Real kernel networking** — netlink/ioctl, not shell wrappers.
 3. **Visual fidelity** — WebFig 7.17 clone is pixel-accurate.
 4. **Multi-WAN failover** — real, tested with TAP.
 5. **Real NAT** — masquerade, src-nat, dst-nat with port forwarding.
 6. **Real DHCP/DNS/NTP** — not stubs, tested end-to-end.
 7. **Config as code** — export/import as console commands, atomic save.
-8. **Portable** — same binary on QEMU, ED500, or generic Linux.
+8. **Portable** — `scripts/install.sh` deploys `/usr/sbin/routerwr --service` on any Linux; auto-update selects the asset for the running architecture.
 9. **No license** — free, no MikroTik license needed.
-10. **Tested** — 206 automated checks, 0 failures.
+10. **Tested** — 351 host checks, 68 IPv6 phase 1 namespace checks, 74 IPv6 phase 2 namespace checks, 29 DNS checks, 15 SNMP checks, 48 multi-architecture checks and 294 QEMU checks, 0 failures.
 
 ## 5. Recommended next implementation target
 
-### Recommendation: **IPv6 support (dual-stack)**
+### Recommendation: **HTTPS/TLS, `/ipv6 dhcp-server` and persistent configuration storage**
 
-**Rationale:**
-1. IPv6 is the single most-requested capability missing from any modern router. MikroTik, OPNsense, and OpenWrt all have full IPv6. Without it, RouterWR cannot be used on modern networks.
-2. IPv6 touches every subsystem: addresses, routes, firewall, NAT (NAT64/NPT), DHCP (DHCPv6/SLAAC), DNS (AAAA records), NTP, neighbor discovery (NDP), and the web UI.
-3. It is a foundational capability — VPN, dynamic routing, and other features depend on dual-stack networking being in place first.
-4. The current IPv4-only architecture makes it impossible to compete with any of the three reference platforms.
-5. The codebase is well-structured for extension: netlink already supports AF_INET6, the config model is command-based and extensible, and the web UI is data-driven.
+**Done in v0.24.0 (IPv6 phase 2):**
+- `/ipv6 nd` — real Router Advertisements per interface (prefix PIO, MTU, SLLA, M/O flags, preference, lifetimes, interval), falling back to the /64 delegated by a bound DHCPv6 client.
+- `/ipv6 dhcp-client` — UDP 546/547 DHCPv6 client with DUID-LL, IA_NA, IA_PD, Rapid Commit, DNS and status handling; dynamic addresses in the kernel.
+- `/ipv6 firewall nat` — NAT66 (masquerade, src-nat, dst-nat) on the ip6tables nat table with graceful degradation.
+- `check-gateway=ping` for IPv6 routes (real ICMPv6 probing, 2-failure withdrawal) and ICMPv6 `/ping` in CLI and web UI.
+- Web UI: IPv6 ND, IPv6 DHCP Client, IPv6 Firewall Filter/NAT tabs, IPv6 route reachability; `/api/state` fields.
 
-**Scope of IPv6 work:**
-- `/ipv6 address` — add/remove/set/print (netlink RTM_NEWADDR with AF_INET6).
-- `/ipv6 route` — add/remove/set/print (netlink RTM_NEWROUTE with AF_INET6).
-- `/ipv6 firewall` — filter + NAT64/NPT (may reuse iptables ip6tables).
-- `/ipv6 dhcp-client` — SLAAC + DHCPv6.
-- `/ipv6 dhcp-server` — DHCPv6 (stateful + stateless).
-- `/ipv6 nd` — neighbor discovery settings.
-- DNS: AAAA records, IPv6 upstreams.
-- Web UI: IPv6 pages mirroring IPv4 ones.
-- Dual-stack default routes and failover.
+**Done in v0.23.0 (IPv6 phase 1):**
+- `/ipv6 address` and `/ipv6 route` with real netlink AF_INET6, stateless reconciliation with the kernel, IPv6 forwarding management.
+- `/ipv6 neighbor print` (read-only NDP cache).
+- `/ipv6 firewall filter` with ip6tables (add/set/remove/enable/disable/print/move/export).
+
+**Remaining IPv6 work (phase 3):**
+- `/ipv6 dhcp-server` — stateful + stateless DHCPv6.
+- NPTv6, RDNSS/DNSSL options in Router Advertisements, per-prefix route preference.
+- DNS over IPv6 upstreams.
+- Real NAT66 verification on a host/image with legacy ip6tables and the `nat` table (the host WSL test skips it; QEMU MIPS needs the ip6tables modules).
 
 **Alternative candidates considered:**
-- **HTTPS/TLS:** Important but narrower scope; can be done in parallel.
-- **VPN (WireGuard):** High value but depends on IPv6 for modern deployments.
-- **Persistent storage (disk/NAND):** Needed for production but is a porting task, not a feature gap.
-- **Dynamic routing (OSPF/BGP):** High value but complex; depends on solid dual-stack.
-- **Stateful firewall / conntrack config:** Important but iptables backend already provides basic conntrack.
-
-IPv6 is the highest-value target because it is a prerequisite for almost everything else on the list and is the most glaring omission versus all three reference platforms.
+- **HTTPS/TLS:** HTTP-only management is the largest security gap; narrow, self-contained scope.
+- **Persistent storage (disk/NAND):** Needed for production but a porting task, not a feature gap.
+- **VPN (WireGuard):** High value; depends on a solid dual-stack (now in place).
+- **Dynamic routing (OSPF/BGP):** High value but complex.
+- **Stateful firewall / conntrack config:** iptables backend already provides basic conntrack; own netlink backend later.
