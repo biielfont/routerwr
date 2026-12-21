@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <ifaddrs.h>
 #include <fcntl.h>
+#include <linux/errqueue.h>
 #include <linux/if_addr.h>
 #include <linux/if_bridge.h>
 #include <linux/if_vlan.h>
@@ -1920,12 +1921,85 @@ int net_probe_host(const char *host, int timeout_ms)
 /* UDP traceroute: sends UDP probes with an increasing TTL and listens for
  * ICMP Time Exceeded / Port Unreachable with a raw ICMP socket. Each probe
  * uses its own destination port so late replies never match the wrong probe. */
+/* Drain the socket error queue. Returns 1 and fills router/reached when an
+ * ICMP Time Exceeded or Destination Unreachable for our probe was found.
+ * Uses IP_RECVERR on the UDP socket, so traceroute works without
+ * CAP_NET_RAW (root) like the old raw-socket version needed. */
+static int tr_drain_err(int fd, const struct in_addr *target,
+                        struct in_addr *router, int *reached)
+{
+    int found = 0;
+
+    for (;;) {
+        char cbuf[512];
+        char data[64];
+        struct iovec iov;
+        struct msghdr msg;
+        struct sockaddr_in from;
+        struct cmsghdr *cm;
+        ssize_t n;
+
+        memset(&msg, 0, sizeof(msg));
+        memset(&from, 0, sizeof(from));
+        iov.iov_base = data;
+        iov.iov_len = sizeof(data);
+        msg.msg_name = &from;
+        msg.msg_namelen = sizeof(from);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+        n = recvmsg(fd, &msg, MSG_ERRQUEUE);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        for (cm = CMSG_FIRSTHDR(&msg); cm != NULL;
+             cm = CMSG_NXTHDR(&msg, cm)) {
+            struct sock_extended_err *ee;
+            const struct sockaddr *off;
+            struct in_addr offaddr;
+
+            if (cm->cmsg_level != IPPROTO_IP ||
+                cm->cmsg_type != IP_RECVERR ||
+                cm->cmsg_len < CMSG_LEN(sizeof(*ee)))
+                continue;
+            ee = (struct sock_extended_err *)CMSG_DATA(cm);
+            if (ee->ee_origin != SO_EE_ORIGIN_ICMP)
+                continue;
+            if (ee->ee_type != ICMP_TIME_EXCEEDED &&
+                ee->ee_type != ICMP_DEST_UNREACH)
+                continue;
+            off = (const struct sockaddr *)(ee + 1);
+            if ((const char *)off + sizeof(struct sockaddr_in) <=
+                    cbuf + msg.msg_controllen &&
+                off->sa_family == AF_INET) {
+                offaddr = ((const struct sockaddr_in *)off)->sin_addr;
+            } else if (from.sin_family == AF_INET) {
+                offaddr = from.sin_addr;
+            } else {
+                continue;
+            }
+            if ((ee->ee_type == ICMP_DEST_UNREACH &&
+                 ee->ee_code == ICMP_PORT_UNREACH) ||
+                (ee->ee_type == ICMP_DEST_UNREACH &&
+                 offaddr.s_addr == target->s_addr))
+                *reached = 1;
+            *router = offaddr;
+            found = 1;
+        }
+    }
+    return found;
+}
+
 int net_traceroute(const char *host, int hop_limit, int probes, int timeout_ms)
 {
     struct sockaddr_in dst;
     struct sockaddr_in target;
-    int rfd, sfd;
+    int sfd;
     int ttl;
+    int one = 1;
 
     if (hop_limit <= 0)
         hop_limit = 30;
@@ -1948,14 +2022,15 @@ int net_traceroute(const char *host, int hop_limit, int probes, int timeout_ms)
         printf("traceroute to %s (%s), %d hops max, %d probe(s)\n",
                host, ipbuf, hop_limit, probes);
     }
-    rfd = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
     sfd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (rfd < 0 || sfd < 0) {
+    if (sfd < 0) {
         printf("traceroute: cannot open socket: %s\n", strerror(errno));
-        if (rfd >= 0)
-            close(rfd);
-        if (sfd >= 0)
-            close(sfd);
+        return -1;
+    }
+    if (setsockopt(sfd, IPPROTO_IP, IP_RECVERR, &one, sizeof(one)) != 0) {
+        printf("traceroute: cannot enable ICMP error reporting: %s\n",
+               strerror(errno));
+        close(sfd);
         return -1;
     }
     printf("  # ADDRESS                          LOSS SENT   AVG  STATUS\n");
@@ -1969,76 +2044,53 @@ int net_traceroute(const char *host, int hop_limit, int probes, int timeout_ms)
         for (p = 0; p < probes; p++) {
             char payload = (char)(0x50 + p);
             uint16_t dport = htons((uint16_t)(33434 + ttl * 16 + p));
-            double deadline;
+            double deadline, t0;
             int answered = 0;
 
+            /* Discard stale ICMP errors from earlier probes. */
+            tr_drain_err(sfd, &target.sin_addr, &(struct in_addr){0}, &reached);
+            reached = 0;
             memset(&dst, 0, sizeof(dst));
             dst.sin_family = AF_INET;
             dst.sin_addr = target.sin_addr;
             dst.sin_port = dport;
+            t0 = now_ms();
             if (sendto(sfd, &payload, 1, 0, (struct sockaddr *)&dst,
                        sizeof(dst)) < 0)
                 continue;
             sent++;
-            deadline = now_ms() + timeout_ms;
+            deadline = t0 + timeout_ms;
             while (!answered) {
                 struct pollfd pfd;
                 double remain = deadline - now_ms();
                 int wait_ms;
-                struct sockaddr_in from;
-                socklen_t fromlen = sizeof(from);
-                char recvbuf[1500];
-                int n, ihl;
-                struct iphdr *iph;
-                struct icmphdr *icmp;
+                int n;
+                struct in_addr router = {0};
 
                 if (remain <= 0)
                     break;
                 wait_ms = (int)remain;
                 if (wait_ms < 1)
                     wait_ms = 1;
-                pfd.fd = rfd;
-                pfd.events = POLLIN;
+                pfd.fd = sfd;
+                pfd.events = POLLIN | POLLERR;
                 pfd.revents = 0;
                 n = poll(&pfd, 1, wait_ms);
                 if (n < 0 && errno == EINTR)
                     continue;
                 if (n <= 0)
                     break;
-                n = (int)recvfrom(rfd, recvbuf, sizeof(recvbuf), 0,
-                                  (struct sockaddr *)&from, &fromlen);
-                if (n <= 0)
+                if (!(pfd.revents & (POLLERR | POLLIN)))
                     continue;
-                iph = (struct iphdr *)recvbuf;
-                ihl = iph->ihl * 4;
-                if (n < ihl + 8)
-                    continue;
-                icmp = (struct icmphdr *)(recvbuf + ihl);
-                if (icmp->type != ICMP_TIME_EXCEEDED &&
-                    icmp->type != ICMP_DEST_UNREACH)
-                    continue;
-                {
-                    /* The ICMP payload carries the original IP header and
-                     * the first 8 bytes of our UDP datagram. */
-                    struct iphdr *inner = (struct iphdr *)(recvbuf + ihl + 8);
-                    int ihl2 = inner->ihl * 4;
-                    uint16_t *udp;
-
-                    if (ihl + 8 + ihl2 + 4 > n || ihl2 < 20)
-                        continue;
-                    udp = (uint16_t *)((char *)inner + ihl2);
-                    if (udp[1] != dport)
-                        continue;
-                    if (icmp->type == ICMP_DEST_UNREACH &&
-                        icmp->code == ICMP_PORT_UNREACH)
-                        reached = 1;
-                    else if (icmp->type == ICMP_DEST_UNREACH &&
-                             from.sin_addr.s_addr == target.sin_addr.s_addr)
-                        reached = 1;
-                    inet_ntop(AF_INET, &from.sin_addr, addr, sizeof(addr));
+                if (tr_drain_err(sfd, &target.sin_addr, &router, &reached)) {
+                    inet_ntop(AF_INET, &router, addr, sizeof(addr));
                     got++;
-                    sum += now_ms() - (deadline - timeout_ms);
+                    sum += now_ms() - t0;
                     answered = 1;
+                } else if (!(pfd.revents & POLLERR)) {
+                    char tmp[64];
+                    if (recv(sfd, tmp, sizeof(tmp), 0) < 0 && errno != EAGAIN)
+                        break;
                 }
             }
         }
@@ -2057,7 +2109,6 @@ int net_traceroute(const char *host, int hop_limit, int probes, int timeout_ms)
         if (reached)
             break;
     }
-    close(rfd);
     close(sfd);
     return 0;
 }

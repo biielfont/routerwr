@@ -2478,6 +2478,18 @@ python3 scripts/qemu-demo.py
 - `scripts/qemu-demo.py`: **294 PASS / 0 FAIL** (`out/qemu-demo-run.log`),
   con las tres comprobaciones web nuevas (alta, export y baja de nd,
   dhcp-client y nat66 por la API).
+- **Fix de CI (traceroute sin root):** el job de GitHub Actions corre como
+  usuario sin privilegios y `tests/test_host.py` falló en `host command ok:
+  /tool traceroute address=127.0.0.1` con `traceroute: cannot open socket:
+  Operation not permitted` (usaba un socket ICMP crudo). `net_traceroute()`
+  se reescribió con UDP + `IP_RECVERR` y `recvmsg(MSG_ERRQUEUE)`
+  (`tr_drain_err()` en `src/net.c`), que no necesita `CAP_NET_RAW`. Verificado
+  en local compilando con `-DRW_LICENSE_TEST_KEY` (`tests/test_host.py`:
+  **351 PASS**) y ejecutando como `nobody`:
+  `--exec "/tool traceroute address=127.0.0.1 hop-limit=2 count=1 timeout=500"`
+  → `1 127.0.0.1 0% 1 0.3ms reached`, tanto como `nobody` como root.
+  (`/ping` y el sondeo `check-gateway` siguen usando sockets ICMP/ICMPv6
+  crudos y por tanto requieren root, como en RouterOS/iputils.)
 
 ## Próximas pruebas obligatorias
 
