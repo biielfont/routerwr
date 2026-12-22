@@ -229,6 +229,7 @@ const MENU = [
     { label: "IPv6 Neighbors", route: "ipv6/neighbors" },
     { label: "IPv6 ND", route: "ipv6/nd" },
     { label: "IPv6 DHCP Client", route: "ipv6/dhcp-client" },
+    { label: "IPv6 DHCP Server", route: "ipv6/dhcp-server" },
     { label: "IPv6 Firewall", route: "ipv6/firewall/filter" }
   ]},
   { label: "System", icon: "System", children: [
@@ -326,6 +327,7 @@ function currentMenuRoute(info) {
     if (t === "neighbors") return "ipv6/neighbors";
     if (t === "nd") return "ipv6/nd";
     if (t === "dhcp-client") return "ipv6/dhcp-client";
+    if (t === "dhcp-server") return "ipv6/dhcp-server";
     if (String(t).indexOf("firewall") === 0) return "ipv6/firewall/filter";
     return "ipv6/addresses";
   }
@@ -584,6 +586,7 @@ function tabHash(page, tab) {
   if (page === "pools") return "pools/" + tab;
   if (page === "users") return "users/" + tab;
   if (page === "arp") return "arp";
+  if (page === "ipv6") return "ipv6/" + tab;
   return page;
 }
 
@@ -843,7 +846,7 @@ function renderIpv6Nd() {
   const rows = list.map((d, n) => rowHtml([
     esc(d.iface), esc(d.prefix || "(dhcp-pd)"), esc(d.raInterval), esc(d.raLifetime),
     esc(d.hopLimit), esc(d.mtu || ""), d.managed ? "yes" : "no", d.other ? "yes" : "no",
-    esc(d.preference), esc(d.sent)
+    esc(d.dns || ""), esc(d.dnsDomain || ""), esc(d.preference), esc(d.sent)
   ], {
     index: d.i !== undefined ? d.i : n, disabled: !!d.disabled, comment: d.comment || "",
     flags: d.disabled ? "X" : (d.sent > 0 ? "A" : "I"),
@@ -852,7 +855,7 @@ function renderIpv6Nd() {
   return tableWindow({
     page: "ipv6", title: "IPv6 ND", icon: "IP",
     tabs: [{ id: "nd", label: "ND" }], activeTab: "nd",
-    headers: ["Select", "Status", "Comment", "Interface", "Prefix", "RA Interval", "RA Lifetime", "Hop Limit", "MTU", "Managed", "Other", "Preference", "Sent", ""],
+    headers: ["Select", "Status", "Comment", "Interface", "Prefix", "RA Interval", "RA Lifetime", "Hop Limit", "MTU", "Managed", "Other", "RDNSS", "DNSSL", "Preference", "Sent", ""],
     rowsHtml: rows, base: "/ipv6 nd", newOptions: [{ key: "ipv6-nd", label: "ND" }],
     status: list.length + " items", empty: "No entries to show"
   });
@@ -874,6 +877,50 @@ function renderIpv6DhcpClient() {
     headers: ["Select", "Status", "Comment", "Interface", "Request", "Prefix Interface", "Status", "Address", "Prefix", "Expires", ""],
     rowsHtml: rows, base: "/ipv6 dhcp-client", newOptions: [{ key: "ipv6-dhcp-client", label: "DHCP Client" }],
     status: list.length + " items", empty: "No entries to show"
+  });
+}
+
+function renderIpv6DhcpServer(tab) {
+  const servers = S.ipv6DhcpServers || [];
+  const leases = S.ipv6DhcpLeases || [];
+  const tabs = [{ id: "dhcp-server", label: "DHCP Server" }, { id: "lease", label: "Leases" }];
+  const activeTab = tab === "lease" ? "lease" : "dhcp-server";
+  let headers, rowsHtml, base, newOptions, status, actions;
+  if (activeTab === "lease") {
+    headers = ["Select", "Status", "Address", "DUID", "IAID", "Interface", "Hostname", "Expires After", ""];
+    rowsHtml = leases.map((l, n) => rowHtml([
+      esc(l.address), esc(l.duid || ""), esc(l.iaid), esc(l.iface || ""),
+      esc(l.hostname || ""), fmtExpires(l.expires)
+    ], {
+      index: l.i !== undefined ? l.i : n, noComment: true,
+      flags: "R", flagsTitle: "bound"
+    })).join("");
+    base = "/ipv6 dhcp-server lease";
+    newOptions = [];
+    actions = {};
+    status = leases.length + " items";
+  } else {
+    headers = ["Select", "Status", "Comment", "Interface", "Prefix", "Range", "DNS Server", "Lease Time", "Preferred", "Rapid", "Stateless", "Leases", ""];
+    rowsHtml = servers.map((s, n) => rowHtml([
+      esc(s.interface), esc(s.prefix), esc(s.range || "(default)"), esc(s.dns || ""),
+      esc(s.leaseTime) + "s",
+      esc(s.preferredLifetime ? s.preferredLifetime + "s" : "auto"),
+      s.rapidCommit ? "yes" : "no", s.stateless ? "yes" : "no",
+      esc(s.leases || 0)
+    ], {
+      index: s.i !== undefined ? s.i : n, disabled: !!s.disabled, comment: s.comment || "",
+      flags: s.disabled ? "X" : (s.leases > 0 ? "A" : ""),
+      flagsTitle: s.disabled ? "disabled" : (s.leases > 0 ? "active leases" : "waiting for clients")
+    })).join("");
+    base = "/ipv6 dhcp-server";
+    newOptions = [{ key: "ipv6-dhcp-server", label: "DHCP Server" }];
+    status = servers.length + " items";
+  }
+  return tableWindow({
+    page: "ipv6", title: "IPv6 DHCP Server", icon: "IP",
+    tabs: tabs, activeTab: activeTab,
+    headers: headers, rowsHtml: rowsHtml, base: base, newOptions: newOptions,
+    status: status, actions: actions, empty: "No entries to show"
   });
 }
 
@@ -1696,6 +1743,7 @@ const SEARCH_INDEX = [
   { title: "IPv6 Firewall", route: "ipv6/firewall/filter", menu: "IP", desc: "IPv6 filter rules: chain, action, protocol, addresses, ports, interfaces and connection state", keywords: "ipv6 firewall filter rules icmpv6 ip6tables" },
   { title: "IPv6 ND", route: "ipv6/nd", menu: "IP", desc: "IPv6 Router Advertisement / SLAAC: prefix, intervals, lifetimes, hop limit, MTU, M/O flags and preference", keywords: "ipv6 nd router advertisement ra slaac prefix autonomous on-link" },
   { title: "IPv6 DHCP Client", route: "ipv6/dhcp-client", menu: "IP", desc: "DHCPv6 client with IA_NA address and IA_PD prefix delegation, bind status, DNS and expiry", keywords: "ipv6 dhcp client dhcpv6 ia_na ia_pd prefix delegation pd" },
+  { title: "IPv6 DHCP Server", route: "ipv6/dhcp-server", menu: "IP", desc: "DHCPv6 server with stateful IA_NA addresses, stateless DNS and active leases", keywords: "ipv6 dhcp server dhcpv6 dhcp6 ia_na lease rapid-commit stateless dhcp-server" },
   { title: "NAT66", route: "ipv6/firewall/nat", menu: "IP", desc: "IPv6 NAT rules: masquerade, src-nat, dst-nat with addresses, ports and interfaces", keywords: "ipv6 nat nat66 masquerade src-nat dst-nat firewall" },
   { title: "Users", route: "users", menu: "System", desc: "RouterWR users and enabled state", keywords: "user users password group admin" },
   { title: "Ping", route: "ping", menu: "Tools", desc: "Send ICMP echo requests from the router and view the output", keywords: "ping icmp echo tool tools network test" },
@@ -1789,6 +1837,18 @@ function addFormDef(key) {
       fItem("Autonomous", '<select name="autonomous"><option value="yes">yes</option><option value="no">no</option></select>') +
       fItem("On-Link", '<select name="onLink"><option value="yes">yes</option><option value="no">no</option></select>') +
       fItem("Preference", '<select name="preference"><option>medium</option><option>high</option><option>low</option></select>') +
+      fItem("DNS Server", '<input type="text" name="dnsServer" placeholder="2001:db8:1::53 (RDNSS)">') +
+      fItem("DNS Domain", '<input type="text" name="dnsDomain" placeholder="lan.example (DNSSL)">') +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') },
+    "ipv6-dhcp-server": { title: "New IPv6 DHCP Server", icon: "IP", action: "ipv6-dhcp-server-add", fields:
+      fItem("Interface", '<select name="iface">' + ifaceOptions("") + "</select>") +
+      fItem("Prefix", '<input type="text" name="prefix" placeholder="2001:db8:1::/64" required>') +
+      fItem("Range", '<input type="text" name="range" placeholder="::1000-::2000 (empty = default pool)">') +
+      fItem("DNS Server", '<input type="text" name="dns" placeholder="2001:db8:1::53 (comma separated)">') +
+      fItem("Lease Time", '<input type="text" name="lease" value="1h" placeholder="1h">') +
+      fItem("Preferred Lifetime", '<input type="text" name="preferred" placeholder="0 (auto = 80% of lease)">') +
+      fItem("Rapid Commit", '<select name="rapid"><option value="no">no</option><option value="yes">yes</option></select>') +
+      fItem("Stateless (DNS only)", '<select name="stateless"><option value="no">no</option><option value="yes">yes</option></select>') +
       fItem("Comment", '<input type="text" name="comment" placeholder="">') },
     "ipv6-dhcp-client": { title: "New IPv6 DHCP Client", icon: "IP", action: "ipv6-dhcp-client-add", fields:
       fItem("Interface", '<select name="iface">' + ifaceOptions("") + "</select>") +
@@ -1937,6 +1997,7 @@ function render() {
         else if (info.tab === "neighbors") html = renderIpv6Neighbors();
         else if (info.tab === "nd") html = renderIpv6Nd();
         else if (info.tab === "dhcp-client") html = renderIpv6DhcpClient();
+        else if (info.tab === "dhcp-server" || info.tab === "lease") html = renderIpv6DhcpServer(info.tab);
         else if (String(info.tab).indexOf("firewall") === 0) html = renderIpv6Firewall(info.tab);
         else html = renderIpv6Addresses();
         break;
@@ -2244,11 +2305,22 @@ async function handleForm(form) {
       (d.autonomous === "no" ? " autonomous=no" : "") +
       (d.onLink === "no" ? " on-link=no" : "") +
       (d.preference ? " ra-preference=" + q(d.preference) : "") +
+      (d.dnsServer ? " dns-server=" + q(d.dnsServer) : "") +
+      (d.dnsDomain ? " dns-domain=" + q(d.dnsDomain) : "") +
       (d.comment ? " comment=" + q(d.comment) : "");
   } else if (action === "ipv6-dhcp-client-add") {
     cmd = "/ipv6 dhcp-client add interface=" + q(d.iface) +
       (d.request ? " request=" + q(d.request) : "") +
       (d.prefixIface ? " prefix-interface=" + q(d.prefixIface) : "") +
+      (d.comment ? " comment=" + q(d.comment) : "");
+  } else if (action === "ipv6-dhcp-server-add") {
+    cmd = "/ipv6 dhcp-server add interface=" + q(d.iface) + " prefix=" + q(d.prefix) +
+      (d.range ? " range=" + q(d.range) : "") +
+      (d.dns ? " dns-server=" + q(d.dns) : "") +
+      (d.lease ? " lease-time=" + q(d.lease) : "") +
+      (d.preferred && d.preferred !== "0" ? " preferred-lifetime=" + q(d.preferred) : "") +
+      (d.rapid === "yes" ? " rapid-commit=yes" : "") +
+      (d.stateless === "yes" ? " stateless=yes" : "") +
       (d.comment ? " comment=" + q(d.comment) : "");
   } else if (action === "ipv6-nat-add") {
     cmd = "/ipv6 firewall nat add chain=" + q(d.chain) + " action=" + q(d.action) +

@@ -616,6 +616,8 @@ static void state_ipv6(jbuf *b)
         json_key(b, "autonomous"); jbuf_add(b, d->autonomous ? "true" : "false", d->autonomous ? 4 : 5); jbuf_add(b, ",", 1);
         json_key(b, "onLink"); jbuf_add(b, d->on_link ? "true" : "false", d->on_link ? 4 : 5); jbuf_add(b, ",", 1);
         json_key(b, "preference"); json_str(b, d->preference); jbuf_add(b, ",", 1);
+        json_key(b, "dns"); json_str(b, d->dns_server); jbuf_add(b, ",", 1);
+        json_key(b, "dnsDomain"); json_str(b, d->dns_domain); jbuf_add(b, ",", 1);
         json_key(b, "sent"); jbuf_printf(b, "%lu", d->sent); jbuf_add(b, ",", 1);
         json_key(b, "comment"); json_str(b, d->comment); jbuf_add(b, ",", 1);
         json_key(b, "disabled"); jbuf_add(b, d->disabled ? "true" : "false", d->disabled ? 4 : 5);
@@ -649,6 +651,48 @@ static void state_ipv6(jbuf *b)
         jbuf_add(b, "}", 1);
     }
     jbuf_add(b, "],", 2);
+
+    jbuf_add(b, "\"ipv6DhcpServers\":[", 19);
+    for (i = 0; i < g_cfg.ndhcp6_servers; i++) {
+        rw_dhcp6_server *s = &g_cfg.dhcp6_servers[i];
+        if (i)
+            jbuf_add(b, ",", 1);
+        jbuf_add(b, "{", 1);
+        json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+        json_key(b, "interface"); json_str(b, s->interface); jbuf_add(b, ",", 1);
+        json_key(b, "prefix"); json_str(b, s->prefix); jbuf_add(b, ",", 1);
+        json_key(b, "range"); json_str(b, s->range); jbuf_add(b, ",", 1);
+        json_key(b, "dns"); json_str(b, s->dns_server); jbuf_add(b, ",", 1);
+        json_key(b, "leaseTime"); jbuf_printf(b, "%d", s->lease_time); jbuf_add(b, ",", 1);
+        json_key(b, "preferredLifetime"); jbuf_printf(b, "%d", s->preferred_lifetime); jbuf_add(b, ",", 1);
+        json_key(b, "rapidCommit"); jbuf_add(b, s->rapid_commit ? "true" : "false", s->rapid_commit ? 4 : 5); jbuf_add(b, ",", 1);
+        json_key(b, "stateless"); jbuf_add(b, s->stateless ? "true" : "false", s->stateless ? 4 : 5); jbuf_add(b, ",", 1);
+        json_key(b, "leases"); jbuf_printf(b, "%d", services_dhcp6_server_lease_count(s->interface)); jbuf_add(b, ",", 1);
+        json_key(b, "comment"); json_str(b, s->comment); jbuf_add(b, ",", 1);
+        json_key(b, "disabled"); jbuf_add(b, s->disabled ? "true" : "false", s->disabled ? 4 : 5);
+        jbuf_add(b, "}", 1);
+    }
+    jbuf_add(b, "],", 2);
+
+    {
+        rw_dhcp6_lease leases[128];
+        int nl = services_dhcp6_leases(leases, 128);
+        jbuf_add(b, "\"ipv6DhcpLeases\":[", 18);
+        for (i = 0; i < nl; i++) {
+            if (i)
+                jbuf_add(b, ",", 1);
+            jbuf_add(b, "{", 1);
+            json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+            json_key(b, "address"); json_str(b, leases[i].address); jbuf_add(b, ",", 1);
+            json_key(b, "duid"); json_str(b, leases[i].duid); jbuf_add(b, ",", 1);
+            json_key(b, "iaid"); jbuf_printf(b, "%u", leases[i].iaid); jbuf_add(b, ",", 1);
+            json_key(b, "iface"); json_str(b, leases[i].iface); jbuf_add(b, ",", 1);
+            json_key(b, "hostname"); json_str(b, leases[i].hostname); jbuf_add(b, ",", 1);
+            json_key(b, "expires"); jbuf_printf(b, "%lld", leases[i].expires);
+            jbuf_add(b, "}", 1);
+        }
+        jbuf_add(b, "],", 2);
+    }
 
     jbuf_add(b, "\"ipv6Nats\":[", 12);
     for (i = 0; i < g_cfg.nipv6_nats; i++) {

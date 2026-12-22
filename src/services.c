@@ -9,6 +9,7 @@
 #include "util.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -2287,6 +2288,13 @@ static void *ra_thread(void *arg)
             p.autonomous = list[i].autonomous;
             p.on_link = list[i].on_link;
             rw_strlcpy(p.preference, list[i].preference, sizeof(p.preference));
+            rw_strlcpy(p.rdnss, list[i].dns_server, sizeof(p.rdnss));
+            rw_strlcpy(p.dnssl, list[i].dns_domain, sizeof(p.dnssl));
+            /* RFC 8106 suggests 3 * MaxRtrAdvInterval (capped at 2 hours). */
+            p.dns_lifetime = list[i].ra_interval > 0 ?
+                list[i].ra_interval * 3 : 90;
+            if (p.dns_lifetime > 7200)
+                p.dns_lifetime = 7200;
             ok = net_ra_send(&p, err, sizeof(err)) == 0;
 
             config_lock();
@@ -2977,6 +2985,868 @@ static void *dhcp6_client_thread(void *arg)
 }
 
 /* ------------------------------------------------------------------ */
+/* DHCPv6 server (IA_NA stateful + stateless Information-Request)      */
+/* ------------------------------------------------------------------ */
+
+#define RW_V6_LEASE_MAX 128
+#define DHCP6_CONFIRM 4
+#define DHCP6_RENEW 5
+#define DHCP6_REBIND 6
+#define DHCP6_RELEASE 8
+#define DHCP6_DECLINE 9
+#define DHCP6_INFO_REQUEST 11
+#define DHCP6_OPT_FQDN 39
+
+#define DHCP6_STATUS_SUCCESS 0
+#define DHCP6_STATUS_UNSPECFAIL 1
+#define DHCP6_STATUS_NOADDRS 2
+#define DHCP6_STATUS_NOBINDING 3
+#define DHCP6_STATUS_NOTONLINK 4
+
+typedef struct {
+    int used;
+    unsigned char duid[130];
+    int duid_len;
+    uint32_t iaid;
+    unsigned char addr[16];
+    char iface[64];  /* configuration interface name */
+    char osname[64];
+    char hostname[64];
+    time_t bound;
+    time_t expires;
+} svc_v6_lease;
+
+typedef struct {
+    int fd;
+    char osname[64];
+} dh6_sock;
+
+static svc_v6_lease g_v6_leases[RW_V6_LEASE_MAX];
+static dh6_sock g_v6srv_socks[RW_MAX_DHCP6_SERVER];
+
+static void d6_duid_hex(const unsigned char *duid, int len, char *out, size_t outn)
+{
+    static const char hex[] = "0123456789abcdef";
+    int i;
+    size_t pos = 0;
+
+    if (outn == 0)
+        return;
+    out[0] = '\0';
+    for (i = 0; i < len && pos + 2 < outn; i++) {
+        out[pos++] = hex[duid[i] >> 4];
+        out[pos++] = hex[duid[i] & 0x0f];
+    }
+    out[pos] = '\0';
+}
+
+int services_dhcp6_leases(rw_dhcp6_lease *out, int max)
+{
+    time_t now = time(NULL);
+    int i, n = 0;
+
+    if (out == NULL || max <= 0)
+        return 0;
+    config_lock();
+    for (i = 0; i < RW_V6_LEASE_MAX && n < max; i++) {
+        svc_v6_lease *l = &g_v6_leases[i];
+        if (!l->used || l->expires <= now)
+            continue;
+        memset(&out[n], 0, sizeof(out[n]));
+        inet_ntop(AF_INET6, l->addr, out[n].address, sizeof(out[n].address));
+        d6_duid_hex(l->duid, l->duid_len, out[n].duid, sizeof(out[n].duid));
+        out[n].iaid = l->iaid;
+        rw_strlcpy(out[n].iface, l->iface, sizeof(out[n].iface));
+        rw_strlcpy(out[n].hostname, l->hostname, sizeof(out[n].hostname));
+        out[n].expires = (long long)(l->expires - now);
+        n++;
+    }
+    config_unlock();
+    return n;
+}
+
+int services_dhcp6_server_lease_count(const char *iface)
+{
+    time_t now = time(NULL);
+    int i, c = 0;
+
+    if (iface == NULL)
+        return 0;
+    config_lock();
+    for (i = 0; i < RW_V6_LEASE_MAX; i++) {
+        svc_v6_lease *l = &g_v6_leases[i];
+        if (l->used && l->expires > now && !strcmp(l->iface, iface))
+            c++;
+    }
+    config_unlock();
+    return c;
+}
+
+static const unsigned char *d6_find(const unsigned char *buf, int len,
+                                    uint16_t code, int *olen)
+{
+    int off = 0;
+
+    while (off + 4 <= len) {
+        uint16_t c = (uint16_t)(((uint16_t)buf[off] << 8) | buf[off + 1]);
+        int l = ((int)buf[off + 2] << 8) | buf[off + 3];
+        if (off + 4 + l > len)
+            break;
+        if (c == code) {
+            if (olen != NULL)
+                *olen = l;
+            return buf + off + 4;
+        }
+        off += 4 + l;
+    }
+    return NULL;
+}
+
+static int d6_put_status(unsigned char *buf, int len, int max, uint16_t code)
+{
+    unsigned char st[2];
+
+    st[0] = (unsigned char)(code >> 8);
+    st[1] = (unsigned char)(code & 0xff);
+    return dh6_put(buf, len, max, DHCP6_OPT_STATUS, st, 2);
+}
+
+static int d6_put_iana(unsigned char *buf, int len, int max, uint32_t iaid,
+                       const unsigned char *addr, uint32_t pref, uint32_t valid,
+                       int status)
+{
+    unsigned char ia[12];
+    int data_off;
+
+    if (len + 4 + 12 > max)
+        return -1;
+    put32(ia, iaid);
+    put32(ia + 4, valid / 2);
+    put32(ia + 8, (valid / 5) * 4);
+    len = dh6_put(buf, len, max, DHCP6_OPT_IA_NA, ia, 12);
+    if (len < 0)
+        return -1;
+    data_off = len;
+    if (addr != NULL) {
+        unsigned char a[24];
+        memcpy(a, addr, 16);
+        put32(a + 16, pref);
+        put32(a + 20, valid);
+        len = dh6_put(buf, len, max, DHCP6_OPT_IAADDR, a, 24);
+        if (len < 0)
+            return -1;
+    }
+    if (status >= 0) {
+        len = d6_put_status(buf, len, max, (uint16_t)status);
+        if (len < 0)
+            return -1;
+    }
+    /* Fill in the IA_NA option length: the 12 fixed bytes plus all nested
+     * options. data_off is 16 bytes after the option start. */
+    {
+        int vlen = len - data_off + 12;
+        buf[data_off - 14] = (unsigned char)(vlen >> 8);
+        buf[data_off - 13] = (unsigned char)(vlen & 0xff);
+    }
+    return len;
+}
+
+static int d6_put_dns(unsigned char *buf, int len, int max, const char *list)
+{
+    unsigned char addrs[256];
+    int n = 0;
+    char tmp[256];
+    char *save = NULL;
+    char *tok;
+
+    if (list == NULL || list[0] == '\0')
+        return len;
+    rw_strlcpy(tmp, list, sizeof(tmp));
+    for (tok = strtok_r(tmp, ",", &save); tok != NULL;
+         tok = strtok_r(NULL, ",", &save)) {
+        struct in6_addr a;
+        char *p = tok;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        rw_trim(p);
+        if (n >= 16)
+            break;
+        if (*p != '\0' && inet_pton(AF_INET6, p, &a) == 1) {
+            memcpy(addrs + n * 16, &a, 16);
+            n++;
+        }
+    }
+    if (n == 0)
+        return len;
+    return dh6_put(buf, len, max, DHCP6_OPT_DNS, addrs, n * 16);
+}
+
+static uint32_t d6_hash(const unsigned char *p, int n)
+{
+    uint32_t h = 2166136261u;
+    int i;
+
+    for (i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static uint64_t d6_host64(const struct in6_addr *a)
+{
+    uint64_t v = 0;
+    int i;
+
+    for (i = 8; i < 16; i++)
+        v = (v << 8) | a->s6_addr[i];
+    return v;
+}
+
+static void d6_set_host64(struct in6_addr *a, uint64_t v)
+{
+    int i;
+
+    for (i = 15; i >= 8; i--) {
+        a->s6_addr[i] = (unsigned char)(v & 0xff);
+        v >>= 8;
+    }
+}
+
+/* Lease helpers. Caller must hold config_lock. */
+static int d6_lease_find_locked(const unsigned char *duid, int duid_len,
+                                uint32_t iaid, const char *iface)
+{
+    int i;
+
+    for (i = 0; i < RW_V6_LEASE_MAX; i++) {
+        svc_v6_lease *l = &g_v6_leases[i];
+        if (l->used && l->duid_len == duid_len &&
+            !memcmp(l->duid, duid, (size_t)duid_len) && l->iaid == iaid &&
+            !strcmp(l->iface, iface))
+            return i;
+    }
+    return -1;
+}
+
+static int d6_addr_in_use_locked(const unsigned char *addr, int skip)
+{
+    int i;
+
+    for (i = 0; i < RW_V6_LEASE_MAX; i++) {
+        svc_v6_lease *l = &g_v6_leases[i];
+        if (i == skip || !l->used || l->expires <= time(NULL))
+            continue;
+        if (!memcmp(l->addr, addr, 16))
+            return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    rw_dhcp6_server cfg;
+    char osname[64];
+    struct in6_addr prefix;
+    int plen;
+    struct in6_addr start;
+    struct in6_addr end;
+    unsigned char duid[10];
+    int slot; /* socket table index for poll mapping, -1 = none */
+} dh6_srv;
+
+static int d6_split_cidr(const char *cidr, struct in6_addr *addr, int *plen)
+{
+    char tmp[128];
+    char *slash;
+    long p = 64;
+
+    if (cidr == NULL || cidr[0] == '\0' || strlen(cidr) >= sizeof(tmp))
+        return -1;
+    rw_strlcpy(tmp, cidr, sizeof(tmp));
+    slash = strchr(tmp, '/');
+    if (slash != NULL) {
+        *slash = '\0';
+        p = strtol(slash + 1, NULL, 10);
+        if (p < 0 || p > 128)
+            return -1;
+    }
+    if (inet_pton(AF_INET6, tmp, addr) != 1)
+        return -1;
+    *plen = (int)p;
+    return 0;
+}
+
+static int d6_srv_prepare(dh6_srv *rt, const rw_dhcp6_server *cfg)
+{
+    char tmp[160];
+    char *dash;
+    struct in6_addr a, b;
+
+    memset(rt, 0, sizeof(*rt));
+    rt->cfg = *cfg;
+    if (d6_split_cidr(cfg->prefix, &a, &rt->plen) != 0 || rt->plen != 64)
+        return -1;
+    rt->prefix = a;
+    memset(&rt->prefix.s6_addr[8], 0, 8);
+    rt->start = rt->prefix;
+    rt->end = rt->prefix;
+    if (cfg->range[0] == '\0') {
+        rt->start.s6_addr[14] = 0x10;
+        rt->start.s6_addr[15] = 0x00;
+        rt->end.s6_addr[14] = 0xff;
+        rt->end.s6_addr[15] = 0xff;
+    } else {
+        if (strlen(cfg->range) >= sizeof(tmp))
+            return -1;
+        rw_strlcpy(tmp, cfg->range, sizeof(tmp));
+        dash = strchr(tmp, '-');
+        if (dash == NULL)
+            return -1;
+        *dash = '\0';
+        if (inet_pton(AF_INET6, tmp, &a) != 1 ||
+            inet_pton(AF_INET6, dash + 1, &b) != 1)
+            return -1;
+        if (memcmp(a.s6_addr, rt->prefix.s6_addr, 8) != 0) {
+            if (memcmp(a.s6_addr, &in6addr_any.s6_addr[0], 8) != 0)
+                return -1;
+            memcpy(a.s6_addr, rt->prefix.s6_addr, 8);
+        }
+        if (memcmp(b.s6_addr, rt->prefix.s6_addr, 8) != 0) {
+            if (memcmp(b.s6_addr, &in6addr_any.s6_addr[0], 8) != 0)
+                return -1;
+            memcpy(b.s6_addr, rt->prefix.s6_addr, 8);
+        }
+        if (memcmp(a.s6_addr, b.s6_addr, 16) > 0)
+            return -1;
+        rt->start = a;
+        rt->end = b;
+    }
+    return 0;
+}
+
+/* Finds or allocates an IA_NA address. Returns 0 and fills out on success;
+ * 1 with *err_status = NotOnLink when the requested address is off-link;
+ * 2 with *err_status = NoAddrsAvail when the pool is exhausted. When commit
+ * is 0 (Advertise without rapid commit) a candidate is computed but no lease
+ * is stored unless the client already owns one. Caller holds config_lock. */
+static int d6_alloc_locked(const dh6_srv *rt, const unsigned char *duid,
+                           int duid_len, uint32_t iaid, const char *hostname,
+                           const struct in6_addr *requested, int commit,
+                           struct in6_addr *out)
+{
+    time_t now = time(NULL);
+    int idx = d6_lease_find_locked(duid, duid_len, iaid, rt->cfg.interface);
+    uint64_t start = d6_host64(&rt->start);
+    uint64_t end = d6_host64(&rt->end);
+    uint64_t count, i, first;
+    int have = 0;
+
+    if (idx >= 0 && g_v6_leases[idx].expires > now) {
+        memcpy(out->s6_addr, g_v6_leases[idx].addr, 16);
+        have = 1;
+    }
+    if (!have && requested != NULL) {
+        uint64_t h;
+        if (memcmp(requested->s6_addr, rt->prefix.s6_addr, 8) != 0)
+            return 1;
+        h = d6_host64(requested);
+        if (h < start || h > end)
+            return 1;
+        if (!d6_addr_in_use_locked(requested->s6_addr, idx)) {
+            memcpy(out->s6_addr, requested->s6_addr, 16);
+            have = 1;
+        }
+    }
+    if (!have) {
+        uint64_t limit;
+        if (end < start)
+            return 2;
+        count = end - start + 1;
+        {
+            unsigned char ia[4];
+            uint32_t h = d6_hash(duid, duid_len);
+            put32(ia, iaid);
+            h ^= d6_hash(ia, 4);
+            h *= 16777619u;
+            first = (uint64_t)h % count;
+        }
+        limit = count < 65536 ? count : 65536;
+        for (i = 0; i < limit; i++) {
+            struct in6_addr c = rt->prefix;
+            d6_set_host64(&c, start + ((first + i) % count));
+            if (d6_addr_in_use_locked(c.s6_addr, idx))
+                continue;
+            memcpy(out->s6_addr, c.s6_addr, 16);
+            have = 1;
+            break;
+        }
+    }
+    if (!have)
+        return 2;
+    if (!commit && idx < 0)
+        return 0;
+    if (idx < 0) {
+        for (i = 0; i < RW_V6_LEASE_MAX; i++) {
+            if (!g_v6_leases[i].used) {
+                idx = (int)i;
+                break;
+            }
+        }
+        if (idx < 0) {
+            time_t oldest = now + 1;
+            for (i = 0; i < RW_V6_LEASE_MAX; i++) {
+                if (g_v6_leases[i].expires <= oldest) {
+                    oldest = g_v6_leases[i].expires;
+                    idx = (int)i;
+                }
+            }
+        }
+        if (idx < 0)
+            return 2;
+        memset(&g_v6_leases[idx], 0, sizeof(g_v6_leases[idx]));
+        g_v6_leases[idx].used = 1;
+        g_v6_leases[idx].duid_len = duid_len;
+        memcpy(g_v6_leases[idx].duid, duid, (size_t)duid_len);
+        g_v6_leases[idx].iaid = iaid;
+        rw_strlcpy(g_v6_leases[idx].iface, rt->cfg.interface,
+                   sizeof(g_v6_leases[idx].iface));
+        rw_strlcpy(g_v6_leases[idx].osname, rt->osname,
+                   sizeof(g_v6_leases[idx].osname));
+    }
+    memcpy(g_v6_leases[idx].addr, out->s6_addr, 16);
+    if (hostname != NULL && hostname[0] != '\0')
+        rw_strlcpy(g_v6_leases[idx].hostname, hostname,
+                   sizeof(g_v6_leases[idx].hostname));
+    g_v6_leases[idx].bound = now;
+    g_v6_leases[idx].expires = now +
+        (rt->cfg.lease_time > 0 ? rt->cfg.lease_time : 3600);
+    return 0;
+}
+
+static void d6_lease_remove_locked(const unsigned char *duid, int duid_len,
+                                   uint32_t iaid, const char *iface)
+{
+    int idx = d6_lease_find_locked(duid, duid_len, iaid, iface);
+
+    if (idx >= 0)
+        memset(&g_v6_leases[idx], 0, sizeof(g_v6_leases[idx]));
+}
+
+static void d6_decode_fqdn(const unsigned char *wire, int len, char *out,
+                           size_t outn)
+{
+    int off = 0;
+    size_t pos = 0;
+
+    if (outn == 0)
+        return;
+    out[0] = '\0';
+    while (off < len) {
+        int lab = wire[off++];
+        int i;
+        if (lab == 0)
+            break;
+        if (lab > 63 || off + lab > len)
+            break;
+        if (pos > 0 && pos + 1 < outn)
+            out[pos++] = '.';
+        for (i = 0; i < lab && pos + 1 < outn; i++) {
+            unsigned char c = wire[off + i];
+            if (!(isalnum(c) || c == '-' || c == '_'))
+                c = '-';
+            out[pos++] = (char)c;
+        }
+        off += lab;
+    }
+    out[pos] = '\0';
+}
+
+static void dhcp6_srv_handle(int fd, const dh6_srv *rt,
+                             const unsigned char *msg, int mlen,
+                             const struct sockaddr_in6 *from)
+{
+    unsigned char out[1200];
+    const unsigned char *opts, *cid, *sid, *iana, *fqdn;
+    int optlen, cidlen = 0, sidlen = 0, ianalen = 0, fqdnlen = 0;
+    int mtype, olen, reply_type, lease_time, pref, valid;
+    int forbid_sid, need_sid;
+    uint32_t xid, iaid = 0;
+    const unsigned char *reqp = NULL;
+    struct in6_addr req;
+    char hostname[64] = "";
+    time_t now = time(NULL);
+
+    if (mlen < 4)
+        return;
+    mtype = msg[0];
+    if (mtype != DHCP6_SOLICIT && mtype != DHCP6_REQUEST &&
+        mtype != DHCP6_RENEW && mtype != DHCP6_REBIND &&
+        mtype != DHCP6_CONFIRM && mtype != DHCP6_RELEASE &&
+        mtype != DHCP6_DECLINE && mtype != DHCP6_INFO_REQUEST)
+        return;
+    if (rt->cfg.stateless && mtype != DHCP6_INFO_REQUEST)
+        return;
+    opts = msg + 4;
+    optlen = mlen - 4;
+    cid = d6_find(opts, optlen, DHCP6_OPT_CLIENTID, &cidlen);
+    sid = d6_find(opts, optlen, DHCP6_OPT_SERVERID, &sidlen);
+    if (cid != NULL && (cidlen <= 0 || cidlen > 130))
+        return;
+    if (mtype != DHCP6_INFO_REQUEST && cid == NULL)
+        return;
+    forbid_sid = (mtype == DHCP6_SOLICIT || mtype == DHCP6_REBIND ||
+                  mtype == DHCP6_CONFIRM);
+    need_sid = (mtype == DHCP6_REQUEST || mtype == DHCP6_RENEW ||
+                mtype == DHCP6_RELEASE || mtype == DHCP6_DECLINE);
+    if (forbid_sid) {
+        if (sid != NULL)
+            return;
+    } else if (need_sid) {
+        if (sid == NULL || sidlen != 10 || memcmp(sid, rt->duid, 10) != 0)
+            return;
+    } else if (mtype == DHCP6_INFO_REQUEST) {
+        /* RFC 8415: Information-request must not carry a Server Identifier. */
+        if (sid != NULL)
+            return;
+    } else if (sid != NULL &&
+               (sidlen != 10 || memcmp(sid, rt->duid, 10) != 0)) {
+        return;
+    }
+
+    reply_type = (mtype == DHCP6_SOLICIT) ? DHCP6_ADVERTISE : DHCP6_REPLY;
+    xid = ((uint32_t)msg[1] << 16) | ((uint32_t)msg[2] << 8) | msg[3];
+    (void)xid;
+    out[0] = (unsigned char)reply_type;
+    out[1] = msg[1];
+    out[2] = msg[2];
+    out[3] = msg[3];
+    olen = 4;
+    olen = dh6_put(out, olen, (int)sizeof(out), DHCP6_OPT_SERVERID,
+                   rt->duid, 10);
+    if (olen < 0)
+        return;
+    if (cid != NULL) {
+        olen = dh6_put(out, olen, (int)sizeof(out), DHCP6_OPT_CLIENTID,
+                       cid, cidlen);
+        if (olen < 0)
+            return;
+    }
+    olen = d6_put_dns(out, olen, (int)sizeof(out), rt->cfg.dns_server);
+    if (olen < 0)
+        return;
+
+    lease_time = rt->cfg.lease_time > 0 ? rt->cfg.lease_time : 3600;
+    pref = rt->cfg.preferred_lifetime > 0 ? rt->cfg.preferred_lifetime :
+           (lease_time / 5) * 4;
+    valid = lease_time;
+
+    iana = d6_find(opts, optlen, DHCP6_OPT_IA_NA, &ianalen);
+    if (iana != NULL && ianalen >= 12) {
+        const unsigned char *iaaddr;
+        int iaaddrlen = 0;
+        iaid = get32(iana);
+        iaaddr = d6_find(iana + 12, ianalen - 12, 5 /* IAADDR */, &iaaddrlen);
+        if (iaaddr != NULL && iaaddrlen >= 24) {
+            memcpy(req.s6_addr, iaaddr, 16);
+            reqp = req.s6_addr;
+        }
+    } else {
+        iana = NULL;
+    }
+    fqdn = d6_find(opts, optlen, DHCP6_OPT_FQDN, &fqdnlen);
+    if (fqdn != NULL && fqdnlen > 1)
+        d6_decode_fqdn(fqdn + 1, fqdnlen - 1, hostname, sizeof(hostname));
+
+    config_lock();
+    if (mtype == DHCP6_SOLICIT) {
+        int rapid = rt->cfg.rapid_commit &&
+                    d6_find(opts, optlen, DHCP6_OPT_RAPID, NULL) != NULL;
+        if (rapid)
+            reply_type = DHCP6_REPLY;
+        if (!rt->cfg.stateless && iana != NULL) {
+            struct in6_addr chosen;
+            int rc = d6_alloc_locked(rt, cid, cidlen, iaid, hostname, NULL,
+                                     rapid, &chosen);
+            if (rc != 0)
+                olen = d6_put_iana(out, olen, (int)sizeof(out), iaid, NULL,
+                                   0, 0, DHCP6_STATUS_NOADDRS);
+            else {
+                if (rapid)
+                    olen = dh6_put(out, olen, (int)sizeof(out),
+                                   DHCP6_OPT_RAPID, NULL, 0);
+                if (olen >= 0)
+                    olen = d6_put_iana(out, olen, (int)sizeof(out), iaid,
+                                       chosen.s6_addr, (uint32_t)pref,
+                                       (uint32_t)valid, -1);
+            }
+        } else if (rapid) {
+            olen = dh6_put(out, olen, (int)sizeof(out), DHCP6_OPT_RAPID,
+                           NULL, 0);
+        }
+    } else if (mtype == DHCP6_REQUEST) {
+        if (!rt->cfg.stateless && iana != NULL) {
+            struct in6_addr chosen;
+            int rc = d6_alloc_locked(rt, cid, cidlen, iaid, hostname,
+                                     reqp != NULL ? &req : NULL, 1, &chosen);
+            if (rc == 1)
+                olen = d6_put_iana(out, olen, (int)sizeof(out), iaid, NULL,
+                                   0, 0, DHCP6_STATUS_NOTONLINK);
+            else if (rc != 0)
+                olen = d6_put_iana(out, olen, (int)sizeof(out), iaid, NULL,
+                                   0, 0, DHCP6_STATUS_NOADDRS);
+            else
+                olen = d6_put_iana(out, olen, (int)sizeof(out), iaid,
+                                   chosen.s6_addr, (uint32_t)pref,
+                                   (uint32_t)valid, -1);
+        }
+    } else if (mtype == DHCP6_RENEW || mtype == DHCP6_REBIND) {
+        if (iana != NULL) {
+            int idx = d6_lease_find_locked(cid, cidlen, iaid,
+                                           rt->cfg.interface);
+            if (idx < 0 || g_v6_leases[idx].expires <= now) {
+                olen = d6_put_iana(out, olen, (int)sizeof(out), iaid, NULL,
+                                   0, 0, DHCP6_STATUS_NOBINDING);
+            } else {
+                struct in6_addr a;
+                memcpy(a.s6_addr, g_v6_leases[idx].addr, 16);
+                if (hostname[0] != '\0')
+                    rw_strlcpy(g_v6_leases[idx].hostname, hostname,
+                               sizeof(g_v6_leases[idx].hostname));
+                g_v6_leases[idx].bound = now;
+                g_v6_leases[idx].expires = now + lease_time;
+                olen = d6_put_iana(out, olen, (int)sizeof(out), iaid,
+                                   a.s6_addr, (uint32_t)pref,
+                                   (uint32_t)valid, -1);
+            }
+        }
+    } else if (mtype == DHCP6_CONFIRM) {
+        if (iana != NULL) {
+            int ok = 0;
+            if (reqp != NULL &&
+                !memcmp(req.s6_addr, rt->prefix.s6_addr, 8)) {
+                uint64_t h = d6_host64(&req);
+                if (h >= d6_host64(&rt->start) && h <= d6_host64(&rt->end))
+                    ok = 1;
+            }
+            olen = d6_put_iana(out, olen, (int)sizeof(out), iaid, NULL,
+                               0, 0, ok ? DHCP6_STATUS_SUCCESS :
+                               DHCP6_STATUS_NOTONLINK);
+        }
+    } else if (mtype == DHCP6_RELEASE || mtype == DHCP6_DECLINE) {
+        if (iana != NULL)
+            d6_lease_remove_locked(cid, cidlen, iaid, rt->cfg.interface);
+        olen = d6_put_status(out, olen, (int)sizeof(out),
+                             DHCP6_STATUS_SUCCESS);
+    } else { /* INFORMATION-REQUEST */
+        if (rt->cfg.stateless && iana != NULL) {
+            olen = d6_put_iana(out, olen, (int)sizeof(out), iaid, NULL, 0, 0,
+                               DHCP6_STATUS_NOADDRS);
+            if (olen < 0)
+                olen = -1;
+        }
+        if (olen >= 0)
+            olen = d6_put_status(out, olen, (int)sizeof(out),
+                                 DHCP6_STATUS_SUCCESS);
+    }
+    config_unlock();
+    if (olen < 0)
+        return;
+    out[0] = (unsigned char)reply_type;
+    (void)sendto(fd, out, (size_t)olen, 0, (const struct sockaddr *)from,
+                 sizeof(*from));
+}
+
+static int dhcp6_srv_socket(const char *osname)
+{
+    struct sockaddr_in6 sa;
+    struct ipv6_mreq mreq;
+    int fd, one = 1;
+    unsigned int idx = if_nametoindex(osname);
+
+    if (idx == 0)
+        return -1;
+    fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return -1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+    if (net_socket_bind_device(fd, osname) != 0) {
+        close(fd);
+        return -1;
+    }
+    memset(&sa, 0, sizeof(sa));
+    sa.sin6_family = AF_INET6;
+    sa.sin6_addr = in6addr_any;
+    sa.sin6_port = htons(DHCP6_SERVER_PORT);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return -1;
+    }
+    memset(&mreq, 0, sizeof(mreq));
+    inet_pton(AF_INET6, "ff02::1:2", &mreq.ipv6mr_multiaddr);
+    mreq.ipv6mr_interface = idx;
+    if (setsockopt(fd, IPPROTO_IPV6, IPV6_JOIN_GROUP, &mreq,
+                   sizeof(mreq)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void *dhcp6_server_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        dh6_srv srvs[RW_MAX_DHCP6_SERVER];
+        int n = 0, i, j;
+        int used[RW_MAX_DHCP6_SERVER] = { 0 };
+        struct pollfd pfds[RW_MAX_DHCP6_SERVER];
+        int nfds = 0;
+
+        config_lock();
+        for (i = 0; i < g_cfg.ndhcp6_servers && n < RW_MAX_DHCP6_SERVER; i++) {
+            rw_dhcp6_server *cfg = &g_cfg.dhcp6_servers[i];
+            rw_iface *ifp;
+            unsigned char mac[6];
+
+            if (!license_has_feature("dhcp-server"))
+                break;
+            if (cfg->disabled)
+                continue;
+            ifp = config_find_if(cfg->interface);
+            if (ifp == NULL || ifp->disabled || !net_if_present(ifp->osname))
+                continue;
+            if (d6_srv_prepare(&srvs[n], cfg) != 0)
+                continue;
+            rw_strlcpy(srvs[n].osname, ifp->osname, sizeof(srvs[n].osname));
+            memset(mac, 0, sizeof(mac));
+            if (net_iface_mac(ifp->osname, mac) != 0)
+                memset(mac, 0, sizeof(mac));
+            /* DUID-LL: type 3, hardware type 1 (Ethernet), MAC. */
+            srvs[n].duid[0] = 0;
+            srvs[n].duid[1] = 3;
+            srvs[n].duid[2] = 0;
+            srvs[n].duid[3] = 1;
+            memcpy(srvs[n].duid + 4, mac, 6);
+            n++;
+        }
+        config_unlock();
+
+        for (i = 0; i < n; i++) {
+            int found = -1;
+            srvs[i].slot = -1;
+            for (j = 0; j < RW_MAX_DHCP6_SERVER; j++) {
+                if (g_v6srv_socks[j].fd >= 0 &&
+                    !strcmp(g_v6srv_socks[j].osname, srvs[i].osname)) {
+                    found = j;
+                    break;
+                }
+            }
+            if (found < 0) {
+                for (j = 0; j < RW_MAX_DHCP6_SERVER; j++) {
+                    if (g_v6srv_socks[j].fd < 0) {
+                        int fd = dhcp6_srv_socket(srvs[i].osname);
+                        if (fd >= 0) {
+                            g_v6srv_socks[j].fd = fd;
+                            rw_strlcpy(g_v6srv_socks[j].osname,
+                                       srvs[i].osname,
+                                       sizeof(g_v6srv_socks[j].osname));
+                            found = j;
+                            rw_log(0, "dhcp6", "server listening on %s",
+                                   srvs[i].osname);
+                        }
+                        break;
+                    }
+                }
+            }
+            if (found >= 0) {
+                used[found] = 1;
+                pfds[nfds].fd = g_v6srv_socks[found].fd;
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                nfds++;
+                /* Remember which socket slot this server uses. */
+                srvs[i].slot = found;
+            }
+        }
+        for (j = 0; j < RW_MAX_DHCP6_SERVER; j++) {
+            if (g_v6srv_socks[j].fd >= 0 && !used[j]) {
+                close(g_v6srv_socks[j].fd);
+                g_v6srv_socks[j].fd = -1;
+                g_v6srv_socks[j].osname[0] = '\0';
+            }
+        }
+        /* Drop expired leases and leases whose server was removed. */
+        config_lock();
+        for (j = 0; j < RW_V6_LEASE_MAX; j++) {
+            time_t now = time(NULL);
+            svc_v6_lease *l = &g_v6_leases[j];
+            if (!l->used)
+                continue;
+            if (l->expires <= now) {
+                memset(l, 0, sizeof(*l));
+                continue;
+            }
+            {
+                int alive = 0;
+                for (i = 0; i < n; i++) {
+                    if (!strcmp(srvs[i].cfg.interface, l->iface)) {
+                        alive = (!srvs[i].cfg.stateless &&
+                                 l->osname[0] &&
+                                 !memcmp(l->addr, srvs[i].prefix.s6_addr, 8));
+                        break;
+                    }
+                }
+                if (!alive)
+                    memset(l, 0, sizeof(*l));
+            }
+        }
+        config_unlock();
+
+        if (nfds == 0) {
+            sleep(1);
+            continue;
+        }
+        if (poll(pfds, (nfds_t)nfds, 1000) <= 0)
+            continue;
+        for (i = 0; i < nfds; i++) {
+            unsigned char buf[1500];
+            struct sockaddr_in6 from;
+            socklen_t fromlen;
+            ssize_t r;
+            int si;
+
+            if (!(pfds[i].revents & POLLIN))
+                continue;
+            /* Map the poll slot back to the server snapshot. */
+            si = -1;
+            for (j = 0; j < n; j++) {
+                if (srvs[j].slot >= 0 && srvs[j].slot < RW_MAX_DHCP6_SERVER &&
+                    g_v6srv_socks[srvs[j].slot].fd == pfds[i].fd) {
+                    si = j;
+                    break;
+                }
+            }
+            if (si < 0)
+                continue;
+            fromlen = sizeof(from);
+            r = recvfrom(pfds[i].fd, buf, sizeof(buf), 0,
+                         (struct sockaddr *)&from, &fromlen);
+            if (r <= 0)
+                continue;
+            dhcp6_srv_handle(pfds[i].fd, &srvs[si], buf, (int)r, &from);
+        }
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Start                                                               */
+/* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
 /* Start                                                               */
 /* ------------------------------------------------------------------ */
 
@@ -3201,11 +4071,15 @@ void services_start(void)
     g_started = 1;
     for (int i = 0; i < RW_MAX_DHCP_SERVER; i++)
         g_srv_socks[i].fd = -1;
+    for (int i = 0; i < RW_MAX_DHCP6_SERVER; i++)
+        g_v6srv_socks[i].fd = -1;
     if (pthread_create(&t, NULL, dhcp_server_thread, NULL) == 0)
         pthread_detach(t);
     if (pthread_create(&t, NULL, dhcp_client_thread, NULL) == 0)
         pthread_detach(t);
     if (pthread_create(&t, NULL, dhcp6_client_thread, NULL) == 0)
+        pthread_detach(t);
+    if (pthread_create(&t, NULL, dhcp6_server_thread, NULL) == 0)
         pthread_detach(t);
     if (pthread_create(&t, NULL, ra_thread, NULL) == 0)
         pthread_detach(t);

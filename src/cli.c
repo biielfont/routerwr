@@ -4,6 +4,7 @@
 #include "cli_internal.h"
 #include "config.h"
 #include "license.h"
+#include "services.h"
 #include "util.h"
 
 #include <ctype.h>
@@ -68,6 +69,9 @@ Menu g_menus[M_COUNT] = {
     [M_IPV6_FW_NAT] = { M_IPV6_FW_NAT, "nat", M_IPV6_FIREWALL },
     [M_IPV6_ND] = { M_IPV6_ND, "nd", M_IPV6 },
     [M_IPV6_DHCP_CLIENT] = { M_IPV6_DHCP_CLIENT, "dhcp-client", M_IPV6 },
+    [M_IPV6_DHCP_SERVER] = { M_IPV6_DHCP_SERVER, "dhcp-server", M_IPV6 },
+    [M_IPV6_DHCP_SERVER_LEASE] = { M_IPV6_DHCP_SERVER_LEASE, "lease",
+                                   M_IPV6_DHCP_SERVER },
     [M_TOOL] = { M_TOOL, "tool", M_ROOT },
     [M_TOOL_NETWATCH] = { M_TOOL_NETWATCH, "netwatch", M_TOOL },
     [M_SNMP] = { M_SNMP, "snmp", M_ROOT },
@@ -446,6 +450,19 @@ static int resolve_find(Menu *m, const char *expr)
         for (i = 0; i < g_cfg.ndhcp6_clients; i++) {
             if (!strcmp(key, "interface") &&
                 !strcmp(g_cfg.dhcp6_clients[i].interface, val))
+                return i;
+        }
+    } else if (m->id == M_IPV6_DHCP_SERVER) {
+        for (i = 0; i < g_cfg.ndhcp6_servers; i++) {
+            if (!strcmp(key, "interface") &&
+                !strcmp(g_cfg.dhcp6_servers[i].interface, val))
+                return i;
+        }
+    } else if (m->id == M_IPV6_DHCP_SERVER_LEASE) {
+        rw_dhcp6_lease lv[128];
+        int n = services_dhcp6_leases(lv, 128);
+        for (i = 0; i < n; i++) {
+            if (!strcmp(key, "address") && !strcmp(lv[i].address, val))
                 return i;
         }
     } else if (m->id == M_IPV6_ND) {
@@ -1207,6 +1224,8 @@ static const char *term_menu_desc(int id)
     case M_IPV6_FW_NAT: return "IPv6 network address translation (NAT66)";
     case M_IPV6_ND: return "IPv6 Neighbor Discovery (Router Advertisement / SLAAC)";
     case M_IPV6_DHCP_CLIENT: return "DHCPv6 client (address and prefix delegation)";
+    case M_IPV6_DHCP_SERVER: return "DHCPv6 server (stateful addresses and stateless DNS)";
+    case M_IPV6_DHCP_SERVER_LEASE: return "DHCPv6 server leases";
     case M_TOOL: return "Network diagnostic tools";
     case M_TOOL_NETWATCH: return "Host monitoring (netwatch)";
     case M_SNMP: return "SNMP agent";
@@ -1468,12 +1487,20 @@ static void term_collect_params(Menu *m, const char *cmd, char **toks, int nt,
             params[np++] = "retransmit-time="; params[np++] = "prefix-valid-lifetime=";
             params[np++] = "prefix-preferred-lifetime="; params[np++] = "autonomous=";
             params[np++] = "on-link="; params[np++] = "ra-preference=";
+            params[np++] = "dns-server="; params[np++] = "dns-domain=";
             params[np++] = "comment="; params[np++] = "disabled=";
             break;
         case M_IPV6_DHCP_CLIENT:
             params[np++] = "interface="; params[np++] = "request=";
             params[np++] = "prefix-interface="; params[np++] = "comment=";
             params[np++] = "disabled=";
+            break;
+        case M_IPV6_DHCP_SERVER:
+            params[np++] = "interface="; params[np++] = "prefix=";
+            params[np++] = "range="; params[np++] = "dns-server=";
+            params[np++] = "lease-time="; params[np++] = "preferred-lifetime=";
+            params[np++] = "rapid-commit="; params[np++] = "stateless=";
+            params[np++] = "comment="; params[np++] = "disabled=";
             break;
         case M_IP_FW_ADDR_LIST:
             params[np++] = "list="; params[np++] = "address=";

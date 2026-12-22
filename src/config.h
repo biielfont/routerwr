@@ -31,6 +31,7 @@
 #define RW_MAX_IPV6_FILTER 64
 #define RW_MAX_IPV6_ND 16
 #define RW_MAX_DHCP6_CLIENT 8
+#define RW_MAX_DHCP6_SERVER 8
 #define RW_MAX_IPV6_NAT 32
 #define RW_MAX_SCHED 16
 #define RW_MAX_BACKUPS 32
@@ -129,6 +130,8 @@ typedef struct {
     int autonomous; /* A flag */
     int on_link; /* L flag */
     char preference[8]; /* low | medium | high */
+    char dns_server[64]; /* RDNSS address advertised in the RA (RFC 8106) */
+    char dns_domain[128]; /* DNSSL suffix advertised in the RA */
     int disabled;
     char comment[128];
     /* Runtime state. Not written by /export. */
@@ -154,6 +157,19 @@ typedef struct {
     time_t expires;
     int has_lease;
 } rw_dhcp6_client;
+
+typedef struct {
+    char interface[64];
+    char prefix[64];       /* on-link prefix, e.g. 2001:db8:1::/64 */
+    char range[128];       /* optional host range ::1000-::2000 */
+    char dns_server[256];  /* DNS servers (comma separated) */
+    int lease_time;        /* preferred/valid lifetime base, seconds */
+    int preferred_lifetime; /* 0 = automatic (80% of lease-time) */
+    int rapid_commit;      /* answer Solicit with Reply + Rapid Commit */
+    int stateless;         /* only answer Information-Request */
+    int disabled;
+    char comment[128];
+} rw_dhcp6_server;
 
 typedef struct {
     char iface[64];
@@ -379,6 +395,8 @@ typedef struct {
     int nipv6_nd;
     rw_dhcp6_client dhcp6_clients[RW_MAX_DHCP6_CLIENT];
     int ndhcp6_clients;
+    rw_dhcp6_server dhcp6_servers[RW_MAX_DHCP6_SERVER];
+    int ndhcp6_servers;
     rw_ntp ntp;
     rw_log_action log_actions[RW_MAX_LOG_ACTIONS];
     int nlog_actions;

@@ -118,6 +118,9 @@ typedef struct {
     int autonomous;        /* A flag */
     int on_link;           /* L flag */
     char preference[8];    /* low | medium | high */
+    char rdnss[64];        /* RDNSS address (empty = no option) */
+    char dnssl[128];       /* DNSSL domain suffix (empty = no option) */
+    int dns_lifetime;      /* RDNSS/DNSSL lifetime, seconds */
 } rw_ra_params;
 int net_ra_send(const rw_ra_params *p, char *err, size_t errn);
 

@@ -1023,6 +1023,44 @@ def run_web_tests(port, version, newer):
           all(n.get("comment") != "web6nat" for n in state.get("ipv6Nats", [])),
           "%s %s %s" % (r1, r2, r3))
 
+    # IPv6 phase 3: ND DNS (RDNSS/DNSSL) and DHCPv6 server through the web API.
+    r1 = exec_cmd("/ipv6 nd add interface=ether1 prefix=2001:db8:89::/64 "
+                  "ra-interval=300 dns-server=2001:db8:89::53 dns-domain=lan.example "
+                  "comment=web6nddns")
+    r2 = exec_cmd("/ipv6 dhcp-server add interface=ether1 prefix=2001:db8:8a::/64 "
+                  "range=::100-::1ff dns-server=2001:db8:8a::53 lease-time=600 "
+                  "preferred-lifetime=300 rapid-commit=yes comment=web6srv")
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    nd_dns = [n for n in state.get("ipv6Nd", []) if n.get("comment") == "web6nddns"]
+    srv6 = [s for s in state.get("ipv6DhcpServers", []) if s.get("comment") == "web6srv"]
+    check("web ipv6 nd dns and dhcp-server add",
+          r1.get("ok") is True and r2.get("ok") is True and len(nd_dns) == 1 and
+          nd_dns[0].get("dns") == "2001:db8:89::53" and
+          nd_dns[0].get("dnsDomain") == "lan.example" and
+          len(srv6) == 1 and srv6[0].get("interface") == "ether1" and
+          srv6[0].get("prefix") == "2001:db8:8a::/64" and
+          srv6[0].get("range") == "::100-::1ff" and
+          srv6[0].get("dns") == "2001:db8:8a::53" and
+          srv6[0].get("leaseTime") == 600 and srv6[0].get("preferredLifetime") == 300 and
+          srv6[0].get("rapidCommit") is True and srv6[0].get("stateless") is False and
+          srv6[0].get("leases") == 0,
+          "%s %s / %s / %s" % (r1, r2, nd_dns, srv6))
+    export6b = opener.open(base + "/api/export", timeout=5).read().decode("utf-8", "replace")
+    check("web export ipv6 nd dns and dhcp-server",
+          'dns-server="2001:db8:89::53"' in export6b and
+          'dns-domain="lan.example"' in export6b and
+          '/ipv6 dhcp-server add interface="ether1" prefix="2001:db8:8a::/64"' in export6b and
+          'range="::100-::1ff"' in export6b and 'rapid-commit=yes' in export6b,
+          export6b)
+    r1 = exec_cmd("/ipv6 nd remove %d" % nd_dns[0].get("i")) if nd_dns else {"ok": False}
+    r2 = exec_cmd("/ipv6 dhcp-server remove %d" % srv6[0].get("i")) if srv6 else {"ok": False}
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    check("web ipv6 nd dns and dhcp-server remove",
+          r1.get("ok") is True and r2.get("ok") is True and
+          all(n.get("comment") != "web6nddns" for n in state.get("ipv6Nd", [])) and
+          all(s.get("comment") != "web6srv" for s in state.get("ipv6DhcpServers", [])),
+          "%s %s" % (r1, r2))
+
     r = exec_cmd("/system ntp client set enabled=yes servers=192.0.2.1")
     state = json.loads(opener.open(base + "/api/state", timeout=5).read())
     ntp = state.get("ntp", {})

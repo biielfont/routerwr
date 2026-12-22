@@ -146,6 +146,31 @@ static int is_ipv6_addr(const char *s)
            inet_pton(AF_INET6, s, &a) == 1;
 }
 
+static int valid_domain_name(const char *s)
+{
+    size_t len, lab = 0;
+    size_t i;
+
+    if (s == NULL || s[0] == '\0')
+        return 0;
+    len = strlen(s);
+    if (len > 253 || s[0] == '.' || s[len - 1] == '.')
+        return 0;
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '.') {
+            if (lab == 0 || lab > 63)
+                return 0;
+            lab = 0;
+        } else if (isalnum(c) || c == '-' || c == '_') {
+            lab++;
+        } else {
+            return 0;
+        }
+    }
+    return lab > 0 && lab <= 63;
+}
+
 static int bool_value(Args *a, const char *key, int def, int *ok)
 {
     const char *v = arg_get(a, key);
@@ -769,34 +794,36 @@ static void print_ipv6_nd_table(void)
 
     printf("Flags: X - disabled\n");
     if (!g_print_detail) {
-        printf("Columns: INTERFACE, PREFIX, RA-INTERVAL, RA-LIFETIME, HOP-LIMIT, MTU, MANAGED, OTHER, PREFERENCE, SENT, COMMENT\n");
-        printf("%-3s %-3s %-10s %-24s %-11s %-11s %-4s %-5s %-3s %-3s %-10s %-6s %s\n",
+        printf("Columns: INTERFACE, PREFIX, RA-INTERVAL, RA-LIFETIME, HOP-LIMIT, MTU, MANAGED, OTHER, RDNSS, DNSSL, PREFERENCE, SENT, COMMENT\n");
+        printf("%-3s %-3s %-10s %-24s %-11s %-11s %-4s %-5s %-3s %-3s %-24s %-16s %-10s %-6s %s\n",
                "#", "", "INTERFACE", "PREFIX", "RA-INTERVAL", "RA-LIFETIME",
-               "HOP", "MTU", "M", "O", "PREFERENCE", "SENT", "COMMENT");
+               "HOP", "MTU", "M", "O", "RDNSS", "DNSSL", "PREFERENCE", "SENT",
+               "COMMENT");
     }
     for (i = 0; i < g_cfg.nipv6_nd; i++) {
         rw_ipv6_nd *d = &g_cfg.ipv6_nd[i];
-        char det[640];
+        char det[896];
         snprintf(det, sizeof(det),
-                 "interface=\"%s\" prefix=\"%s\" ra-interval=%d ra-lifetime=%d hop-limit=%d mtu=%d managed-address-configuration=%s other-configuration=%s reachable-time=%d retransmit-time=%d prefix-valid-lifetime=%d prefix-preferred-lifetime=%d autonomous=%s on-link=%s ra-preference=%s disabled=%s sent=%lu comment=\"%s\"",
+                 "interface=\"%s\" prefix=\"%s\" ra-interval=%d ra-lifetime=%d hop-limit=%d mtu=%d managed-address-configuration=%s other-configuration=%s reachable-time=%d retransmit-time=%d prefix-valid-lifetime=%d prefix-preferred-lifetime=%d autonomous=%s on-link=%s ra-preference=%s dns-server=\"%s\" dns-domain=\"%s\" disabled=%s sent=%lu comment=\"%s\"",
                  d->iface, d->prefix, d->ra_interval, d->ra_lifetime,
                  d->hop_limit, d->mtu, d->managed ? "yes" : "no",
                  d->other ? "yes" : "no", d->reachable_time, d->retrans_time,
                  d->valid_lifetime, d->preferred_lifetime,
                  d->autonomous ? "yes" : "no", d->on_link ? "yes" : "no",
-                 d->preference, d->disabled ? "yes" : "no", d->sent,
-                 d->comment);
+                 d->preference, d->dns_server, d->dns_domain,
+                 d->disabled ? "yes" : "no", d->sent, d->comment);
         if (!detail_match(det))
             continue;
         if (g_print_detail) {
             printf("%-3d %-3s %s\n", i, d->disabled ? "X" : " ", det);
             continue;
         }
-        printf("%-3d %-3s %-10s %-24s %-11d %-11d %-4d %-5d %-3s %-3s %-10s %-6lu %s\n",
+        printf("%-3d %-3s %-10s %-24s %-11d %-11d %-4d %-5d %-3s %-3s %-24s %-16s %-10s %-6lu %s\n",
                i, d->disabled ? "X" : " ", d->iface,
                d->prefix[0] ? d->prefix : "(dhcp-pd)", d->ra_interval,
                d->ra_lifetime, d->hop_limit, d->mtu,
                d->managed ? "yes" : "no", d->other ? "yes" : "no",
+               d->dns_server, d->dns_domain,
                d->preference, d->sent, d->comment);
     }
 }
@@ -837,6 +864,78 @@ static void print_ipv6_dhcp_client_table(void)
                c->prefix_iface, status,
                c->address[0] ? c->address : "(none)",
                c->prefix[0] ? c->prefix : "(none)", expires, c->comment);
+    }
+}
+
+static void print_ipv6_dhcp_server_table(void)
+{
+    int i;
+
+    printf("Flags: X - disabled\n");
+    if (!g_print_detail) {
+        printf("Columns: INTERFACE, PREFIX, RANGE, LEASE-TIME, PREFERRED, RAPID, STATELESS, LEASES, COMMENT\n");
+        printf("%-3s %-3s %-10s %-24s %-24s %-10s %-9s %-5s %-9s %-6s %s\n",
+               "#", "", "INTERFACE", "PREFIX", "RANGE", "LEASE-TIME",
+               "PREFERRED", "RAPID", "STATELESS", "LEASES", "COMMENT");
+    }
+    for (i = 0; i < g_cfg.ndhcp6_servers; i++) {
+        rw_dhcp6_server *s = &g_cfg.dhcp6_servers[i];
+        char det[1024];
+        int pref = s->preferred_lifetime > 0 ? s->preferred_lifetime :
+                   (s->lease_time * 4) / 5;
+
+        snprintf(det, sizeof(det),
+                 "interface=\"%s\" prefix=\"%s\" range=\"%s\" dns-server=\"%s\" lease-time=%ds preferred-lifetime=%ds rapid-commit=%s stateless=%s leases=%d disabled=%s comment=\"%s\"",
+                 s->interface, s->prefix, s->range, s->dns_server,
+                 s->lease_time, pref,
+                 s->rapid_commit ? "yes" : "no",
+                 s->stateless ? "yes" : "no",
+                 services_dhcp6_server_lease_count(s->interface),
+                 s->disabled ? "yes" : "no", s->comment);
+        if (!detail_match(det))
+            continue;
+        if (g_print_detail) {
+            printf("%-3d %-3s %s\n", i, s->disabled ? "X" : " ", det);
+            continue;
+        }
+        printf("%-3d %-3s %-10s %-24s %-24s %-10ds %-9ds %-5s %-9s %-6d %s\n",
+               i, s->disabled ? "X" : " ", s->interface, s->prefix,
+               s->range[0] ? s->range : "(default)",
+               s->lease_time, pref,
+               s->rapid_commit ? "yes" : "no",
+               s->stateless ? "yes" : "no",
+               services_dhcp6_server_lease_count(s->interface), s->comment);
+    }
+}
+
+static void print_ipv6_dhcp_server_lease_table(void)
+{
+    rw_dhcp6_lease leases[128];
+    int n = services_dhcp6_leases(leases, 128);
+    int i;
+
+    if (!g_print_detail) {
+        printf("Columns: ADDRESS, DUID, IAID, INTERFACE, HOSTNAME, EXPIRES\n");
+        printf("%-3s %-40s %-36s %-10s %-10s %-20s %-8s\n",
+               "#", "ADDRESS", "DUID", "IAID", "INTERFACE", "HOSTNAME",
+               "EXPIRES");
+    }
+    for (i = 0; i < n; i++) {
+        rw_dhcp6_lease *l = &leases[i];
+        char det[768];
+        snprintf(det, sizeof(det),
+                 "address=\"%.63s\" duid=\"%.255s\" iaid=%u interface=\"%.63s\" hostname=\"%.63s\" expires=%llds",
+                 l->address, l->duid, l->iaid, l->iface, l->hostname,
+                 l->expires);
+        if (!detail_match(det))
+            continue;
+        if (g_print_detail) {
+            printf("%-3d %s\n", i, det);
+            continue;
+        }
+        printf("%-3d %-40s %-36s %-10u %-10s %-20s %-8llds\n",
+               i, l->address, l->duid, l->iaid, l->iface,
+               l->hostname[0] ? l->hostname : "", l->expires);
     }
 }
 
@@ -2335,6 +2434,12 @@ int cmd_print(Menu *m, Args *a)
     case M_IPV6_DHCP_CLIENT:
         print_ipv6_dhcp_client_table();
         return 0;
+    case M_IPV6_DHCP_SERVER:
+        print_ipv6_dhcp_server_table();
+        return 0;
+    case M_IPV6_DHCP_SERVER_LEASE:
+        print_ipv6_dhcp_server_lease_table();
+        return 0;
     case M_IPV6_FW_NAT:
         print_ipv6_nat_table();
         return 0;
@@ -3657,6 +3762,14 @@ static int nd_valid(const rw_ipv6_nd *d)
         cli_fail("bad ra-preference: %s (use low, medium or high)", d->preference);
         return -1;
     }
+    if (d->dns_server[0] && !is_ipv6_addr(d->dns_server)) {
+        cli_fail("bad dns-server: %s (RDNSS needs an IPv6 address)", d->dns_server);
+        return -1;
+    }
+    if (d->dns_domain[0] && !valid_domain_name(d->dns_domain)) {
+        cli_fail("bad dns-domain: %s", d->dns_domain);
+        return -1;
+    }
     return 0;
 }
 
@@ -3735,6 +3848,22 @@ static int nd_read_args(Args *a, rw_ipv6_nd *d)
             return -1;
         }
         rw_strlcpy(d->preference, v, sizeof(d->preference));
+    }
+    if ((v = arg_get(a, "dns-server")) != NULL)
+        rw_strlcpy(d->dns_server,
+                   !strcmp(v, "none") || !strcmp(v, "::") ? "" : v,
+                   sizeof(d->dns_server));
+    if ((v = arg_get(a, "dns-domain")) != NULL) {
+        char dom[128];
+        size_t n;
+        rw_strlcpy(dom, v, sizeof(dom));
+        while (dom[0] == '.')
+            memmove(dom, dom + 1, strlen(dom));
+        n = strlen(dom);
+        while (n > 0 && dom[n - 1] == '.')
+            dom[--n] = '\0';
+        rw_strlcpy(d->dns_domain, !strcmp(dom, "none") ? "" : dom,
+                   sizeof(d->dns_domain));
     }
     if (arg_get(a, "disabled") != NULL) {
         d->disabled = bool_value(a, "disabled", d->disabled, &ok);
@@ -4003,6 +4132,268 @@ static int set_ipv6_dhcp_clients(Args *a)
                 config_apply_ipv6();
         } else {
             rw_strlcpy(c->status, "searching", sizeof(c->status));
+        }
+    }
+    free(snap);
+    maybe_save();
+    return 0;
+}
+
+static int v6_split_cidr(const char *cidr, struct in6_addr *addr, int *plen)
+{
+    char tmp[128];
+    char *slash;
+    char *end;
+    long p = 64;
+
+    if (cidr == NULL || cidr[0] == '\0' || strlen(cidr) >= sizeof(tmp))
+        return -1;
+    rw_strlcpy(tmp, cidr, sizeof(tmp));
+    slash = strchr(tmp, '/');
+    if (slash != NULL) {
+        *slash = '\0';
+        if (slash[1] == '\0')
+            return -1;
+        p = strtol(slash + 1, &end, 10);
+        if (*end != '\0' || p < 0 || p > 128)
+            return -1;
+    }
+    if (inet_pton(AF_INET6, tmp, addr) != 1)
+        return -1;
+    *plen = (int)p;
+    return 0;
+}
+
+static void v6_mask64(struct in6_addr *a)
+{
+    memset(&a->s6_addr[8], 0, 8);
+}
+
+static int v6_valid_dns_list(const char *list)
+{
+    char tmp[256];
+    char *save = NULL;
+    char *tok;
+
+    if (list == NULL || list[0] == '\0')
+        return 1;
+    if (strlen(list) >= sizeof(tmp))
+        return 0;
+    rw_strlcpy(tmp, list, sizeof(tmp));
+    for (tok = strtok_r(tmp, ",", &save); tok != NULL;
+         tok = strtok_r(NULL, ",", &save)) {
+        char *p = tok;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        rw_trim(p);
+        if (*p == '\0' || !is_ipv6_addr(p))
+            return 0;
+    }
+    return 1;
+}
+
+/* Validates range "start-end" against prefix::/64. start and end may be
+ * written as "::1000" (host part only) or as full addresses. */
+static int v6_range_parse(const char *prefix, const char *range,
+                          struct in6_addr *start, struct in6_addr *end)
+{
+    char tmp[160];
+    char *dash;
+    struct in6_addr net, a, b;
+    int plen;
+
+    if (v6_split_cidr(prefix, &net, &plen) != 0 || plen != 64)
+        return -1;
+    v6_mask64(&net);
+    if (range == NULL || range[0] == '\0') {
+        a = net;
+        b = net;
+        a.s6_addr[14] = 0x10;
+        a.s6_addr[15] = 0x00;
+        b.s6_addr[14] = 0xff;
+        b.s6_addr[15] = 0xff;
+        *start = a;
+        *end = b;
+        return 0;
+    }
+    if (strlen(range) >= sizeof(tmp))
+        return -1;
+    rw_strlcpy(tmp, range, sizeof(tmp));
+    dash = strchr(tmp, '-');
+    if (dash == NULL)
+        return -1;
+    *dash = '\0';
+    if (inet_pton(AF_INET6, tmp, &a) != 1 ||
+        inet_pton(AF_INET6, dash + 1, &b) != 1)
+        return -1;
+    /* "::1000" style means host bits only inside the /64. */
+    if (memcmp(a.s6_addr, net.s6_addr, 8) != 0) {
+        if (memcmp(a.s6_addr, &in6addr_any, 8) != 0)
+            return -1;
+        memcpy(a.s6_addr, net.s6_addr, 8);
+    }
+    if (memcmp(b.s6_addr, net.s6_addr, 8) != 0) {
+        if (memcmp(b.s6_addr, &in6addr_any, 8) != 0)
+            return -1;
+        memcpy(b.s6_addr, net.s6_addr, 8);
+    }
+    if (memcmp(a.s6_addr, b.s6_addr, 16) > 0)
+        return -1;
+    /* Reject the subnet-router anycast address (all host bits zero). */
+    if (memcmp(&a.s6_addr[8], &in6addr_any.s6_addr[8], 8) == 0)
+        return -1;
+    *start = a;
+    *end = b;
+    return 0;
+}
+
+static int dhcp6_server_valid(const rw_dhcp6_server *s)
+{
+    struct in6_addr net, a, b;
+    int plen;
+
+    if (s->interface[0] == '\0') {
+        cli_fail("interface is required");
+        return -1;
+    }
+    if (config_find_if(s->interface) == NULL) {
+        cli_fail("interface %s does not exist", s->interface);
+        return -1;
+    }
+    if (v6_split_cidr(s->prefix, &net, &plen) != 0 || plen != 64) {
+        cli_fail("prefix is required and must be /64 (e.g. 2001:db8:1::/64)");
+        return -1;
+    }
+    if (v6_range_parse(s->prefix, s->range, &a, &b) != 0) {
+        cli_fail("bad range: %s (use ::1000-::2000 inside the /64 prefix)",
+                 s->range);
+        return -1;
+    }
+    if (!v6_valid_dns_list(s->dns_server)) {
+        cli_fail("bad dns-server: %s (comma separated IPv6 addresses)",
+                 s->dns_server);
+        return -1;
+    }
+    if (s->lease_time < 60 || s->lease_time > 604800) {
+        cli_fail("lease-time must be 60s..7d");
+        return -1;
+    }
+    if (s->preferred_lifetime < 0 ||
+        (s->preferred_lifetime > 0 && s->preferred_lifetime > s->lease_time)) {
+        cli_fail("preferred-lifetime must be 0 (automatic) or <= lease-time");
+        return -1;
+    }
+    return 0;
+}
+
+static int dhcp6_server_read_args(Args *a, rw_dhcp6_server *s)
+{
+    const char *v;
+    int ok, secs;
+
+    if ((v = arg_get(a, "interface")) != NULL)
+        rw_strlcpy(s->interface, v, sizeof(s->interface));
+    if ((v = arg_get(a, "prefix")) != NULL)
+        rw_strlcpy(s->prefix, v, sizeof(s->prefix));
+    if ((v = arg_get(a, "range")) != NULL)
+        rw_strlcpy(s->range, !strcmp(v, "none") ? "" : v, sizeof(s->range));
+    if ((v = arg_get(a, "dns-server")) != NULL)
+        rw_strlcpy(s->dns_server, !strcmp(v, "none") ? "" : v,
+                   sizeof(s->dns_server));
+    if ((v = arg_get(a, "lease-time")) != NULL) {
+        if (rw_parse_duration(v, &secs) != 0) {
+            cli_fail("bad lease-time: %s", v);
+            return -1;
+        }
+        s->lease_time = secs;
+    }
+    if ((v = arg_get(a, "preferred-lifetime")) != NULL) {
+        if (rw_parse_duration(v, &secs) != 0) {
+            cli_fail("bad preferred-lifetime: %s", v);
+            return -1;
+        }
+        s->preferred_lifetime = secs;
+    }
+    if (arg_get(a, "rapid-commit") != NULL) {
+        s->rapid_commit = bool_value(a, "rapid-commit", s->rapid_commit, &ok);
+        if (!ok)
+            return -1;
+    }
+    if (arg_get(a, "stateless") != NULL) {
+        s->stateless = bool_value(a, "stateless", s->stateless, &ok);
+        if (!ok)
+            return -1;
+    }
+    if (arg_get(a, "disabled") != NULL) {
+        s->disabled = bool_value(a, "disabled", s->disabled, &ok);
+        if (!ok)
+            return -1;
+    }
+    if ((v = arg_get(a, "comment")) != NULL)
+        rw_strlcpy(s->comment, v, sizeof(s->comment));
+    return 0;
+}
+
+static int add_ipv6_dhcp_server(Args *a)
+{
+    rw_dhcp6_server s;
+    int i;
+
+    if (arg_get(a, "interface") == NULL) {
+        cli_fail("interface is required");
+        return -1;
+    }
+    if (g_cfg.ndhcp6_servers >= RW_MAX_DHCP6_SERVER) {
+        cli_fail("too many DHCPv6 servers");
+        return -1;
+    }
+    memset(&s, 0, sizeof(s));
+    s.lease_time = 3600;
+    if (dhcp6_server_read_args(a, &s) != 0 || dhcp6_server_valid(&s) != 0)
+        return -1;
+    for (i = 0; i < g_cfg.ndhcp6_servers; i++) {
+        if (!strcmp(g_cfg.dhcp6_servers[i].interface, s.interface)) {
+            cli_fail("a DHCPv6 server already uses %s", s.interface);
+            return -1;
+        }
+    }
+    g_cfg.dhcp6_servers[g_cfg.ndhcp6_servers++] = s;
+    maybe_save();
+    return 0;
+}
+
+static int set_ipv6_dhcp_servers(Args *a)
+{
+    rw_dhcp6_server *snap;
+    int nums[RW_MAX_DHCP6_SERVER];
+    int n = parse_item_numbers(a, nums, RW_MAX_DHCP6_SERVER);
+    int j;
+
+    if (n <= 0) {
+        cli_fail("no item specified");
+        return -1;
+    }
+    snap = malloc(sizeof(g_cfg.dhcp6_servers));
+    if (snap == NULL) {
+        cli_fail("out of memory");
+        return -1;
+    }
+    memcpy(snap, g_cfg.dhcp6_servers, sizeof(g_cfg.dhcp6_servers));
+    for (j = 0; j < n; j++) {
+        int idx = nums[j];
+        rw_dhcp6_server *s;
+
+        if (idx < 0 || idx >= g_cfg.ndhcp6_servers) {
+            memcpy(g_cfg.dhcp6_servers, snap, sizeof(g_cfg.dhcp6_servers));
+            free(snap);
+            cli_fail("no such DHCPv6 server %d", idx);
+            return -1;
+        }
+        s = &g_cfg.dhcp6_servers[idx];
+        if (dhcp6_server_read_args(a, s) != 0 || dhcp6_server_valid(s) != 0) {
+            memcpy(g_cfg.dhcp6_servers, snap, sizeof(g_cfg.dhcp6_servers));
+            free(snap);
+            return -1;
         }
     }
     free(snap);
@@ -4830,6 +5221,7 @@ int cmd_add(Menu *m, Args *a)
     case M_IPV6_FW_FILTER: return add_ipv6_filter(a);
     case M_IPV6_ND: return add_ipv6_nd(a);
     case M_IPV6_DHCP_CLIENT: return add_ipv6_dhcp_client(a);
+    case M_IPV6_DHCP_SERVER: return add_ipv6_dhcp_server(a);
     case M_IPV6_FW_NAT: return add_ipv6_nat(a);
     case M_IP_FW_FILTER: return add_filter(a);
     case M_IP_FW_NAT: return add_nat(a);
@@ -5874,6 +6266,8 @@ int cmd_set(Menu *m, Args *a)
         return set_ipv6_nds(a);
     case M_IPV6_DHCP_CLIENT:
         return set_ipv6_dhcp_clients(a);
+    case M_IPV6_DHCP_SERVER:
+        return set_ipv6_dhcp_servers(a);
     case M_IPV6_FW_NAT:
         return set_ipv6_nats(a);
     case M_IP_POOL:
@@ -6225,6 +6619,21 @@ int cmd_remove(Menu *m, Args *a)
         }
         /* Stale dynamic addresses are reconciled by dhcp6_gc in the
          * services thread and by config_apply_ipv6 at runtime. */
+        maybe_save();
+        return 0;
+    }
+    if (m->id == M_IPV6_DHCP_SERVER) {
+        for (i = n - 1; i >= 0; i--) {
+            if (nums[i] < 0 || nums[i] >= g_cfg.ndhcp6_servers) {
+                cli_fail("no such DHCPv6 server %d", nums[i]);
+                return -1;
+            }
+            memmove(&g_cfg.dhcp6_servers[nums[i]],
+                    &g_cfg.dhcp6_servers[nums[i] + 1],
+                    sizeof(g_cfg.dhcp6_servers[0]) *
+                    (size_t)(g_cfg.ndhcp6_servers - nums[i] - 1));
+            g_cfg.ndhcp6_servers--;
+        }
         maybe_save();
         return 0;
     }
@@ -6653,6 +7062,17 @@ int cmd_toggle(Menu *m, Args *a, int enable)
             rw_strlcpy(g_cfg.dhcp6_clients[nums[i]].status,
                        enable ? "searching" : "disabled",
                        sizeof(g_cfg.dhcp6_clients[nums[i]].status));
+        }
+        maybe_save();
+        return 0;
+    }
+    if (m->id == M_IPV6_DHCP_SERVER) {
+        for (i = 0; i < n; i++) {
+            if (nums[i] < 0 || nums[i] >= g_cfg.ndhcp6_servers) {
+                cli_fail("no such DHCPv6 server %d", nums[i]);
+                return -1;
+            }
+            g_cfg.dhcp6_servers[nums[i]].disabled = !enable;
         }
         maybe_save();
         return 0;

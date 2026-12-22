@@ -2524,6 +2524,77 @@ python3 scripts/qemu-demo.py
   no test keys` pasa con los 7 y el job `release` sube los 8 assets
   (7 binarios + `SHA256SUMS` + `SHA256SUMS.sig`).
 
+## v0.25.0: IPv6 fase 3 — RDNSS/DNSSL en RA y servidor DHCPv6 stateful/stateless (2026-12-22)
+
+**Qué se probó**
+
+- `src/config.h`/`.c`: `RW_MAX_DHCP6_SERVER 8`, `rw_dhcp6_server` (`interface`,
+  `prefix`, `range`, `dns_server`, `lease_time` 1d, `preferred_lifetime` 12h,
+  `rapid_commit`, `stateless`, `comment`, `disabled`) en `dhcp6_servers[]`
+  (limpiado en `reset_keep_physical`, exportado como
+  `/ipv6 dhcp-server add ...`); `rw_ipv6_nd` añade `dns_server[64]` y
+  `dns_domain[128]` (exportados como `dns-server=`/`dns-domain=`).
+- `src/net.c`/`.h`: `net_ra_send()` añade RDNSS (opción 25: reserved 0,
+  lifetime, dirección) y DNSSL (opción 31: reserved 0, lifetime, etiquetas
+  wire-format con padding a múltiplo de 8) cuando `rdnss`/`dnssl` no están
+  vacíos.
+- `src/services.c`: `ra_thread` pasa RDNSS/DNSSL con vida
+  `ra_interval*3` (máx 7200 s); `dhcp6_server_thread` abre UDP 547 por
+  interfaz (`SO_REUSEADDR`/`SO_REUSEPORT`, `SO_BINDTODEVICE`, unión a
+  `ff02::1:2`, DUID-LL con la MAC) y `dhcp6_srv_handle` atiende Solicit,
+  Request, Renew, Rebind, Confirm, Release, Decline e Information-Request con
+  IA_NA/IAADDR, Rapid Commit, T1=`lease/2`, T2=`lease*4/5`, DNS (23), FQDN (39)
+  y estados Success/NoAddrsAvail/NoBinding/NotOnLink; `g_v6_leases[128]` con
+  limpieza de caducados y de prefijo cambiado; modo `stateless` solo responde
+  Information-Request; el hilo exige la feature licenciada `dhcp-server`.
+- `src/services.h`: `rw_dhcp6_lease`, `services_dhcp6_leases()` y
+  `services_dhcp6_server_lease_count()` (bajo `config_lock()` recursivo).
+- `src/cli.c`/`src/cli_internal.h` y `src/commands.c`: menús
+  `M_IPV6_DHCP_SERVER`/`M_IPV6_DHCP_SERVER_LEASE`, `add/set/remove/enable/
+  disable/print/print detail/print where` (servidor y leases), validación
+  (`interface` obligatoria y existente, `/64`, `range` dentro del prefijo y
+  con guion, `dns-server` IPv6, `lease-time`, `preferred-lifetime` ≤ lease, un
+  servidor por interfaz), `dns-server`/`dns-domain` en `/ipv6 nd`.
+- `src/web.c` y `web/app.js`: `ipv6Nd` con `dns`/`dnsDomain`,
+  `ipv6DhcpServers` (configuración + `leases`) e `ipv6DhcpLeases`; página
+  IP → IPv6 DHCP Server (pestañas DHCP Server/Leases, formulario y acciones
+  enable/disable/remove), columnas RDNSS/DNSSL y campos DNS en el formulario
+  de ND; `web_assets.c` regenerado con `scripts/mkweb.py`.
+- `tests/ipv6_phase2_selftest.py`: RDNSS/DNSSL comprobados byte a byte en la
+  RA capturada (tipo 25/31, len 3, reserved 0, lifetime 900,
+  `2001:db8:1::53` y `\x03lan\x07example\x00` + padding), validaciones y
+  export/import de `dns-server`/`dns-domain`; validaciones del servidor
+  DHCPv6 (interface, /48, rangos invertidos/sin guion/fuera de prefijo, DNS
+  IPv4, lease-time, preferred > lease), alta por `/api/exec`, duplicado
+  rechazado, `print`/`print detail`/`export`, estado web; cliente DHCPv6
+  crudo en `dummy0` (UDP 546) contra el servidor real: Solicit+Rapid Commit
+  → Reply con DUID-LL del servidor, IA_NA (IAID, T1 300, T2 480), IAADDR en
+  rango (pref 300, valid 600), 2 DNS y hostname `host1.lan`; Request,
+  Renew, Rebind, Renew con IAID desconocido → NoBinding, Confirm dentro/fuera
+  de enlace → Success/NotOnLink, ServerID erróneo/ausente y ServerID en
+  Solicit ignorados, Release y Decline con borrado del lease, Renew posterior
+  → NoBinding, Information-Request con DNS+Success y descarte con ServerID,
+  `stateless=yes` (Solicit ignorado, Information-Request con IA_NA →
+  NoAddrsAvail), `stateless=no rapid-commit=no` → Advertise sin Rapid Commit
+  y sin lease, Request → Reply que lo crea, Request fuera de enlace →
+  NotOnLink, `lease print`/`where`, disable/enable, export/import y remove.
+- `scripts/qemu-demo.py`: +3 checks (`web ipv6 nd dns and dhcp-server
+  add`, `web export ipv6 nd dns and dhcp-server`, `web ipv6 nd dns and
+  dhcp-server remove`).
+
+**Resultado**
+
+- `sh scripts/build.sh`: compila sin errores ni avisos nuevos (7
+  arquitecturas + assets web).
+- `tests/test_host.py`: **351 PASS**.
+- `tests/ipv6_selftest.py`: **68 checks, 0 failed, 1 skipped** (NAT66 si no
+  hay `ip6tables` legacy).
+- `tests/ipv6_phase2_selftest.py`: **131 checks, 0 failed, 1 skipped**.
+- `tests/dns_selftest.py`: **29/0**; `tests/snmp_selftest.py`: **15/0**;
+  `tools/license.py selftest`: ok; `node --check web/app.js`: ok.
+- `tests/arch_selftest.py` (binarios de test, 7 arqs): **48/0**.
+- `scripts/qemu-demo.py`: **297 PASS / 0 FAIL** (`out/qemu-demo-run.log`).
+
 ## Próximas pruebas obligatorias
 
 1. Reiniciar QEMU con un disco persistente y verificar configuración y leases.

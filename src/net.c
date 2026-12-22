@@ -1657,7 +1657,7 @@ int net_ping_gateway6(const char *ifname, const char *gateway, int timeout_ms)
 int net_ra_send(const rw_ra_params *p, char *err, size_t errn)
 {
     struct sockaddr_in6 dst;
-    unsigned char pkt[128];
+    unsigned char pkt[384];
     unsigned char mac[6];
     struct in6_addr prefix;
     int plen = 64, len = 16, hops = 255, ifindex;
@@ -1773,6 +1773,63 @@ int net_ra_send(const rw_ra_params *p, char *err, size_t errn)
         pkt[len + 11] = (unsigned char)(u32 & 0xff);
         memcpy(pkt + len + 16, &prefix, 16);
         len += 32;
+    }
+    /* Recursive DNS Server option (RDNSS, RFC 8106): type 25, length 3
+     * (8-byte units), reserved, lifetime, one IPv6 address. */
+    if (p->rdnss[0] != '\0' && len + 24 <= (int)sizeof(pkt)) {
+        struct in6_addr dns;
+        if (inet_pton(AF_INET6, p->rdnss, &dns) == 1) {
+            pkt[len] = 25;
+            pkt[len + 1] = 3;
+            u32 = (uint32_t)(p->dns_lifetime < 0 ? 0 : p->dns_lifetime);
+            pkt[len + 4] = (unsigned char)(u32 >> 24);
+            pkt[len + 5] = (unsigned char)(u32 >> 16);
+            pkt[len + 6] = (unsigned char)(u32 >> 8);
+            pkt[len + 7] = (unsigned char)(u32 & 0xff);
+            memcpy(pkt + len + 8, &dns, 16);
+            len += 24;
+        }
+    }
+    /* DNS Search List option (DNSSL, RFC 8106): type 31, labels in DNS wire
+     * format, padded with zeros to a multiple of 8 bytes. */
+    if (p->dnssl[0] != '\0') {
+        unsigned char wire[136];
+        const char *s = p->dnssl;
+        int wl = 0, total, padded;
+
+        while (*s == '.')
+            s++;
+        while (*s != '\0' && wl < (int)sizeof(wire) - 2) {
+            const char *dot = strchr(s, '.');
+            size_t lab = dot != NULL ? (size_t)(dot - s) : strlen(s);
+            if (lab == 0) {
+                s++;
+                continue;
+            }
+            if (lab > 63)
+                break;
+            wire[wl++] = (unsigned char)lab;
+            memcpy(wire + wl, s, lab);
+            wl += (int)lab;
+            if (dot == NULL)
+                break;
+            s = dot + 1;
+        }
+        wire[wl++] = 0;
+        padded = (wl + 7) & ~7;
+        total = 8 + padded;
+        if (wl > 1 && total <= 255 * 8 && len + total <= (int)sizeof(pkt)) {
+            memset(wire + wl, 0, (size_t)(padded - wl));
+            pkt[len] = 31;
+            pkt[len + 1] = (unsigned char)(total / 8);
+            u32 = (uint32_t)(p->dns_lifetime < 0 ? 0 : p->dns_lifetime);
+            pkt[len + 4] = (unsigned char)(u32 >> 24);
+            pkt[len + 5] = (unsigned char)(u32 >> 16);
+            pkt[len + 6] = (unsigned char)(u32 >> 8);
+            pkt[len + 7] = (unsigned char)(u32 & 0xff);
+            memcpy(pkt + len + 8, wire, (size_t)padded);
+            len += total;
+        }
     }
 
     memset(&dst, 0, sizeof(dst));

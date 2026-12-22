@@ -70,7 +70,8 @@ sistema.
   `SO_BINDTODEVICE` para el sondeo `check-gateway=ping` de rutas IPv6 (el tick
   de salud las marca `reachable`/`unreachable` y reaplica las rutas).
   `net_ra_send()` construye y envía Router Advertisements ICMPv6 134 crudos
-  (hop limit 255, `ff02::1`, flags M/O, MTU, SLLA y PIO) desde el hilo
+  (hop limit 255, `ff02::1`, flags M/O, MTU, SLLA, PIO y, si están
+  configurados, RDNSS/DNSSL con vida 3×`ra-interval`) desde el hilo
   `ra_thread` de `services.c`.
 - **DHCPv6 cliente**: `dhcp6_client_thread()` (en `services.c`) abre UDP
   `[::]:546` atado a la interfaz, construye DUID-LL, IA_NA/IA_PD y Rapid
@@ -79,6 +80,17 @@ sistema.
   `dynamic=1` y `owner="dhcp6:<iface>"`; `config_apply_ipv6()` no las purga
   en la reconciliación y `dhcp6_gc()` las retira cuando el cliente se
   deshabilita o se borra.
+- **DHCPv6 servidor**: `dhcp6_server_thread()` (en `services.c`) abre UDP 547
+  por interfaz (`SO_REUSEADDR`/`SO_REUSEPORT`, `SO_BINDTODEVICE`, unión a
+  `ff02::1:2`), usa DUID-LL con la MAC de la interfaz y atiende
+  Solicit/Request/Renew/Rebind/Confirm/Release/Decline/Information-Request en
+  `dhcp6_srv_handle()`: IA_NA + IAADDR desde `range` dentro del `prefix` /64,
+  T1=`lease/2`, T2=`lease*4/5`, Rapid Commit, estados Success/NoAddrsAvail/
+  NoBinding/NotOnLink, DNS (opción 23) y FQDN (opción 39). Los leases viven en
+  `g_v6_leases[128]` (protegidos por `config_lock()`), se consultan con
+  `services_dhcp6_leases()`/`services_dhcp6_server_lease_count()` y se limpian
+  al caducar o si cambia el prefijo. El servicio exige la feature licenciada
+  `dhcp-server`.
 - **Bridge**: `SIOCBRADDBR`, `SIOCBRDELBR`, `SIOCBRADDIF`, `SIOCBRDELIF`.
 - **VLAN**: `SIOCSIFVLAN` y renombrado con `SIOCSIFNAME`.
 - **Ping**: socket ICMP crudo (IPv4) e ICMPv6 crudo cuando el host contiene `:`.
@@ -152,6 +164,9 @@ configuración. Los hilos de servicios de red son:
 - `dhcp_client_thread`: abre UDP 68 en cada interfaz con cliente habilitado;
   hace DISCOVER/OFFER/REQUEST/ACK, aplica dirección, ruta y DNS dinámicos, y
   renueva antes de que expire el lease.
+- `dhcp6_client_thread` y `dhcp6_server_thread`: cliente (UDP 546) y servidor
+  (UDP 547) DHCPv6; el servidor mantiene los leases IPv6 en memoria y los
+  expone a `/ipv6 dhcp-server lease print` y `/api/state`.
 - `dns_udp_thread` y `dns_tcp_thread`: escuchan en 53, responden primero
   `/ip dns static` (A, AAAA, CNAME, NS, MX y TXT; ANY devuelve todo; wildcard
   `*.` simple; NODATA para otros tipos; `dns_static_answer()` construye cada

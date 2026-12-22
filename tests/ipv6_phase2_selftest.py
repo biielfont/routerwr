@@ -8,7 +8,12 @@ dummy0 interface mapped to ether1:
   * IPv6 ping (::1 and a local global address) through the CLI.
   * /ipv6 nd configuration and real Router Advertisement (ICMPv6 type 134)
     packets captured on dummy0 and validated byte by byte (checksum, M/O
-    flags, preference, lifetimes, MTU and source link-layer options, PIO).
+    flags, preference, lifetimes, MTU and source link-layer options, PIO,
+    RDNSS and DNSSL).
+  * /ipv6 dhcp-server stateful IA_NA (Solicit/Advertise/Request/Reply,
+    Rapid Commit, Renew, Rebind, Confirm, Release, Decline) and stateless
+    Information-Request against raw DHCPv6 client messages, plus CLI,
+    export/import, leases and web state.
   * /ipv6 dhcp-client against a fake DHCPv6 server (Solicit -> Advertise ->
     Request -> Reply with IA_NA + IA_PD + DNS): dynamic address, delegated
     prefix::1/64 on prefix-interface and DNS applied in the kernel.
@@ -282,6 +287,83 @@ class FakeDhcp6Server:
         self.thread.join(timeout=2)
 
 
+class Dhcp6TestClient:
+    """Raw DHCPv6 client bound to ifname (UDP 546) to exercise RouterWR's
+    DHCPv6 server. Sends to ff02::1:2 and returns (msgtype, options)."""
+
+    def __init__(self, ifname, duid=None):
+        self.ifname = ifname
+        self.ifindex = socket.if_nametoindex(ifname)
+        self.duid = duid or (b"\x00\x03\x00\x01" + bytes.fromhex("021122334455"))
+        self.xid = 0x100000
+        self.sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.setsockopt(socket.SOL_SOCKET, 25, ifname.encode() + b"\0")
+        self.sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF,
+                             self.ifindex)
+        self.sock.bind(("::", 546))
+        self.sock.settimeout(0.2)
+
+    def exchange(self, mtype, opts, xid=None, timeout=2.5):
+        if xid is None:
+            self.xid += 1
+            xid = self.xid
+        body = struct.pack("!I", (mtype << 24) | (xid & 0xffffff)) + b"".join(
+            dh6_opt(c, v) for c, v in opts)
+        deadline = time.time() + timeout
+        next_tx = 0.0
+        while time.time() < deadline:
+            if time.time() >= next_tx:
+                self.sock.sendto(body, ("ff02::1:2", 547, 0, self.ifindex))
+                next_tx = time.time() + 0.7
+            try:
+                data, _addr = self.sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            if len(data) < 4:
+                continue
+            rxid = (data[1] << 16) | (data[2] << 8) | data[3]
+            if rxid != xid or data[0] not in (2, 7):
+                continue
+            return data[0], dh6_parse(data, 4)
+        return None, []
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def d6_ia_na(iaid, addr=None, pref=0, valid=0):
+    v = struct.pack(">III", iaid, 0, 0)
+    if addr is not None:
+        v += dh6_opt(5, socket.inet_pton(socket.AF_INET6, addr) +
+                     struct.pack(">II", pref, valid))
+    return (3, v)
+
+
+def d6_iaaddr(opts):
+    na = dh6_first(opts, 3)
+    if na is None or len(na) < 12:
+        return None
+    v = dh6_first(dh6_parse(na, 12), 5)
+    if v is None or len(v) < 24:
+        return None
+    return socket.inet_ntop(socket.AF_INET6, v[:16])
+
+
+def d6_ia_status(opts):
+    na = dh6_first(opts, 3)
+    if na is None or len(na) < 12:
+        return None
+    v = dh6_first(dh6_parse(na, 12), 13)
+    if v is None or len(v) < 2:
+        return None
+    return (v[0] << 8) | v[1]
+
+
 # ------------------------------------------------------------ RA capture ----
 def csum16(data):
     if len(data) % 2:
@@ -465,6 +547,9 @@ def main():
             ("/ipv6 nd add interface=ether1 mtu=100", "mtu"),
             ("/ipv6 nd add interface=ether1 ra-preference=urgent", "ra-preference"),
             ("/ipv6 nd add interface=ether1 prefix-valid-lifetime=100 prefix-preferred-lifetime=200", "preferred"),
+            ("/ipv6 nd add interface=ether1 dns-server=2001:db8::zz", "bad dns-server"),
+            ("/ipv6 nd add interface=ether1 dns-server=192.0.2.1", "bad dns-server"),
+            ("/ipv6 nd add interface=ether1 dns-domain=bad/domain", "bad dns-domain"),
             ("/ipv6 dhcp-client add request=address", "interface is required"),
             ("/ipv6 dhcp-client add interface=nope", "does not exist"),
             ("/ipv6 dhcp-client add interface=ether1 request=bogus", "bad request"),
@@ -495,7 +580,8 @@ def main():
                        "ra-lifetime=600 hop-limit=64 mtu=1500 managed-address-configuration=yes "
                        "other-configuration=yes reachable-time=30000 retransmit-time=1000 "
                        "prefix-valid-lifetime=3600 prefix-preferred-lifetime=1800 "
-                       "ra-preference=high comment=ra-lan")
+                       "ra-preference=high dns-server=2001:db8:1::53 dns-domain=lan.example. "
+                       "comment=ra-lan")
         rc, out = exec_cli(root, "/ipv6 nd print detail")
         check("nd print detail shows all fields",
               all(x in out for x in ('interface="ether1"', 'prefix="2001:db8:1::/64"',
@@ -504,7 +590,9 @@ def main():
                                      "other-configuration=yes", "reachable-time=30000",
                                      "retransmit-time=1000", "prefix-valid-lifetime=3600",
                                      "prefix-preferred-lifetime=1800", "autonomous=yes",
-                                     "on-link=yes", 'ra-preference=high', 'comment="ra-lan"')), out)
+                                     "on-link=yes", 'ra-preference=high',
+                                     'dns-server="2001:db8:1::53"',
+                                     'dns-domain="lan.example"', 'comment="ra-lan"')), out)
         rc, out = exec_cli(root, "/ipv6 nd add interface=ether1 prefix=2001:db8:1::/64", expect_ok=False)
         check("duplicate nd entry rejected", rc != 0 and "already exists" in out, out)
         rc, out = exec_cli(root, "/ipv6 nd set 0 ra-interval=1", expect_ok=False)
@@ -580,6 +668,8 @@ def main():
               "ra-interval=300" in conf and "ra-lifetime=600" in conf and
               "mtu=1500" in conf and "managed-address-configuration=yes" in conf and
               "ra-preference=high" in conf and
+              'dns-server="2001:db8:1::53"' in conf and
+              'dns-domain="lan.example"' in conf and
               '/ipv6 dhcp-client add interface="ether1"' in conf and
               'prefix-interface="ether1"' in conf and
               '/ipv6 firewall nat add chain="srcnat" action="masquerade"' in conf and
@@ -594,6 +684,8 @@ def main():
             rc, out = exec_cli(root2, "/ipv6 nd print detail")
             check("import restores nd entry",
                   'prefix="2001:db8:1::/64"' in out and "ra-interval=300" in out and
+                  'dns-server="2001:db8:1::53"' in out and
+                  'dns-domain="lan.example"' in out and
                   'comment="ra-lan2"' in out, out)
             rc, out = exec_cli(root2, "/ipv6 dhcp-client print detail")
             check("import restores dhcp-client entry",
@@ -697,6 +789,22 @@ def main():
               struct.unpack("!I", pio_opt[0][8:12])[0] == 1800 and
               socket.inet_ntop(socket.AF_INET6, pio_opt[0][16:32]) == "2001:db8:1::",
               pio_opt)
+        rdnss_opt = [v for t, v in ra["opts"] if t == 25]
+        dnssl_opt = [v for t, v in ra["opts"] if t == 31]
+        check("RA RDNSS option (type 25, len 3): reserved 0, lifetime 900, 2001:db8:1::53",
+              len(rdnss_opt) == 1 and len(rdnss_opt[0]) == 24 and
+              rdnss_opt[0][1] == 3 and rdnss_opt[0][2:4] == b"\x00\x00" and
+              struct.unpack("!I", rdnss_opt[0][4:8])[0] == 900 and
+              socket.inet_ntop(socket.AF_INET6, rdnss_opt[0][8:24]) == "2001:db8:1::53",
+              rdnss_opt)
+        dnssl_wire = b"\x03lan\x07example\x00"
+        check("RA DNSSL option (type 31, len 3): reserved 0, lifetime 900, wire-format lan.example padded",
+              len(dnssl_opt) == 1 and len(dnssl_opt[0]) == 24 and
+              dnssl_opt[0][1] == 3 and dnssl_opt[0][2:4] == b"\x00\x00" and
+              struct.unpack("!I", dnssl_opt[0][4:8])[0] == 900 and
+              dnssl_opt[0][8:8 + len(dnssl_wire)] == dnssl_wire and
+              dnssl_opt[0][8 + len(dnssl_wire):24] == b"\x00" * (16 - len(dnssl_wire)),
+              dnssl_opt)
         # ra-interval=300: no second RA in the next second.
         again = capture_ra("dummy0", 1.2)
         check("RA is not repeated before ra-interval elapses", len(again) == 0,
@@ -827,6 +935,283 @@ def main():
               not any(a.get("address") in ("2001:db8:77::10/128", "2001:db8:8800::1/64")
                       for a in state.get("ipv6Addrs", [])),
               ka + "\n" + json.dumps(state.get("ipv6DhcpClients", []))[:300])
+
+        # ================= /ipv6 dhcp-server (v0.25.0) =====================
+        srv.close()
+        time.sleep(0.2)
+
+        for cmd, want in [
+            ("/ipv6 dhcp-server add prefix=2001:db8:55::/64", "interface is required"),
+            ("/ipv6 dhcp-server add interface=nope prefix=2001:db8:55::/64", "does not exist"),
+            ("/ipv6 dhcp-server add interface=ether1 prefix=2001:db8:55::/48", "/64"),
+            ("/ipv6 dhcp-server add interface=ether1 prefix=2001:db8:55::/64 range=::1010-::1000", "bad range"),
+            ("/ipv6 dhcp-server add interface=ether1 prefix=2001:db8:55::/64 range=::1000", "bad range"),
+            ("/ipv6 dhcp-server add interface=ether1 prefix=2001:db8:55::/64 range=2001:db8:66::1-2001:db8:66::9", "bad range"),
+            ("/ipv6 dhcp-server add interface=ether1 prefix=2001:db8:55::/64 dns-server=10.0.0.1", "bad dns-server"),
+            ("/ipv6 dhcp-server add interface=ether1 prefix=2001:db8:55::/64 lease-time=10s", "lease-time"),
+            ("/ipv6 dhcp-server add interface=ether1 prefix=2001:db8:55::/64 lease-time=600s preferred-lifetime=900s", "preferred-lifetime"),
+        ]:
+            rc, out = exec_cli(root, cmd, expect_ok=False)
+            check("reject: %s" % cmd[:68],
+                  rc != 0 and "failure:" in out and want in out, out)
+
+        st, res = web.post("/api/exec", {"cmd": "/ipv6 dhcp-server add interface=ether1 "
+            "prefix=2001:db8:55::/64 range=::1000-::1010 "
+            "dns-server=2001:db8:55::53,2001:db8:55::54 lease-time=600 "
+            "preferred-lifetime=300 rapid-commit=yes comment=dhcp6-lan"})
+        check("web exec adds IPv6 DHCP server", res.get("ok") is True,
+              json.dumps(res)[:300])
+        st, res = web.post("/api/exec", {"cmd": "/ipv6 dhcp-server add interface=ether1 prefix=2001:db8:56::/64"})
+        check("duplicate IPv6 DHCP server rejected at runtime",
+              res.get("ok") is False and "already uses" in (res.get("output") or ""),
+              json.dumps(res)[:300])
+        st, res = web.post("/api/exec", {"cmd": "/ipv6 dhcp-server print detail"})
+        out = res.get("output") or ""
+        check("ipv6 dhcp-server print detail shows configuration",
+              res.get("ok") is True and all(x in out for x in (
+                  'interface="ether1"', 'prefix="2001:db8:55::/64"',
+                  'range="::1000-::1010"',
+                  'dns-server="2001:db8:55::53,2001:db8:55::54"',
+                  "lease-time=600s", "preferred-lifetime=300s", "rapid-commit=yes",
+                  "stateless=no", 'comment="dhcp6-lan"')), out)
+        st, res = web.post("/api/exec", {"cmd": "/ipv6 dhcp-server print"})
+        out = res.get("output") or ""
+        check("ipv6 dhcp-server print has table columns",
+              "Columns:" in out and "INTERFACE" in out and "LEASE-TIME" in out and
+              "PREFERRED" in out and "RAPID" in out and "STATELESS" in out, out)
+        st, state = web.state()
+        s6 = (state.get("ipv6DhcpServers") or [{}])[0]
+        check("web state carries ipv6DhcpServers",
+              s6.get("interface") == "ether1" and s6.get("prefix") == "2001:db8:55::/64" and
+              s6.get("range") == "::1000-::1010" and
+              s6.get("dns") == "2001:db8:55::53,2001:db8:55::54" and
+              s6.get("leaseTime") == 600 and s6.get("preferredLifetime") == 300 and
+              s6.get("rapidCommit") is True and s6.get("stateless") is False and
+              s6.get("leases") == 0 and s6.get("disabled") is False, json.dumps(s6))
+
+        # Give the service thread time to notice the new server and bind 547.
+        time.sleep(1.5)
+        dns_want = b"".join(socket.inet_pton(socket.AF_INET6, a)
+                            for a in ("2001:db8:55::53", "2001:db8:55::54"))
+        mac_d = re.search(r"link/ether ([0-9a-f:]+)", sh("ip link show dummy0")[1])
+        srv_duid = b"\x00\x03\x00\x01" + bytes.fromhex(
+            mac_d.group(1).replace(":", "") if mac_d else "00" * 6)
+        cl6 = Dhcp6TestClient("dummy0")
+        iaid = 0x0000a1b2
+        fqdn = b"\x00" + b"\x05host1\x03lan\x00"
+        try:
+            # Solicit + Rapid Commit -> Reply (lease committed)
+            mt, opts = cl6.exchange(1, [(1, cl6.duid), d6_ia_na(iaid),
+                                        (14, b""), (39, fqdn)])
+            sid = dh6_first(opts, 2)
+            na = dh6_first(opts, 3)
+            addr_raw = dh6_first(dh6_parse(na, 12), 5)[:16] if na and len(na) >= 12 and dh6_first(dh6_parse(na, 12), 5) else None
+            addr = socket.inet_ntop(socket.AF_INET6, addr_raw) if addr_raw else None
+            iaaddr = dh6_first(dh6_parse(na, 12), 5) if na and len(na) >= 12 else None
+            check("Solicit with Rapid Commit is answered with Reply + Rapid Commit option",
+                  mt == 7 and dh6_first(opts, 1) == cl6.duid and
+                  dh6_first(opts, 14) == b"" and dh6_first(opts, 23) == dns_want,
+                  str(opts)[:400])
+            check("server DUID-LL carries type 3, Ethernet (1) and dummy0 MAC",
+                  sid == srv_duid and len(sid) == 10, "%r vs %r" % (sid, srv_duid))
+            check("Reply IA_NA: matching IAID, T1=300, T2=480, IAADDR pref 300 valid 600",
+                  na is not None and len(na) >= 12 and
+                  struct.unpack(">III", na[:12]) == (iaid, 300, 480) and
+                  iaaddr is not None and len(iaaddr) == 24 and
+                  struct.unpack(">II", iaaddr[16:24]) == (300, 600),
+                  str(na)[:400])
+            check("assigned address lies in range 2001:db8:55::1000-::1010",
+                  addr_raw is not None and
+                  addr_raw[:8] == socket.inet_pton(socket.AF_INET6, "2001:db8:55::")[:8] and
+                  0x1000 <= int.from_bytes(addr_raw[8:16], "big") <= 0x1010, str(addr))
+            st, state = web.state()
+            leases = state.get("ipv6DhcpLeases", [])
+            check("web state shows the bound lease (address, DUID, IAID, iface, hostname, expiry)",
+                  len(leases) == 1 and leases[0].get("address") == addr and
+                  leases[0].get("duid") == cl6.duid.hex() and
+                  leases[0].get("iaid") == iaid and leases[0].get("iface") == "ether1" and
+                  leases[0].get("hostname") == "host1.lan" and
+                  leases[0].get("expires", 0) > 500, json.dumps(leases))
+            st, state = web.state()
+            check("server entry reports 1 active lease",
+                  state["ipv6DhcpServers"][0].get("leases") == 1,
+                  json.dumps(state.get("ipv6DhcpServers")))
+            st, res = web.post("/api/exec", {"cmd": "/ipv6 dhcp-server lease print"})
+            out = res.get("output") or ""
+            check("ipv6 dhcp-server lease print lists the lease",
+                  res.get("ok") is True and "Columns:" in out and addr in out and
+                  "host1.lan" in out and cl6.duid.hex() in out, out)
+            st, res = web.post("/api/exec", {"cmd": '/ipv6 dhcp-server lease print where hostname~"host1"'})
+            out = res.get("output") or ""
+            check("lease print where filters and lease detail shows all fields",
+                  res.get("ok") is True and addr in out and "host1.lan" in out, out)
+            st, res = web.post("/api/exec", {"cmd": "/ipv6 dhcp-server print detail"})
+            check("server detail reports leases=1", "leases=1" in (res.get("output") or ""),
+                  res.get("output") or "")
+
+            # Request with ServerID -> Reply keeping the same address
+            mt, opts = cl6.exchange(3, [(1, cl6.duid), (2, sid), d6_ia_na(iaid, addr)])
+            check("Request with ServerID is answered with Reply and the same address",
+                  mt == 7 and d6_iaaddr(opts) == addr and dh6_first(opts, 23) == dns_want,
+                  str(opts)[:400])
+
+            # Wrong / missing ServerID and ServerID in Solicit are ignored
+            mt1, _ = cl6.exchange(3, [(1, cl6.duid),
+                                      (2, b"\x00\x03\x00\x01\x00\x00\x00\x00\x00\x00"),
+                                      d6_ia_na(iaid, addr)], timeout=0.8)
+            mt2, _ = cl6.exchange(3, [(1, cl6.duid), d6_ia_na(iaid, addr)], timeout=0.8)
+            mt3, _ = cl6.exchange(1, [(1, cl6.duid), (2, sid), d6_ia_na(iaid)], timeout=0.8)
+            check("wrong/missing ServerID in Request and ServerID in Solicit are ignored",
+                  mt1 is None and mt2 is None and mt3 is None,
+                  "%s %s %s" % (mt1, mt2, mt3))
+
+            # Renew / Rebind
+            mt, opts = cl6.exchange(5, [(1, cl6.duid), (2, sid), d6_ia_na(iaid, addr)])
+            check("Renew is answered with Reply and the same address",
+                  mt == 7 and d6_iaaddr(opts) == addr, str(opts)[:400])
+            mt, opts = cl6.exchange(6, [(1, cl6.duid), d6_ia_na(iaid, addr)])
+            check("Rebind (no ServerID) is answered with Reply and the same address",
+                  mt == 7 and d6_iaaddr(opts) == addr, str(opts)[:400])
+            mt, opts = cl6.exchange(5, [(1, cl6.duid), (2, sid), d6_ia_na(iaid + 1, addr)])
+            check("Renew for an unknown IAID returns IA_NA status NoBinding (3)",
+                  mt == 7 and d6_ia_status(opts) == 3, str(opts)[:400])
+
+            # Confirm
+            mt, opts = cl6.exchange(4, [(1, cl6.duid), d6_ia_na(iaid, "2001:db8:55::1005")])
+            check("Confirm for an on-link in-range address returns Success (0)",
+                  mt == 7 and d6_ia_status(opts) == 0, str(opts)[:400])
+            mt, opts = cl6.exchange(4, [(1, cl6.duid), d6_ia_na(iaid, "2001:db8:66::5")])
+            check("Confirm for an off-link address returns NotOnLink (4)",
+                  mt == 7 and d6_ia_status(opts) == 4, str(opts)[:400])
+
+            # Release removes the lease; Renew then returns NoBinding
+            mt, opts = cl6.exchange(8, [(1, cl6.duid), (2, sid), d6_ia_na(iaid)])
+            check("Release is answered with Reply status Success (0)",
+                  mt == 7 and dh6_first(opts, 13) == b"\x00\x00", str(opts)[:400])
+            st, state = web.state()
+            check("lease removed after Release",
+                  state.get("ipv6DhcpLeases") == [] and
+                  state["ipv6DhcpServers"][0].get("leases") == 0,
+                  json.dumps(state.get("ipv6DhcpLeases")))
+            mt, opts = cl6.exchange(5, [(1, cl6.duid), (2, sid), d6_ia_na(iaid, addr)])
+            check("Renew after Release returns NoBinding (3)",
+                  mt == 7 and d6_ia_status(opts) == 3, str(opts)[:400])
+
+            # Decline removes the lease too
+            mt, opts = cl6.exchange(3, [(1, cl6.duid), (2, sid), d6_ia_na(iaid, addr)])
+            check("Request after Release reassigns an address",
+                  mt == 7 and d6_iaaddr(opts) == addr, str(opts)[:400])
+            mt, opts = cl6.exchange(9, [(1, cl6.duid), (2, sid), d6_ia_na(iaid, addr)])
+            st, state = web.state()
+            check("Decline is answered with Success and drops the lease",
+                  mt == 7 and dh6_first(opts, 13) == b"\x00\x00" and
+                  state.get("ipv6DhcpLeases") == [], str(opts)[:400])
+
+            # Information-Request (stateless DNS) and ServerID rejection
+            mt, opts = cl6.exchange(11, [(1, cl6.duid), (6, b"\x00\x17"), (8, b"\x00\x00")])
+            check("Information-Request returns Reply with DNS and status Success",
+                  mt == 7 and dh6_first(opts, 23) == dns_want and
+                  dh6_first(opts, 2) == sid and dh6_first(opts, 1) == cl6.duid and
+                  dh6_first(opts, 13) == b"\x00\x00", str(opts)[:400])
+            mt, _ = cl6.exchange(11, [(1, cl6.duid), (2, sid)], timeout=0.8)
+            check("Information-Request carrying a ServerID is discarded", mt is None, str(mt))
+
+            # Stateless mode: only Information-Request is served, IA_NA says NoAddrsAvail
+            st, res = web.post("/api/exec", {"cmd": "/ipv6 dhcp-server set 0 stateless=yes"})
+            check("web exec sets stateless=yes", res.get("ok") is True, json.dumps(res)[:300])
+            time.sleep(1.3)
+            mt, _ = cl6.exchange(1, [(1, cl6.duid), d6_ia_na(iaid)], timeout=0.8)
+            check("stateless server ignores Solicit", mt is None, str(mt))
+            mt, opts = cl6.exchange(11, [(1, cl6.duid), d6_ia_na(iaid)])
+            check("stateless Information-Request returns DNS + IA_NA NoAddrsAvail (2) + Success",
+                  mt == 7 and dh6_first(opts, 23) == dns_want and
+                  dh6_first(opts, 13) == b"\x00\x00" and d6_ia_status(opts) == 2,
+                  str(opts)[:400])
+            st, state = web.state()
+            check("web state reflects stateless=yes with 0 leases",
+                  state["ipv6DhcpServers"][0].get("stateless") is True and
+                  state.get("ipv6DhcpLeases") == [], json.dumps(state.get("ipv6DhcpServers")))
+
+            # Back to stateful without Rapid Commit -> Advertise, no lease yet
+            st, res = web.post("/api/exec", {"cmd": "/ipv6 dhcp-server set 0 stateless=no rapid-commit=no"})
+            check("web exec clears stateless and rapid-commit", res.get("ok") is True,
+              json.dumps(res)[:300])
+            time.sleep(1.3)
+            cl6b = Dhcp6TestClient("dummy0")
+            try:
+                mt, opts = cl6b.exchange(1, [(1, cl6b.duid), d6_ia_na(iaid), (14, b"")])
+                offered = d6_iaaddr(opts)
+                st, state = web.state()
+                check("Solicit without rapid-commit server gets Advertise without Rapid Commit and no lease",
+                      mt == 2 and dh6_first(opts, 14) is None and offered is not None and
+                      dh6_first(opts, 23) == dns_want and
+                      state.get("ipv6DhcpLeases") == [], str(opts)[:400])
+                mt, opts = cl6b.exchange(3, [(1, cl6b.duid), (2, sid), d6_ia_na(iaid, offered)])
+                check("Request commits the offered address and returns Reply with T1/T2",
+                      mt == 7 and d6_iaaddr(opts) == offered and
+                      struct.unpack(">II", dh6_first(opts, 3)[4:12]) == (300, 480),
+                      str(opts)[:400])
+                st, state = web.state()
+                check("one active lease after Request",
+                      len(state.get("ipv6DhcpLeases", [])) == 1 and
+                      state["ipv6DhcpLeases"][0].get("address") == offered,
+                      json.dumps(state.get("ipv6DhcpLeases")))
+                mt, opts = cl6b.exchange(3, [(1, cl6b.duid), (2, sid),
+                                              d6_ia_na(iaid + 5, "2001:db8:66::5")])
+                check("Request for an off-link address returns NotOnLink (4)",
+                      mt == 7 and d6_ia_status(opts) == 4, str(opts)[:400])
+            finally:
+                cl6b.close()
+
+            # CLI enable/disable flags and export/import
+            st, res = web.post("/api/exec", {"cmd": "/ipv6 dhcp-server set 0 rapid-commit=yes"})
+            check("web exec turns rapid-commit back on", res.get("ok") is True,
+                  json.dumps(res)[:300])
+            st, res = web.post("/api/exec", {"cmd": "/ipv6 dhcp-server disable 0"})
+            st, res2 = web.post("/api/exec", {"cmd": "/ipv6 dhcp-server print"})
+            out2 = res2.get("output") or ""
+            check("ipv6 dhcp-server disable marks the row with X",
+                  res.get("ok") is True and
+                  re.search(r"^\s*0\s+X\s", out2, re.M) is not None, out2)
+            st, res = web.post("/api/exec", {"cmd": "/ipv6 dhcp-server enable 0"})
+            check("ipv6 dhcp-server enable clears the flag", res.get("ok") is True,
+                  json.dumps(res)[:300])
+
+            exp_path = os.path.join(root, "etc", "dhcp6export.conf")
+            st, res = web.post("/api/exec", {"cmd": '/export file="%s"' % exp_path})
+            conf = open(exp_path, encoding="utf-8").read() if os.path.exists(exp_path) else ""
+            check("export includes the IPv6 DHCP server",
+                  res.get("ok") is True and
+                  '/ipv6 dhcp-server add interface="ether1"' in conf and
+                  'prefix="2001:db8:55::/64"' in conf and
+                  'range="::1000-::1010"' in conf and
+                  'dns-server="2001:db8:55::53,2001:db8:55::54"' in conf and
+                  "lease-time=600s" in conf and "preferred-lifetime=300s" in conf and
+                  "rapid-commit=yes" in conf and 'comment="dhcp6-lan"' in conf, conf)
+            root3 = tempfile.mkdtemp(prefix="rw-v6p2c-")
+            try:
+                os.makedirs(os.path.join(root3, "etc"))
+                os.makedirs(os.path.join(root3, "var", "log"))
+                shutil.copyfile(exp_path, os.path.join(root3, "etc", "routerwr.conf"))
+                rc, out = exec_cli(root3, "/ipv6 dhcp-server print detail")
+                check("import restores the IPv6 DHCP server",
+                      'interface="ether1"' in out and 'prefix="2001:db8:55::/64"' in out and
+                      'range="::1000-::1010"' in out and "lease-time=600s" in out and
+                      "preferred-lifetime=300s" in out and "rapid-commit=yes" in out and
+                      'comment="dhcp6-lan"' in out, out)
+            finally:
+                shutil.rmtree(root3, ignore_errors=True)
+
+            # Removing the server clears config, leases and closes its socket
+            st, res = web.post("/api/exec", {"cmd": "/ipv6 dhcp-server remove 0"})
+            time.sleep(1.3)
+            st, state = web.state()
+            check("removing the IPv6 DHCP server clears it and its leases",
+                  res.get("ok") is True and state.get("ipv6DhcpServers") == [] and
+                  state.get("ipv6DhcpLeases") == [],
+                  json.dumps(state.get("ipv6DhcpServers")))
+        finally:
+            cl6.close()
     finally:
         if responder is not None:
             responder.close()

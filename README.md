@@ -7,13 +7,14 @@ RouterWR es un sistema de router **propio**, con una consola y un modelo de
 configuración inspirados en RouterOS. No contiene código de MikroTik y no
 necesita licencia de MikroTik.
 
-> **Estado real:** es una **base funcional v0.24**, no un clon completo de
+> **Estado real:** es una **base funcional v0.25**, no un clon completo de
 > RouterOS. La consola, la configuración, las interfaces, las direcciones IPv4
 > e **IPv6 dual-stack real** (fase 1: direcciones y rutas IPv6 en el kernel por
 > netlink, vecinos NDP y firewall IPv6; fase 2: `ping` IPv6,
 > `check-gateway=ping` IPv6, Router Advertisements con `/ipv6 nd`, cliente
 > DHCPv6 IA_NA/IA_PD con `/ipv6 dhcp-client` y NAT66 con
-> `/ipv6 firewall nat`), el enrutamiento IPv4 real con
+> `/ipv6 firewall nat`; fase 3: RDNSS/DNSSL en los RA y servidor DHCPv6
+> stateful/stateless con `/ipv6 dhcp-server` y leases), el enrutamiento IPv4 real con
 > multi-WAN y failover automático
 > (`check-gateway=ping`), los puentes, las VLAN, los usuarios, el firewall con
 > filtrado real, el NAT real (masquerade, src-nat y dst-nat con port
@@ -26,7 +27,7 @@ necesita licencia de MikroTik.
 > WebFig 7.17** ya funcionan. El **mismo código se compila para siete
 > arquitecturas** (x86_64, MIPS BE, ARM64, ARMhf, i686, RISC-V y PowerPC) y
 > puede correr como `init` (PID 1) o como **servicio (`--service`) en cualquier
-> Linux**. Winbox, DHCPv6/SLAAC, HTTPS y una API REST completa son los
+> Linux**. Winbox, HTTPS, VPN y una API REST completa son los
 > siguientes bloques. La tabla exacta está en
 > [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
@@ -93,6 +94,13 @@ sudo sh scripts/install.sh --from dist --uninstall
   por DHCPv6 real (UDP 546/547, DUID-LL, Rapid Commit, DNS), los instala en
   el kernel como direcciones dinámicas y los retira al deshabilitar o borrar
   el cliente. Páginas web IP → IPv6 ND e IPv6 DHCP Client.
+- **IPv6 fase 3**: `/ipv6 nd` acepta `dns-server` (RDNSS, opción 25) y
+  `dns-domain` (DNSSL, opción 31) que se envían en las Router Advertisements
+  reales; `/ipv6 dhcp-server` sirve DHCPv6 stateful (IA_NA, Rapid Commit, DNS,
+  FQDN, T1/T2, Release/Decline/Confirm/Renew/Rebind) y stateless
+  (Information-Request) sobre UDP 547 con hasta 128 leases en memoria y
+  `/ipv6 dhcp-server lease print`; páginas web IP → IPv6 DHCP Server
+  (DHCP Server/Leases) y campos DNS en IPv6 ND.
 - **Multi-WAN con failover automático**: varias rutas por defecto con distinta
   `distance`; un hilo de salud hace ping ICMP al gateway (`check-gateway=ping`,
   2 fallos consecutivos → inactiva, 1 éxito → recuperada) y retira/instala la
@@ -307,17 +315,19 @@ python3 scripts/qemu-demo.py
 
 El registro de la consola queda en `out/qemu-demo.log`; las pruebas de red
 escriben `out/qemu-net-demo-tap.log`, `out/qemu-net-demo-socket.log` y
-`out/qemu-multiwan-demo.log`. Resultado actual: **294 PASS, 0 FAIL**
-(v0.24.0, 2026-12-21), incluyendo `connection-state` en filtros, reserva DHCP
+`out/qemu-multiwan-demo.log`. Resultado actual: **297 PASS, 0 FAIL**
+(v0.25.0, 2026-12-22), incluyendo `connection-state` en filtros, reserva DHCP
 estática entregada a un cliente real fuera del pool, registros DNS estáticos
 A/AAAA/CNAME/NS/MX/TXT, alta/baja IPv6 (dirección, ruta, regla de firewall,
-`/ipv6 nd`, `/ipv6 dhcp-client` y NAT66) por la API web, cabeceras de
+`/ipv6 nd`, `/ipv6 dhcp-client`, NAT66 y `/ipv6 dhcp-server`) por la API web,
+cabeceras de
 seguridad, POST cross-origin rechazado, usuario `read` sin permiso de
 ejecución y bloqueo del login tras fallos. Registro: `out/qemu-demo-run.log`.
 Las pruebas de host incluyen `tests/ipv6_selftest.py` (68 checks en
 `unshare -n`, red IPv6 real por netlink), `tests/ipv6_phase2_selftest.py`
-(74 checks en `unshare -n`: ping IPv6, RA real capturado, DHCPv6,
-`check-gateway=ping` y NAT66) y `tests/dns_selftest.py` (29 checks).
+(131 checks en `unshare -n`: ping IPv6, RA real capturado con RDNSS/DNSSL,
+DHCPv6 cliente y servidor, `check-gateway=ping` y NAT66) y
+`tests/dns_selftest.py` (29 checks).
 
 La prueba de red crea un puente temporal en el host con dos TAP y conecta dos
 QEMU Malta: RouterWR y un cliente BusyBox real (`udhcpc`, `ping`, `nslookup`,
@@ -619,7 +629,7 @@ Detalle: [docs/PORTING.md](docs/PORTING.md).
 | `scripts/routerwr.service` | Unidad systemd de referencia para `--service`. |
 | `tests/arch_selftest.py` | Ejecuta cada binario multiarquitectura con `qemu-user` (48 checks con binarios de test; con binarios release omite read-back de config y update ficticio). |
 | `tests/ipv6_selftest.py` | IPv6 dual-stack real en `unshare -n`: netlink, NDP, `--service`, API web e `ip6tables` si existe. |
-| `tests/ipv6_phase2_selftest.py` | IPv6 fase 2 en `unshare -n`: ping IPv6, RA real (AF_PACKET), DHCPv6 cliente, `check-gateway=ping` IPv6, NAT66 y API web. |
+| `tests/ipv6_phase2_selftest.py` | IPv6 fases 2 y 3 en `unshare -n`: ping IPv6, RA real (AF_PACKET) con RDNSS/DNSSL, DHCPv6 cliente y servidor (stateful/stateless, leases), `check-gateway=ping` IPv6, NAT66 y API web. |
 | `tests/dns_selftest.py` | Registros DNS estáticos reales en `unshare -n` sobre UDP/TCP 53. |
 | `scripts/build-nat-modules.sh` | Compila los módulos NAT del kernel Malta en `out/nat-modules/`. |
 | `scripts/qemu-demo.py` | Suite QEMU; al final ejecuta la prueba de red. |

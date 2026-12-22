@@ -18,6 +18,18 @@ int services_dns_lookup(const char *name, const char *type_name,
 int services_dns_cache_count(void);
 int services_dns_cache_snapshot(rw_dns_cache_entry *out, int max);
 void services_dhcp_client_stop(const char *iface);
+/* DHCPv6 server leases (in-memory runtime state). */
+typedef struct {
+    char address[64];
+    char duid[280];
+    unsigned int iaid;
+    char iface[64];
+    char hostname[64];
+    long long expires;
+} rw_dhcp6_lease;
+
+int services_dhcp6_leases(rw_dhcp6_lease *out, int max);
+int services_dhcp6_server_lease_count(const char *iface);
 /* Regenerate /etc/resolv.conf from the configured DNS servers (static servers
  * first, then DHCP-provided ones) so tools like BusyBox wget can resolve
  * names. Respects ROUTERWR_ROOT in test builds. */

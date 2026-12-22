@@ -1,6 +1,6 @@
 # RouterWR — Gap Assessment vs MikroTik RouterOS / OPNsense / OpenWrt
 
-Date: 2026-12-21. Version assessed: v0.24.0 (IPv6 phase 2: ND/RA, DHCPv6 client, NAT66, IPv6 check-gateway and ping).
+Date: 2026-12-22. Version assessed: v0.25.0 (IPv6 phase 3: RDNSS/DNSSL in RA and DHCPv6 server stateful/stateless with leases).
 
 ## 1. Codebase structure
 
@@ -46,8 +46,11 @@ Date: 2026-12-21. Version assessed: v0.24.0 (IPv6 phase 2: ND/RA, DHCPv6 client,
 - Stateless reconciliation (`config_apply_ipv6()`): one-shot CLI invocations, the serial console and the web service all read the live kernel tables and add/remove addresses and static routes accordingly; `active` flag per route; IPv6 forwarding enabled while IPv6 is configured and the router is not locked.
 - `/ipv6 neighbor print` (read-only NDP cache via RTM_GETNEIGH AF_INET6).
 - `/ipv6 firewall filter` add/set/remove/enable/disable/print/move/export (input/forward/output, accept/drop/reject, IPv6 CIDR src/dst, tcp/udp/icmpv6, dst-port, in/out-interface, connection-state) applied with `ip6tables` when available (same multi-call binary as iptables), warning once and keeping the rules saved when there is no legacy backend.
-- Web: IPv6 Addresses/Routes/Neighbors/Firewall pages, state in `/api/state` (`ipv6Addrs`, `ipv6Routes`, `ipv6Filters`, `ipv6Neighbors`).
-- No DHCPv6, SLAAC/RA settings (`/ipv6 nd`), editable NDP, NAT66/masquerade IPv6 or IPv6 check-gateway.
+- `/ipv6 nd` — real Router Advertisements (PIO, MTU, SLLA, M/O flags, preference, lifetimes) with RDNSS (option 25) and DNSSL (option 31).
+- `/ipv6 dhcp-client` — DHCPv6 client with IA_NA/IA_PD, Rapid Commit, DNS and dynamic kernel addresses.
+- `/ipv6 dhcp-server` — stateful IA_NA and stateless Information-Request server (UDP 547, Rapid Commit, DNS, FQDN, range, T1/T2, status codes) with in-memory leases and `lease print`.
+- `/ipv6 firewall nat` (NAT66), IPv6 firewall filter, ICMPv6 ping and `check-gateway=ping`.
+- Web: IPv6 Addresses/Routes/Neighbors/Firewall/ND/DHCP Client/DHCP Server pages; `/api/state` (`ipv6Addrs`, `ipv6Routes`, `ipv6Filters`, `ipv6Neighbors`, `ipv6Nd`, `ipv6DhcpClients`, `ipv6DhcpServers`, `ipv6DhcpLeases`, `ipv6Nats`).
 
 ### 2.5 Firewall
 - Filter rules: persistent, real filtering via external `iptables` binary.
@@ -152,7 +155,7 @@ Date: 2026-12-21. Version assessed: v0.24.0 (IPv6 phase 2: ND/RA, DHCPv6 client,
 
 | Capability | MikroTik | OPNsense | OpenWrt | RouterWR status |
 |---|---|---|---|---|
-| IPv6 | Full | Full | Full | Mostly (v0.24.0): real dual-stack addresses/routes, NDP read, IPv6 firewall + NAT66, ICMPv6 ping, `check-gateway=ping`, RA/SLAAC (`/ipv6 nd`), DHCPv6 client (IA_NA + IA_PD + DNS), DNS AAAA; missing `/ipv6 dhcp-server`, NPTv6, RDNSS/DNSSL, IPv6 DNS upstream transport |
+| IPv6 | Full | Full | Full | Mostly (v0.25.0): real dual-stack addresses/routes, NDP read, IPv6 firewall + NAT66, ICMPv6 ping, `check-gateway=ping`, RA/SLAAC (`/ipv6 nd` + RDNSS/DNSSL), DHCPv6 client (IA_NA + IA_PD + DNS), DHCPv6 server (stateful + stateless + leases), DNS AAAA; missing NPTv6, IPv6 DNS upstream transport, editable NDP |
 | HTTPS / TLS | Yes | Yes | Yes | **Missing** (HTTP only) |
 | SSH | Yes | Yes | Yes | **Missing** |
 | VPN (any) | Full (IPsec, WG, L2TP, PPTP, OVPN, SSTP) | Full (IPsec, OVPN, WG) | Full (WG, OVPN, IPsec) | **Missing entirely** |
@@ -244,7 +247,7 @@ Date: 2026-12-21. Version assessed: v0.24.0 (IPv6 phase 2: ND/RA, DHCPv6 client,
 | VPLS / MPLS | Missing |
 | BGP / OSPF / RIP | Missing |
 | Multicast (IGMP/PIM) | Missing |
-| IPv6 DHCPv6 server / NPTv6 / RDNSS | Missing (DHCPv6 client, SLAAC/RA, NAT66, IPv6 ping and check-gateway exist since v0.24.0) |
+| IPv6 NPTv6 | Missing (DHCPv6 client/server, RA + RDNSS/DNSSL, NAT66, IPv6 ping and check-gateway exist since v0.25.0) |
 | PPPoE client/server | Missing |
 | LTE/modem support | Missing |
 | SNMP agent | Partial (v2c read-only, v0.20.0) |
@@ -269,11 +272,16 @@ Date: 2026-12-21. Version assessed: v0.24.0 (IPv6 phase 2: ND/RA, DHCPv6 client,
 7. **Config as code** — export/import as console commands, atomic save.
 8. **Portable** — `scripts/install.sh` deploys `/usr/sbin/routerwr --service` on any Linux; auto-update selects the asset for the running architecture.
 9. **No license** — free, no MikroTik license needed.
-10. **Tested** — 351 host checks, 68 IPv6 phase 1 namespace checks, 74 IPv6 phase 2 namespace checks, 29 DNS checks, 15 SNMP checks, 48 multi-architecture checks and 294 QEMU checks, 0 failures.
+10. **Tested** — 351 host checks, 68 IPv6 phase 1 namespace checks, 131 IPv6 phase 2/3 namespace checks, 29 DNS checks, 15 SNMP checks, 48 multi-architecture checks and 297 QEMU checks, 0 failures.
 
 ## 5. Recommended next implementation target
 
 ### Recommendation: **HTTPS/TLS, `/ipv6 dhcp-server` and persistent configuration storage**
+
+**Done in v0.25.0 (IPv6 phase 3):**
+- `/ipv6 nd` RDNSS (option 25) and DNSSL (option 31) records in the real Router Advertisements, configured with `dns-server` and `dns-domain`.
+- `/ipv6 dhcp-server` — stateful DHCPv6 (Solicit/Request/Renew/Rebind/Confirm/Release/Decline, IA_NA, Rapid Commit, T1/T2, DNS, FQDN) and stateless Information-Request, with in-memory leases, validation and export/import.
+- `/ipv6 dhcp-server lease print` and `/api/state` (`ipv6DhcpServers`, `ipv6DhcpLeases`); web page IP → IPv6 DHCP Server (DHCP Server/Leases tabs).
 
 **Done in v0.24.0 (IPv6 phase 2):**
 - `/ipv6 nd` — real Router Advertisements per interface (prefix PIO, MTU, SLLA, M/O flags, preference, lifetimes, interval), falling back to the /64 delegated by a bound DHCPv6 client.
@@ -287,10 +295,10 @@ Date: 2026-12-21. Version assessed: v0.24.0 (IPv6 phase 2: ND/RA, DHCPv6 client,
 - `/ipv6 neighbor print` (read-only NDP cache).
 - `/ipv6 firewall filter` with ip6tables (add/set/remove/enable/disable/print/move/export).
 
-**Remaining IPv6 work (phase 3):**
-- `/ipv6 dhcp-server` — stateful + stateless DHCPv6.
-- NPTv6, RDNSS/DNSSL options in Router Advertisements, per-prefix route preference.
+**Remaining IPv6 work (phase 4):**
+- NPTv6, per-prefix route preference, editable neighbor discovery.
 - DNS over IPv6 upstreams.
+- Prefix delegation from the DHCPv6 server (`/ipv6 dhcp-server` IA_PD) and lease persistence across reboots.
 - Real NAT66 verification on a host/image with legacy ip6tables and the `nat` table (the host WSL test skips it; QEMU MIPS needs the ip6tables modules).
 
 **Alternative candidates considered:**

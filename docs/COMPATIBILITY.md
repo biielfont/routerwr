@@ -25,8 +25,9 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 | VLAN | `add`, `remove`, `print` | Funciona |
 | IPv4 | `/ip address add/remove/set/print` | Funciona (varias por interfaz) |
 | Rutas | `/ip route add/set/remove/enable/disable/print/export` | Funciona: IPv4 reales en la tabla principal del kernel con `dst-address`, `gateway`, `interface`, `distance` (métrica), `check-gateway=ping`, `blackhole`, `comment` y `disabled`; `print detail`/`print where`, rutas conectadas y dinámicas DHCP, reconciliación sin rutas huérfanas y multi-WAN con failover/retorno automático |
-| IPv6 | `/ipv6 address`, `/ipv6 route`, `/ipv6 neighbor`, `/ipv6 nd`, `/ipv6 dhcp-client`, `/ipv6 firewall filter`, `/ipv6 firewall nat` | Funciona (v0.24.0): dual-stack real; direcciones y rutas IPv6 aplicadas en el kernel por netlink `AF_INET6` y reconciliadas sin estado (quitar/deshabilitar una entrada la retira del kernel), `forwarding` IPv6 activado mientras hay IPv6 configurado, vecinos NDP leídos en vivo (`print`), `check-gateway=ping` IPv6 con sondeo ICMPv6 real y retirada tras 2 fallos (feature `multiwan`), `ping` IPv6 desde CLI y web, `print detail`/`print where`/`export`/`import`/`move` |
-| IPv6 ND / RA (SLAAC) | `/ipv6 nd add/set/remove/enable/disable/print/print detail/export` | Funciona (v0.24.0): Router Advertisements ICMPv6 134 reales por interfaz con `prefix` (PIO `/64`, on-link, autónomo, vidas útil/preferida), `ra-interval`, `ra-lifetime`, `hop-limit`, `mtu`, `managed-address-configuration`, `other-configuration`, `reachable-time`, `retransmit-time`, `ra-preference=low/medium/high`, `comment` y `disabled`; SLLA con la MAC de la interfaz; si `prefix` está vacío anuncia el `/64` delegado por `/ipv6 dhcp-client` en esa interfaz; hilo propio que respeta el intervalo |
+| IPv6 | `/ipv6 address`, `/ipv6 route`, `/ipv6 neighbor`, `/ipv6 nd`, `/ipv6 dhcp-client`, `/ipv6 dhcp-server`, `/ipv6 firewall filter`, `/ipv6 firewall nat` | Funciona (v0.25.0): dual-stack real; direcciones y rutas IPv6 aplicadas en el kernel por netlink `AF_INET6` y reconciliadas sin estado (quitar/deshabilitar una entrada la retira del kernel), `forwarding` IPv6 activado mientras hay IPv6 configurado, vecinos NDP leídos en vivo (`print`), `check-gateway=ping` IPv6 con sondeo ICMPv6 real y retirada tras 2 fallos (feature `multiwan`), `ping` IPv6 desde CLI y web, `print detail`/`print where`/`export`/`import`/`move` |
+| IPv6 ND / RA (SLAAC) | `/ipv6 nd add/set/remove/enable/disable/print/print detail/export` | Funciona (v0.25.0): Router Advertisements ICMPv6 134 reales por interfaz con `prefix` (PIO `/64`, on-link, autónomo, vidas útil/preferida), `ra-interval`, `ra-lifetime`, `hop-limit`, `mtu`, `managed-address-configuration`, `other-configuration`, `reachable-time`, `retransmit-time`, `ra-preference=low/medium/high`, `dns-server` (hasta 3 resolvers IPv6, RDNSS opción 25), `dns-domain` (lista de búsqueda, DNSSL opción 31), `comment` y `disabled`; SLLA con la MAC de la interfaz; si `prefix` está vacío anuncia el `/64` delegado por `/ipv6 dhcp-client` en esa interfaz; hilo propio que respeta el intervalo; RDNSS/DNSSL con vida de 3 intervalos (máx 7200 s) |
+| IPv6 DHCPv6 servidor | `/ipv6 dhcp-server add/set/remove/enable/disable/print/print detail/print where/export`, `/ipv6 dhcp-server lease print/print detail/print where` | Funciona (v0.25.0): servidor UDP 547 por interfaz (un servidor por interfaz, DUID-LL), `prefix` `/64`, `range` dentro del prefijo, `dns-server` (opción 23), `lease-time` (1d), `preferred-lifetime` (12h), `rapid-commit`, `stateless`, `comment` y `disabled`; atiende Solicit/Request/Renew/Rebind/Confirm/Release/Decline/Information-Request con IA_NA + IAADDR, T1=lease/2, T2=4·lease/5, estados Success/NoAddrsAvail/NoBinding/NotOnLink, Rapid Commit, FQDN (opción 39) y hasta 128 leases en memoria con limpieza de caducados; en modo `stateless` solo responde Information-Request (IA_NA → NoAddrsAvail); el servicio requiere la feature licenciada `dhcp-server` |
 | IPv6 DHCPv6 cliente | `/ipv6 dhcp-client add/set/remove/enable/disable/print/print detail/export` | Funciona (v0.24.0): cliente DHCPv6 real sobre UDP 546/547 con DUID-LL, `request=address`/`prefix`/`address,prefix`, IA_NA e IA_PD, Rapid Commit, Solicit/Advertise/Request/Reply, `prefix-interface`; instala la dirección `/128` y el `/64` del prefijo delegado como direcciones dinámicas del kernel, DNS de la opción 23 y caducidad; deshabilitar o borrar retira las direcciones; estado visible en `print` y en la web |
 | IPv6 firewall | `/ipv6 firewall filter add/set/remove/enable/disable/print/move/export` | Funciona (v0.23.0): `chain=input/forward/output`, `action=accept/drop/reject/…`, `src-address`/`dst-address` IPv6/CIDR, `protocol=tcp/udp/icmpv6`, `dst-port` (tcp/udp), `in-interface`/`out-interface`, `connection-state`, `comment` y `disabled`; aplica con `ip6tables` (binario multi-call `iptables`/`ip6tables`) y degrada con aviso si el host no tiene backend legacy |
 | IPv6 NAT (NAT66) | `/ipv6 firewall nat add/set/remove/enable/disable/print/move/export` | Funciona (v0.24.0): `chain=dstnat/srcnat`, `action=masquerade/src-nat/dst-nat` (dst-nat exige `to-addresses`; `to-ports` no soportado en IPv6), `src-address`/`dst-address` IPv6/CIDR, `protocol`, `dst-port`, `in-interface`/`out-interface`, `to-addresses`, `comment` y `disabled`; aplica en la tabla `nat` de `ip6tables` (dstnat → PREROUTING, srcnat → POSTROUTING) con features `firewall` y `nat`; sin backend legacy o sin tabla `nat` avisa una vez y conserva las reglas guardadas |
@@ -77,14 +78,13 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
   consecutivos. Las rutas `blackhole` no aceptan gateway, interfaz ni
   `check-gateway=ping`. El fallback `-netdev socket` no se usa para la prueba
   multi-WAN (requiere dos TAP reales).
-- **IPv6**: direcciones estáticas, rutas estáticas (incluida `::/0`) y
-  firewall IPv6; no hay DHCPv6, SLAAC/RA configurables (`/ipv6 nd`), neighbor
-  discovery editable, NAT66/masquerade IPv6 ni `check-gateway` IPv6. El
-  firewall IPv6 usa `ip6tables` legacy (el mismo binario multi-call que
-  `iptables`); si el kernel/host no lo ofrece se avisa una vez y las reglas
-  quedan guardadas sin aplicar. La tabla de vecinos NDP es de solo lectura y
-  `ping` de la CLI sigue siendo IPv4 (ICMPv6 funciona con `ping6`/`ping -6`
-  del sistema).
+- **IPv6**: dual-stack real con direcciones y rutas estáticas, firewall IPv6,
+  NAT66, `check-gateway=ping`, `ping` ICMPv6, RA/SLAAC con `/ipv6 nd`
+  (RDNSS/DNSSL incluidos), cliente DHCPv6 (IA_NA + IA_PD) y servidor DHCPv6
+  stateful/stateless con leases; no hay neighbor discovery editable, NPTv6 ni
+  DNS sobre upstream IPv6. El firewall IPv6 y NAT66 usan `ip6tables` legacy
+  (el mismo binario multi-call que `iptables`); si el kernel/host no lo ofrece
+  se avisa una vez y las reglas quedan guardadas sin aplicar.
 - **Bridge**: bridge software de Linux. No hay offload al switch, STP
   configurable, VLAN filtering ni `hw=yes`.
 - **Login**: consola y web propia. Sin SSH, Telnet ni HTTPS. La API HTTP es
@@ -135,9 +135,7 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
   muestra las funciones que RouterWR ya tiene implementadas y en uso.
 - API binaria o REST completa.
 - Winbox.
-- `/ipv6 dhcp-server` (DHCPv6 stateful/stateless), NPTv6 y RDNSS/DNSSL en los
-  Router Advertisements (el cliente DHCPv6, los RA/SLAAC con `/ipv6 nd`, el
-  NAT66 y `check-gateway=ping` IPv6 existen desde v0.24.0).
+- NPTv6 y DNS sobre upstream IPv6.
 - NAT avanzado (`redirect`, `netmap`, helpers de conntrack FTP/SIP) y mangle.
 - Cortafuegos con `connection-mark`, raw, queues y cadenas propias.
 - VPN (WireGuard, IPsec, L2TP, PPTP, OpenVPN).

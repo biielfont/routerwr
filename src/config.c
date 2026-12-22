@@ -403,6 +403,7 @@ static void reset_keep_physical(void)
     g_cfg.nipv6_filters = 0;
     g_cfg.nipv6_nd = 0;
     g_cfg.ndhcp6_clients = 0;
+    g_cfg.ndhcp6_servers = 0;
     memset(g_cfg.ipv6_addrs, 0, sizeof(g_cfg.ipv6_addrs));
     memset(g_cfg.ipv6_routes, 0, sizeof(g_cfg.ipv6_routes));
     memset(g_cfg.ipv6_neighbors, 0, sizeof(g_cfg.ipv6_neighbors));
@@ -411,6 +412,7 @@ static void reset_keep_physical(void)
     memset(g_cfg.ipv6_nats, 0, sizeof(g_cfg.ipv6_nats));
     memset(g_cfg.ipv6_nd, 0, sizeof(g_cfg.ipv6_nd));
     memset(g_cfg.dhcp6_clients, 0, sizeof(g_cfg.dhcp6_clients));
+    memset(g_cfg.dhcp6_servers, 0, sizeof(g_cfg.dhcp6_servers));
     g_cfg.nlog_actions = 0;
     g_cfg.nlog_rules = 0;
     memset(g_cfg.log_actions, 0, sizeof(g_cfg.log_actions));
@@ -1235,6 +1237,8 @@ void config_export(FILE *out)
             fprintf(out, " on-link=no");
         if (strcmp(d->preference, "medium") != 0 && d->preference[0])
             fprintf(out, " ra-preference=%s", d->preference);
+        export_kv(out, "dns-server", d->dns_server);
+        export_kv(out, "dns-domain", d->dns_domain);
         if (d->disabled)
             fprintf(out, " disabled=yes");
         export_comment(out, d->comment);
@@ -1251,6 +1255,28 @@ void config_export(FILE *out)
         if (c->disabled)
             fprintf(out, " disabled=yes");
         export_comment(out, c->comment);
+        fprintf(out, "\n");
+    }
+    /* IPv6 DHCP server */
+    for (i = 0; i < g_cfg.ndhcp6_servers; i++) {
+        rw_dhcp6_server *s = &g_cfg.dhcp6_servers[i];
+        fprintf(out, "/ipv6 dhcp-server add interface=\"%s\" prefix=\"%s\"",
+                s->interface, s->prefix);
+        if (s->range[0] != '\0')
+            fprintf(out, " range=\"%s\"", s->range);
+        if (s->dns_server[0] != '\0')
+            fprintf(out, " dns-server=\"%s\"", s->dns_server);
+        if (s->lease_time != 3600)
+            fprintf(out, " lease-time=%ds", s->lease_time);
+        if (s->preferred_lifetime > 0)
+            fprintf(out, " preferred-lifetime=%ds", s->preferred_lifetime);
+        if (s->rapid_commit)
+            fprintf(out, " rapid-commit=yes");
+        if (s->stateless)
+            fprintf(out, " stateless=yes");
+        if (s->disabled)
+            fprintf(out, " disabled=yes");
+        export_comment(out, s->comment);
         fprintf(out, "\n");
     }
 

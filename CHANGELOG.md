@@ -1,5 +1,20 @@
 # RouterWR Changelog
 
+## RouterWR 0.25.0 build (2026-12-22)
+
+RouterWR 0.25.0 build
+
+Architectures: mipsbe, x86_64, arm64, armhf, i686, riscv64, powerpc (all static).
+
+What's new in 0.25.0 (2026-12-22):
+
+*) ipv6-nd-dns - /ipv6 nd accepts dns-server= (up to 3 IPv6 resolvers, comma separated) and dns-domain= (search list, dots normalised and "none" clears it); Router Advertisements now carry RFC 8106 RDNSS (option 25) and DNSSL (option 31) records with a lifetime of three RA intervals (capped at 7200 s), wire-format domain labels padded to 8 bytes; stored in config, exported/imported and shown in print detail, print and the web ND page;
+*) ipv6-dhcp-server - /ipv6 dhcp-server add/set/remove/enable/disable/print/print detail/print where/export with interface (one server per interface), prefix (must be a /64), range (start-end inside the prefix, default whole prefix), dns-server, lease-time (default 1d), preferred-lifetime (default 12h), rapid-commit, stateless, comment and disabled; validation rejects missing/unknown interfaces, non-/64 prefixes, reversed or off-prefix ranges, non-IPv6 DNS and preferred > lease;
+*) ipv6-dhcp-server-daemon - a UDP 547 server per enabled interface (DHCPv6 multicast ff02::1:2, SO_BINDTODEVICE, DUID-LL) handling Solicit, Request, Renew, Rebind, Confirm, Release, Decline and Information-Request; stateful IA_NA leases from the configured range with T1=lease/2 and T2=4*lease/5, Rapid Commit when enabled, Address/NotOnLink/NoAddrsAvail/NoBinding status codes, ClientID/ServerID checks, DNS servers (option 23) and FQDN hostname (option 39), 128 leases kept in memory and expired/offline leases reclaimed; stateless mode answers only Information-Request (no addresses, IA_NA gets NoAddrsAvail); the service is gated by the licensed dhcp-server feature;
+*) ipv6-dhcp-server-leases - /ipv6 dhcp-server lease print/print detail/print where (address, DUID, IAID, interface, hostname, expires) and /api/state ipv6DhcpLeases + per-server lease count and configuration (ipv6DhcpServers);
+*) web - IP -> IPv6 DHCP Server page with DHCP Server and Leases tabs, add form, enable/disable/remove actions; IPv6 ND page shows and edits DNS Server and DNS Domain; forms and actions wired to the real CLI;
+*) tests - tests/ipv6_phase2_selftest.py grows to 131 checks: RDNSS/DNSSL byte-by-byte in the captured Router Advertisement, ND DNS validation/export/import, full DHCPv6 server CLI validation, raw Solicit/Advertise/Request/Reply/Renew/Rebind/Confirm/Release/Decline/Information-Request exchanges against a real client socket on dummy0 (Rapid Commit, stateless mode, NoBinding, NotOnLink, NoAddrsAvail, FQDN, DNS, T1/T2, lease list, expiry, export/import, disable/enable/remove and web state); scripts/qemu-demo.py adds three checks for the web IPv6 ND DNS and IPv6 DHCP server add/export/remove flow (297 PASS / 0 FAIL);
+
 ## RouterWR 0.24.0 build (2026-12-21)
 
 RouterWR 0.24.0 build
