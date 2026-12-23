@@ -43,11 +43,11 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 | Leases DHCP | `/ip dhcp-server lease add/remove/print` | Funciona; acepta `mac-address=`. Una lease añadida a mano es una **reserva estática** que no caduca (`expires=0` = nunca, flag `S`, `status="static"`, `expires-after="never"`, se exporta sin `expires=`) y el servidor la entrega siempre, incluso fuera del pool; con `expires=<unix>` explícito se comporta como lease dinámica (`D`/`X`, `bound`/`expired`) |
 | Salida | `print detail`, `print where clave=valor`, `print where clave~texto` | Funciona en menús con tabla; una condición por consulta |
 | DHCP cliente | `/ip dhcp-client add/set/remove/enable/disable/print` | Funciona; aplica IP, ruta y DNS |
-| DNS | `/ip dns set/print`, `/ip dns cache print` | Funciona UDP/TCP 53, reenvío y caché |
-| DNS estático | `/ip dns static add/set/remove/enable/disable/print` | Funciona en UDP/TCP; tipos A, AAAA, CNAME, NS, MX y TXT, ANY devuelve todo, wildcard `*.` simple y NODATA si el nombre existe sin ese tipo (v0.22.0) |
-| NTP | `/system ntp client set/print`, `/system clock` | Funciona (SNTP UDP 123 real, fija el reloj) |
+| DNS | `/ip dns set/print`, `/ip dns cache print` | Funciona (v0.26.0): UDP/TCP 53 en IPv4 e IPv6 (`::` con `IPV6_V6ONLY`), reenvío y caché, servidores upstream IPv4 o IPv6, `allow-remote-requests` aplicado (loopback y subredes conectadas siempre; resto REFUSED hasta `=yes`) |
+| DNS estático | `/ip dns static add/set/remove/enable/disable/print` | Funciona (v0.26.0) en UDP/TCP IPv4 e IPv6; tipos A, AAAA, CNAME, NS, MX, TXT, PTR (nombre inverso → host) y SRV (`address="<prioridad> <peso> <puerto> <target>"`), ANY devuelve todo, wildcard `*.` simple y NODATA si el nombre existe sin ese tipo |
+| NTP | `/system ntp client set/print`, `/system ntp server set/print/enable/disable`, `/system clock` | Funciona (v0.26.0): cliente SNTP UDP 123 (servidores IPv4 o IPv6) que fija el reloj y servidor NTPv4 real en UDP 123 IPv4+IPv6 (respuesta modo 4 de 48 bytes, stratum del cliente sincronizado o 3 local con `LOCL`, originate ecoado, contador de peticiones en `/api/state` y web System → NTP Server) |
 | ARP | `/ip arp print` | Funciona (tabla del kernel, solo lectura) |
-| Gestión web | login, menú, tablas, formularios y terminal en TCP 80 | Funciona; **copia visual exacta de WebFig 7.17** y solo con funciones reales (shell, sidebar reducida a Search/Interfaces/Bridge/IP/System/Log/Tools, login real, Quick Set 900 px, tablas `.wndw`/`.table`, formularios y panel derecho). Backend real en Interfaces (Interface/Ethernet/VLAN), Bridge (Bridge/Ports), Addresses, Route List (Comment, Dst. Address, Gateway, Distance, Check Gateway, Interface; alta con Blackhole), IPv6 (Addresses/Routes/Neighbors/Firewall), IP Pool, ARP, DHCP Server (DHCP/Networks/Leases), DHCP Client, DNS (Settings/Static/Cache), Firewall (Filter Rules/NAT/Address Lists), Users, Log, Tools → Ping, System (Backup, Export, Identity, License, Logging, NTP Client, Password, Resources, Scheduler, SNMP, Update, Users) y Terminal. Sin menús ni pestañas vacías |
+| Gestión web | login, menú, tablas, formularios y terminal en TCP 80 | Funciona; **copia visual exacta de WebFig 7.17** y solo con funciones reales (shell, sidebar reducida a Search/Interfaces/Bridge/IP/System/Log/Tools, login real, Quick Set 900 px, tablas `.wndw`/`.table`, formularios y panel derecho). Backend real en Interfaces (Interface/Ethernet/VLAN), Bridge (Bridge/Ports), Addresses, Route List (Comment, Dst. Address, Gateway, Distance, Check Gateway, Interface; alta con Blackhole), IPv6 (Addresses/Routes/Neighbors/Firewall), IP Pool, ARP, DHCP Server (DHCP/Networks/Leases), DHCP Client, DNS (Settings/Static/Cache), Firewall (Filter Rules/NAT/Address Lists), Users, Log, Tools → Ping, System (Backup, Export, Identity, License, Logging, NTP Client, NTP Server, Password, Resources, Scheduler, SNMP, Update, Users) y Terminal. Sin menús ni pestañas vacías |
 | API HTTP | `/api/state`, `/api/exec`, `/api/export` | Funciona con sesión por cookie; `/api/exec` devuelve `output`; estado completo sin secretos |
 
 ## Parcial o limitado
@@ -81,8 +81,8 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 - **IPv6**: dual-stack real con direcciones y rutas estáticas, firewall IPv6,
   NAT66, `check-gateway=ping`, `ping` ICMPv6, RA/SLAAC con `/ipv6 nd`
   (RDNSS/DNSSL incluidos), cliente DHCPv6 (IA_NA + IA_PD) y servidor DHCPv6
-  stateful/stateless con leases; no hay neighbor discovery editable, NPTv6 ni
-  DNS sobre upstream IPv6. El firewall IPv6 y NAT66 usan `ip6tables` legacy
+  stateful/stateless con leases; DNS escucha en IPv6 y consulta upstreams
+  IPv6 (v0.26.0). No hay neighbor discovery editable ni NPTv6. El firewall IPv6 y NAT66 usan `ip6tables` legacy
   (el mismo binario multi-call que `iptables`); si el kernel/host no lo ofrece
   se avisa una vez y las reglas quedan guardadas sin aplicar.
 - **Bridge**: bridge software de Linux. No hay offload al switch, STP
@@ -118,11 +118,13 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
   `Content-Security-Policy`, `Referrer-Policy: no-referrer`,
   `Permissions-Policy` y `X-Content-Type-Options: nosniff`; los POST con
   `Origin`/`Referer` de otro origen se rechazan con 403.
-- **DNS**: reenvío, caché y registros estáticos A, AAAA, CNAME, NS, MX y TXT
-  (y wildcard `*.` simple), sin DoH/DoT ni DNSSEC. `allow-remote-requests` se
-  guarda, pero el socket escucha siempre; el filtro de origen queda pendiente.
-- **NTP**: solo cliente unicast (SNTP), sin servidor NTP, modo broadcast ni
-  autenticación. La sincronización se prueba contra BusyBox `ntpd` en QEMU.
+- **DNS**: reenvío, caché y registros estáticos A, AAAA, CNAME, NS, MX, TXT,
+  PTR y SRV (y wildcard `*.` simple), sin DoH/DoT ni DNSSEC. `allow-remote-requests=no`
+  solo atiende loopback y orígenes de subredes directamente conectadas; el
+  resto recibe REFUSED.
+- **NTP**: cliente SNTP unicast y servidor NTPv4 sin autenticación, modo
+  broadcast ni control (solo responde a peticiones de cliente modo 3). La
+  sincronización se prueba contra BusyBox `ntpd` en QEMU.
 - **Leases**: se guardan como configuración, no en una base separada; no hay
   estado `offered`, `waiting` ni liberación automática al expirar. Las leases
   estáticas (añadidas a mano o importadas sin `expires=`) no caducan, no se
@@ -135,13 +137,13 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
   muestra las funciones que RouterWR ya tiene implementadas y en uso.
 - API binaria o REST completa.
 - Winbox.
-- NPTv6 y DNS sobre upstream IPv6.
+- NPTv6.
 - NAT avanzado (`redirect`, `netmap`, helpers de conntrack FTP/SIP) y mangle.
 - Cortafuegos con `connection-mark`, raw, queues y cadenas propias.
 - VPN (WireGuard, IPsec, L2TP, PPTP, OpenVPN).
 - Routing dinámico (OSPF, BGP, RIP).
 - Wireless y hotspot.
-- Servidor NTP (solo existe el cliente NTP) y paquetes propios con dependencias.
+- NTP autenticado (claves simétricas/modo 6), modo broadcast y paquetes propios con dependencias.
   SNMP existe solo como agente v2c de solo lectura con MIB-II básica (sin v3,
   traps ni escritura).
 - Scripting de RouterOS y modo seguro.

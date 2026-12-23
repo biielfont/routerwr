@@ -147,15 +147,23 @@ sudo sh scripts/install.sh --from dist --uninstall
   DNS del servidor externo a la interfaz y a la tabla de rutas.
 - `/ip pool`: pools nombrados con rango IPv4; el servidor DHCP los acepta con
   `pool=<nombre>` o `address-pool=<nombre>`.
-- `/ip dns`: servidor DNS en UDP/TCP 53 con reenvío a upstreams y caché
-  consultable con `/ip dns cache print`.
-- `/ip dns static`: registros **A, AAAA, CNAME, NS, MX y TXT** con TTL,
+- `/ip dns`: servidor DNS en UDP/TCP 53 **IPv4 e IPv6** con reenvío a upstreams
+  IPv4 o IPv6, caché consultable con `/ip dns cache print` y
+  `allow-remote-requests` aplicado (loopback y subredes conectadas siempre;
+  el resto recibe REFUSED hasta `=yes`).
+- `/ip dns static`: registros **A, AAAA, CNAME, NS, MX, TXT, PTR y SRV** con TTL,
   wildcard `*.` simple y respuesta NODATA para otros tipos; se responden de
-  verdad en UDP y TCP (CNAME contesta a cualquier consulta del nombre, ANY
-  devuelve todos los registros, MX usa `address="<preferencia> <host>"`).
-- `/system ntp client`: cliente SNTP real en UDP 123 con `enabled`, `servers`,
-  estado `synced/status/server/stratum/last-sync` y ajuste del reloj del
-  sistema.
+  verdad en UDP y TCP IPv4/IPv6 (CNAME contesta a cualquier consulta del nombre,
+  ANY devuelve todos los registros, MX usa
+  `address="<preferencia> <host>"` y SRV
+  `address="<prioridad> <peso> <puerto> <target>"`).
+- `/system ntp client`: cliente SNTP real en UDP 123 (servidores IPv4 o IPv6)
+  con `enabled`, `servers`, estado `synced/status/server/stratum/last-sync` y
+  ajuste del reloj del sistema.
+- `/system ntp server`: servidor NTPv4 real en UDP 123 IPv4 e IPv6 con
+  `enabled`, `print` (enabled/status/port/stratum/requests); responde a
+  peticiones modo 3 con 48 bytes en modo 4, stratum del cliente sincronizado o
+  3 con reloj local (`LOCL`) y originate ecoado.
 - **Interfaz web réplica visual de WebFig 7.17** en TCP 80, con login por
   usuarios de RouterWR y sesión por cookie `rw_sid`. Reproduce el shell real de
   WebFig: header de 41 px con `#MenuSwitch`, identidad, tráfico, botones Quick
@@ -184,7 +192,7 @@ sudo sh scripts/install.sh --from dist --uninstall
   (Bridge/Ports), IP (ARP, Addresses, DHCP Client, DHCP Server con
   DHCP/Networks/Leases, DNS con Settings/Static/Cache, Firewall con Filter
   Rules/NAT/Address Lists, Pool, Routes), System (Backup, Export, Identity,
-  License, Logging con Rules/Actions, NTP Client, Password, Resources,
+  License, Logging con Rules/Actions, NTP Client, NTP Server, Password, Resources,
   Scheduler, SNMP, Update, Users), Log, Tools → Ping, Traceroute, DNS Lookup,
   Wake-on-LAN, Netwatch y Terminal.
 - **API HTTP mínima**: `/api/state`, `/api/exec`, `/api/export`, `/login` y
@@ -315,19 +323,21 @@ python3 scripts/qemu-demo.py
 
 El registro de la consola queda en `out/qemu-demo.log`; las pruebas de red
 escriben `out/qemu-net-demo-tap.log`, `out/qemu-net-demo-socket.log` y
-`out/qemu-multiwan-demo.log`. Resultado actual: **297 PASS, 0 FAIL**
-(v0.25.0, 2026-12-22), incluyendo `connection-state` en filtros, reserva DHCP
+`out/qemu-multiwan-demo.log`. Resultado actual: **301 PASS, 0 FAIL**
+(v0.26.0, 2026-12-23), incluyendo `connection-state` en filtros, reserva DHCP
 estática entregada a un cliente real fuera del pool, registros DNS estáticos
-A/AAAA/CNAME/NS/MX/TXT, alta/baja IPv6 (dirección, ruta, regla de firewall,
-`/ipv6 nd`, `/ipv6 dhcp-client`, NAT66 y `/ipv6 dhcp-server`) por la API web,
-cabeceras de
+A/AAAA/CNAME/NS/MX/TXT/PTR/SRV, `allow-remote-requests` y upstreams DNS IPv6,
+servidor NTP (`/system ntp server`) por la API web, alta/baja IPv6 (dirección,
+ruta, regla de firewall, `/ipv6 nd`, `/ipv6 dhcp-client`, NAT66 y
+`/ipv6 dhcp-server`), cabeceras de
 seguridad, POST cross-origin rechazado, usuario `read` sin permiso de
 ejecución y bloqueo del login tras fallos. Registro: `out/qemu-demo-run.log`.
 Las pruebas de host incluyen `tests/ipv6_selftest.py` (68 checks en
 `unshare -n`, red IPv6 real por netlink), `tests/ipv6_phase2_selftest.py`
 (131 checks en `unshare -n`: ping IPv6, RA real capturado con RDNSS/DNSSL,
 DHCPv6 cliente y servidor, `check-gateway=ping` y NAT66) y
-`tests/dns_selftest.py` (29 checks).
+`tests/dns_selftest.py` (66 checks: DNS IPv4/IPv6 UDP/TCP, PTR/SRV, upstream
+IPv6, `allow-remote-requests` con cliente en otro netns y servidor NTPv4).
 
 La prueba de red crea un puente temporal en el host con dos TAP y conecta dos
 QEMU Malta: RouterWR y un cliente BusyBox real (`udhcpc`, `ping`, `nslookup`,
@@ -409,7 +419,8 @@ reflejan el estado real del router:
 - **System**: Export (descarga), Identity, License (estado, id, titular, nivel,
   Access, Effective Level, Trial Remaining, features, hardware, caducidad;
   importar clave y quitar), NTP Client (Enabled, Servers, Status, Synced, Synced Server,
-  Synced Stratum, Last Sync), Password (New/Confirm), Resources (uptime,
+  Synced Stratum, Last Sync), NTP Server (Enabled, Status, Port, Stratum,
+  Requests Served, Time Source), Password (New/Confirm), Resources (uptime,
   memoria, CPU, disco, arquitectura, placa, versión) y Update (versión
   instalada, última disponible, estado, staged, "Updates: Free for everyone" y
   check-for-updates / install).
@@ -630,7 +641,7 @@ Detalle: [docs/PORTING.md](docs/PORTING.md).
 | `tests/arch_selftest.py` | Ejecuta cada binario multiarquitectura con `qemu-user` (48 checks con binarios de test; con binarios release omite read-back de config y update ficticio). |
 | `tests/ipv6_selftest.py` | IPv6 dual-stack real en `unshare -n`: netlink, NDP, `--service`, API web e `ip6tables` si existe. |
 | `tests/ipv6_phase2_selftest.py` | IPv6 fases 2 y 3 en `unshare -n`: ping IPv6, RA real (AF_PACKET) con RDNSS/DNSSL, DHCPv6 cliente y servidor (stateful/stateless, leases), `check-gateway=ping` IPv6, NAT66 y API web. |
-| `tests/dns_selftest.py` | Registros DNS estáticos reales en `unshare -n` sobre UDP/TCP 53. |
+| `tests/dns_selftest.py` | DNS real en `unshare -n` sobre UDP/TCP 53 IPv4/IPv6: PTR/SRV, upstream IPv6, `allow-remote-requests` con cliente en otro netns y servidor NTPv4. |
 | `scripts/build-nat-modules.sh` | Compila los módulos NAT del kernel Malta en `out/nat-modules/`. |
 | `scripts/qemu-demo.py` | Suite QEMU; al final ejecuta la prueba de red. |
 | `scripts/qemu-net-demo.py` | DHCP/DNS/NAT de extremo a extremo con dos QEMU. |

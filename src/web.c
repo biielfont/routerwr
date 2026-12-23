@@ -1202,7 +1202,10 @@ static void state_ntp(jbuf *b)
     json_key(b, "synced"); jbuf_add(b, n->synced ? "true" : "false", n->synced ? 4 : 5); jbuf_add(b, ",", 1);
     json_key(b, "server"); json_str(b, n->server_used); jbuf_add(b, ",", 1);
     json_key(b, "stratum"); jbuf_printf(b, "%d", n->stratum); jbuf_add(b, ",", 1);
-    json_key(b, "lastSync"); json_str(b, last);
+    json_key(b, "lastSync"); json_str(b, last); jbuf_add(b, ",", 1);
+    json_key(b, "serverEnabled"); jbuf_add(b, n->server_enabled ? "true" : "false", n->server_enabled ? 4 : 5); jbuf_add(b, ",", 1);
+    json_key(b, "serverActive"); jbuf_add(b, n->server_active ? "true" : "false", n->server_active ? 4 : 5); jbuf_add(b, ",", 1);
+    json_key(b, "serverRequests"); jbuf_printf(b, "%lu", n->server_requests);
     jlit(b, "},");
 }
 

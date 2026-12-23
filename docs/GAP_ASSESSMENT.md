@@ -79,15 +79,15 @@ Date: 2026-12-22. Version assessed: v0.25.0 (IPv6 phase 3: RDNSS/DNSSL in RA and
 - One client per interface in practice. No NTP option negotiation.
 
 ### 2.9 DNS
-- UDP + TCP port 53. Forwarding to upstreams. Cache with TTL.
-- Static A, AAAA, CNAME, NS, MX and TXT records (v0.22.0), wildcard `*.`, ANY returns all, NODATA when the name exists without the type.
-- allow-remote-requests stored but socket always listens.
+- UDP + TCP port 53 on IPv4 and IPv6 (`::` with `IPV6_V6ONLY`). Forwarding to IPv4/IPv6 upstreams. Cache with TTL.
+- Static A, AAAA, CNAME, NS, MX, TXT, PTR and SRV records (v0.26.0), wildcard `*.`, ANY returns all, NODATA when the name exists without the type.
+- allow-remote-requests enforced (v0.26.0): loopback and directly connected subnets are served, other sources get REFUSED until `yes`.
 - No DoH/DoT, no DNSSEC.
 
 ### 2.10 NTP
-- SNTP client (UDP 123). enabled, servers, synced/status/server/stratum/last-sync.
+- SNTP client (UDP 123, IPv4 or IPv6 servers). enabled, servers, synced/status/server/stratum/last-sync.
 - Sets system clock via settimeofday.
-- No NTP server, no broadcast, no authentication. Tested against BusyBox ntpd.
+- NTPv4 server (v0.26.0): `/system ntp server` on UDP 123 IPv4+IPv6, 48-byte mode 4 replies, stratum from the synced client (else 3 local clock, refid `LOCL`), echoed originate timestamp, request counter. No broadcast, no authentication. Tested against BusyBox ntpd (client) and raw UDP queries.
 
 ### 2.11 Users
 - add, set, remove, enable, disable, print. Groups: full, read, write.
@@ -155,7 +155,7 @@ Date: 2026-12-22. Version assessed: v0.25.0 (IPv6 phase 3: RDNSS/DNSSL in RA and
 
 | Capability | MikroTik | OPNsense | OpenWrt | RouterWR status |
 |---|---|---|---|---|
-| IPv6 | Full | Full | Full | Mostly (v0.25.0): real dual-stack addresses/routes, NDP read, IPv6 firewall + NAT66, ICMPv6 ping, `check-gateway=ping`, RA/SLAAC (`/ipv6 nd` + RDNSS/DNSSL), DHCPv6 client (IA_NA + IA_PD + DNS), DHCPv6 server (stateful + stateless + leases), DNS AAAA; missing NPTv6, IPv6 DNS upstream transport, editable NDP |
+| IPv6 | Full | Full | Full | Mostly (v0.26.0): real dual-stack addresses/routes, NDP read, IPv6 firewall + NAT66, ICMPv6 ping, `check-gateway=ping`, RA/SLAAC (`/ipv6 nd` + RDNSS/DNSSL), DHCPv6 client (IA_NA + IA_PD + DNS), DHCPv6 server (stateful + stateless + leases), DNS over IPv6 UDP/TCP (static PTR/SRV included) and IPv6 DNS/NTP upstreams; missing NPTv6, editable NDP |
 | HTTPS / TLS | Yes | Yes | Yes | **Missing** (HTTP only) |
 | SSH | Yes | Yes | Yes | **Missing** |
 | VPN (any) | Full (IPsec, WG, L2TP, PPTP, OVPN, SSTP) | Full (IPsec, OVPN, WG) | Full (WG, OVPN, IPsec) | **Missing entirely** |
@@ -170,7 +170,7 @@ Date: 2026-12-22. Version assessed: v0.25.0 (IPv6 phase 3: RDNSS/DNSSL in RA and
 | Capability | Status in RouterWR |
 |---|---|
 | SNMP (monitoring) | Partial (read-only v2c agent, MIB-II basics; v0.20.0) |
-| NTP server | Missing (client only) |
+| NTP server | Implemented (v0.26.0): NTPv4 UDP 123 IPv4+IPv6, stratum from synced client or local clock, no authentication/broadcast |
 | Scheduler / cron | Missing |
 | Packages / updates | Missing |
 | Scripting engine | Missing |
@@ -179,10 +179,10 @@ Date: 2026-12-22. Version assessed: v0.25.0 (IPv6 phase 3: RDNSS/DNSSL in RA and
 | Connection tracking helpers (FTP/SIP/PPTP) | Missing |
 | DHCP relay | Missing |
 | DHCP option sets / PXE / bootfile | Missing |
-| DNS: AAAA, MX, CNAME, TXT, NS records | Implemented for /ip dns static (v0.22.0); SRV/PTR and dynamic AAAA upstream answers in cache still partial |
+| DNS: AAAA, MX, CNAME, TXT, NS, PTR, SRV records | Implemented for /ip dns static (v0.26.0); dynamic AAAA upstream answers in cache still partial |
 | DNS over HTTPS / TLS / DNSSEC | Missing |
-| DNS allow-remote-requests enforcement | Stored but not enforced |
-| IPv6 DNS | Static AAAA records answered over UDP/TCP (v0.22.0); no IPv6 upstream transport yet |
+| DNS allow-remote-requests enforcement | Implemented (v0.26.0): loopback/connected subnets served, others REFUSED unless `yes` |
+| IPv6 DNS | UDP/TCP 53 on `::`, AAAA/PTR/SRV and IPv6 upstream transport (v0.26.0) |
 | Bridge: STP, VLAN filtering, hw offload | Missing |
 | Bridge: RSTP/MSTP | Missing |
 | Interface bonding / teaming | Missing |

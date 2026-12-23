@@ -53,6 +53,7 @@ Menu g_menus[M_COUNT] = {
     [M_SYSTEM_LOGGING_ACTION] = { M_SYSTEM_LOGGING_ACTION, "action", M_SYSTEM_LOGGING },
     [M_SYSTEM_NTP] = { M_SYSTEM_NTP, "ntp", M_SYSTEM },
     [M_SYSTEM_NTP_CLIENT] = { M_SYSTEM_NTP_CLIENT, "client", M_SYSTEM_NTP },
+    [M_SYSTEM_NTP_SERVER] = { M_SYSTEM_NTP_SERVER, "server", M_SYSTEM_NTP },
     [M_SYSTEM_BACKUP] = { M_SYSTEM_BACKUP, "backup", M_SYSTEM },
     [M_SYSTEM_SCHEDULER] = { M_SYSTEM_SCHEDULER, "scheduler", M_SYSTEM },
     [M_SYSTEM_LICENSE] = { M_SYSTEM_LICENSE, "license", M_SYSTEM },
@@ -1211,6 +1212,7 @@ static const char *term_menu_desc(int id)
     case M_SYSTEM_LOGGING_ACTION: return "Logging actions";
     case M_SYSTEM_NTP: return "NTP configuration";
     case M_SYSTEM_NTP_CLIENT: return "NTP client";
+    case M_SYSTEM_NTP_SERVER: return "NTP server";
     case M_SYSTEM_BACKUP: return "Configuration backup and restore";
     case M_SYSTEM_SCHEDULER: return "Scheduled tasks";
     case M_SYSTEM_LICENSE: return "Software license";
@@ -1368,6 +1370,15 @@ static void term_collect_values(Menu *m, const char *key, const char *val_pfx,
         vals[nvals++] = "full";
         vals[nvals++] = "write";
         vals[nvals++] = "read";
+    } else if (!strcmp(key, "type") && m->id == M_IP_DNS_STATIC) {
+        vals[nvals++] = "A";
+        vals[nvals++] = "AAAA";
+        vals[nvals++] = "CNAME";
+        vals[nvals++] = "NS";
+        vals[nvals++] = "MX";
+        vals[nvals++] = "TXT";
+        vals[nvals++] = "PTR";
+        vals[nvals++] = "SRV";
     }
     for (i = 0; i < nvals; i++) {
         if (strncmp(vals[i], val_pfx, strlen(val_pfx)) == 0) {
@@ -1533,9 +1544,9 @@ static void term_collect_params(Menu *m, const char *cmd, char **toks, int nt,
             params[np++] = "servers="; params[np++] = "allow-remote-requests=";
             break;
         case M_IP_DNS_STATIC:
-            params[np++] = "name="; params[np++] = "address=";
-            params[np++] = "ttl="; params[np++] = "comment=";
-            params[np++] = "disabled=";
+            params[np++] = "name="; params[np++] = "type=";
+            params[np++] = "address="; params[np++] = "ttl=";
+            params[np++] = "comment="; params[np++] = "disabled=";
             break;
         case M_IF_BRIDGE:
             params[np++] = "name="; params[np++] = "comment=";
@@ -1559,6 +1570,9 @@ static void term_collect_params(Menu *m, const char *cmd, char **toks, int nt,
             break;
         case M_SYSTEM_NTP_CLIENT:
             params[np++] = "enabled="; params[np++] = "servers=";
+            break;
+        case M_SYSTEM_NTP_SERVER:
+            params[np++] = "enabled=";
             break;
         case M_SYSTEM_LOGGING:
             params[np++] = "topics="; params[np++] = "action=";

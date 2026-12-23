@@ -2595,6 +2595,74 @@ python3 scripts/qemu-demo.py
 - `tests/arch_selftest.py` (binarios de test, 7 arqs): **48/0**.
 - `scripts/qemu-demo.py`: **297 PASS / 0 FAIL** (`out/qemu-demo-run.log`).
 
+## v0.26.0: DNS sobre IPv6, `allow-remote-requests` aplicado, PTR/SRV y servidor NTP (2026-12-23)
+
+**Qué se probó**
+
+- `src/config.h`/`.c`: `rw_ntp` añade `server_enabled` (config/export
+  `/system ntp server set enabled=yes`) y el estado runtime `server_active`
+  (bool atómico) y `server_requests`; `rw_dns_static.type` documenta PTR/SRV.
+- `src/services.c`: `dns_udp_thread`/`dns_tcp_thread` delegan en
+  `dns_udp_serve`/`dns_tcp_serve`/`dns_open_udp`/`dns_open_tcp` y los nuevos
+  `dns_udp6_thread`/`dns_tcp6_thread` escuchan en `::` (UDP y TCP) con
+  `IPV6_V6ONLY`; `dns_udp_query_port`/`ntp_query_server` usan
+  `sockaddr_storage` y eligen AF_INET/AF_INET6 según la dirección del upstream;
+  `dns_client_allowed` (loopback o subred conectada vía `getifaddrs`) y
+  `dns_refused` (RCODE 5, RA=1) aplican `allow-remote-requests`; `dns_process`
+  recibe `allowed` y responde REFUSED a orígenes no locales; `dns_static_answer`
+  responde PTR (12, nombre) y SRV (33, prioridad/peso/puerto + target) también
+  en ANY; `ntp_put_ts`, `ntp_serve_reply` (48 bytes, versión del cliente 1..4 o
+  4, modo 4, LI=0, stratum del cliente NTP sincronizado + 1 o 3 local, refid
+  del upstream o `LOCL`, originate ecoado de req[40..47], receive/transmit
+  actuales, precisión -20, root dispersion 0x00000100), `ntp_server_bind4/6`
+  (UDP 123 con `SO_REUSEADDR`) y `ntp_server_thread` (poll de ambos sockets
+  cada 500 ms, arranca/para al cambiar `server_enabled`, cuenta peticiones
+  servidas); `services_start` lanza los 4 hilos nuevos.
+- `src/commands.c`: `parse_dns_list` acepta IPv4/IPv6 (`inet_pton`) para
+  `/ip dns set servers=` y `/system ntp client set servers=`; `dns_record_type`
+  añade PTR/SRV; `dns_record_value_ok` valida PTR (host sin `*`) y SRV
+  (`<priority> <weight> <port> <target>`, rangos ≤ 65535, target host válido);
+  `print_ntp_server`, `set_ntp_server` (valida antes de asignar: un `enabled=maybe`
+  no cambia el estado), `enable`/`disable` y dispatch `M_SYSTEM_NTP_SERVER`.
+- `src/cli.c`/`src/cli_internal.h`: menú `M_SYSTEM_NTP_SERVER` (`server` hijo de
+  `ntp`), parámetros `type=` (DNS static) y `enabled=` (NTP server),
+  autocompletado de valores para `type=` (A/AAAA/CNAME/NS/MX/TXT/PTR/SRV).
+- `src/web.c` y `web/app.js`: `ntp` añade `serverEnabled`, `serverActive` y
+  `serverRequests`; System → NTP Server (Enabled, Status, Port, Stratum,
+  Requests Served, Time Source, acción `ntp-server-set`), selector PTR/SRV en
+  el formulario DNS static, placeholders de DNS/NTP con IPv6, búsqueda y
+  `DEFAULT_TABS`; `web_assets.c` regenerado con `scripts/mkweb.py`.
+- `tests/dns_selftest.py` (ampliada de 29 a **66 checks**): validación CLI de
+  PTR/SRV (11 rechazos mal formados), `print`/`print detail`/`export`/import de
+  todos los tipos, upstream IPv6 y NTP client IPv6, `/system ntp server
+  print`; sobre `--service` real en `unshare -n`: PTR/SRV/AAAA/TXT/etc. por UDP
+  IPv4, respuestas por UDP y TCP en `::1`, upstream falso IPv6 en
+  `2001:db8:aa::53` (consulta y caché), wildcard, `allow-remote-requests=no`
+  rechaza con RCODE 5 a un cliente en otro netns (`veth` + `ip netns`, src
+  `10.20.0.2`) mientras loopback responde, `=yes` lo atiende, NTPv4 por
+  `127.0.0.1:123` y `[::1]:123` (48 bytes, LI=0/VN=4/mode=4, stratum 3, eco de
+  originate, transmit actual, refid `LOCL`) y sin respuesta con `enabled=no`.
+- `tests/test_host.py`: +17 checks (PTR/SRV alta/print/rechazos, upstreams
+  mixtos IPv4/IPv6, IPv6 NTP client, NTP server set/print/bool inválido sin
+  efecto, export con NTP server y PTR/SRV) → **386 PASS**.
+- `scripts/qemu-demo.py`: +4 checks web (`web dns static PTR/SRV add`,
+  `web dns static PTR/SRV remove`, `web dns allow-remote-requests and IPv6
+  servers`, `web ntp server set` con `serverEnabled`/`serverActive`/export y
+  disable) → **301 PASS / 0 FAIL** (`out/qemu-demo-run.log`).
+
+**Resultado**
+
+- `sh scripts/build.sh`: 0 errores, 0 avisos nuevos (host + MIPS + initramfs).
+- `sh scripts/build-arch.sh` (test key): 7 binarios (x86_64, mips, arm64,
+  armhf, i686, riscv64, powerpc) sin avisos nuevos; `tests/arch_selftest.py`
+  **48/0**.
+- `tests/test_host.py` **386 PASS**; `tests/dns_selftest.py` **66/0** (también
+  con el binario estático); `tests/snmp_selftest.py` **15/0**;
+  `tests/ipv6_selftest.py` **68/0/1**; `tests/ipv6_phase2_selftest.py`
+  **131/0/1**; `tools/license.py selftest` ok; `node --check web/app.js` ok.
+- `scripts/qemu-demo.py`: **301 PASS / 0 FAIL**; sin QEMU, TAP ni netns
+  residuales.
+
 ## Próximas pruebas obligatorias
 
 1. Reiniciar QEMU con un disco persistente y verificar configuración y leases.

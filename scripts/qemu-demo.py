@@ -1068,6 +1068,58 @@ def run_web_tests(port, version, newer):
     check("web ntp set", r.get("ok") is True and r2.get("ok") is True and
           ntp.get("enabled") is True and ntp.get("servers") == ["192.0.2.1"], str(ntp))
 
+    # v0.26.0: static PTR/SRV records, allow-remote-requests, IPv6 DNS
+    # upstreams and /system ntp server through the web API.
+    r = exec_cmd("/ip dns static add name=1.88.168.192.in-addr.arpa type=PTR address=router.lan ttl=90")
+    r2 = exec_cmd('/ip dns static add name=_http._tcp.lan type=SRV address="10 20 8080 web.lan" ttl=90')
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    ptr = [d for d in state.get("dnsStatic", []) if d.get("name") == "1.88.168.192.in-addr.arpa"]
+    srv = [d for d in state.get("dnsStatic", []) if d.get("name") == "_http._tcp.lan"]
+    exp26 = opener.open(base + "/api/export", timeout=5).read().decode("utf-8", "replace")
+    check("web dns static PTR/SRV add",
+          r.get("ok") is True and r2.get("ok") is True and
+          len(ptr) == 1 and ptr[0].get("type") == "PTR" and ptr[0].get("address") == "router.lan" and
+          len(srv) == 1 and srv[0].get("type") == "SRV" and
+          srv[0].get("address") == "10 20 8080 web.lan" and
+          'type=PTR' in exp26 and 'type=SRV' in exp26,
+          "%s %s / %s / %s" % (r, r2, ptr, srv))
+    rem_results = []
+    for idx in sorted([x.get("i") for x in (ptr + srv) if isinstance(x.get("i"), int)],
+                      reverse=True):
+        rem_results.append(exec_cmd("/ip dns static remove %d" % idx))
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    check("web dns static PTR/SRV remove",
+          len(rem_results) == 2 and all(r.get("ok") is True for r in rem_results) and
+          all(d.get("name") not in ("1.88.168.192.in-addr.arpa", "_http._tcp.lan")
+              for d in state.get("dnsStatic", [])),
+          str(rem_results))
+
+    r = exec_cmd("/ip dns set allow-remote-requests=no servers=2001:db8::53,192.0.2.53")
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    dns = state.get("dns", {})
+    r2 = exec_cmd("/ip dns set allow-remote-requests=yes servers=")
+    check("web dns allow-remote-requests and IPv6 servers",
+          r.get("ok") is True and r2.get("ok") is True and
+          dns.get("allowRemote") is False and
+          dns.get("servers") == ["2001:db8::53", "192.0.2.53"], str(dns))
+
+    r = exec_cmd("/system ntp server set enabled=yes")
+    time.sleep(0.9)
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    ntp = state.get("ntp", {})
+    exp26 = opener.open(base + "/api/export", timeout=5).read().decode("utf-8", "replace")
+    r2 = exec_cmd("/system ntp server set enabled=no")
+    time.sleep(0.6)
+    state2 = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    ntp2 = state2.get("ntp", {})
+    check("web ntp server set",
+          r.get("ok") is True and r2.get("ok") is True and
+          ntp.get("serverEnabled") is True and ntp.get("serverActive") is True and
+          isinstance(ntp.get("serverRequests"), int) and
+          "/system ntp server set enabled=yes" in exp26 and
+          ntp2.get("serverEnabled") is False and ntp2.get("serverActive") is False,
+          "%s %s / %s / %s" % (r, r2, ntp, ntp2))
+
     r = exec_cmd("/user add name=webuser group=read password=webpass123")
     state = json.loads(opener.open(base + "/api/state", timeout=5).read())
     found = [u for u in state.get("users", []) if u.get("name") == "webuser"]

@@ -11,6 +11,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -440,26 +441,40 @@ static int dns_upstreams(char list[][64], int max)
 static int dns_udp_query_port(const char *server, int port, const unsigned char *query,
                               int qlen, unsigned char *resp, int respn)
 {
-    struct sockaddr_in dst;
+    struct sockaddr_storage dst;
+    socklen_t dlen;
     struct timeval tv;
-    int fd;
+    struct in_addr v4;
+    struct in6_addr v6;
+    int fd, family;
     ssize_t n;
 
-    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    memset(&dst, 0, sizeof(dst));
+    if (inet_pton(AF_INET, server, &v4) == 1) {
+        struct sockaddr_in *sa = (struct sockaddr_in *)&dst;
+        sa->sin_family = AF_INET;
+        sa->sin_port = htons((uint16_t)(port > 0 ? port : DNS_PORT));
+        sa->sin_addr = v4;
+        dlen = sizeof(*sa);
+        family = AF_INET;
+    } else if (inet_pton(AF_INET6, server, &v6) == 1) {
+        struct sockaddr_in6 *sa6 = (struct sockaddr_in6 *)&dst;
+        sa6->sin6_family = AF_INET6;
+        sa6->sin6_port = htons((uint16_t)(port > 0 ? port : DNS_PORT));
+        sa6->sin6_addr = v6;
+        dlen = sizeof(*sa6);
+        family = AF_INET6;
+    } else {
+        return -1;
+    }
+    fd = socket(family, SOCK_DGRAM, 0);
     if (fd < 0)
         return -1;
     tv.tv_sec = 2;
     tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    memset(&dst, 0, sizeof(dst));
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons((uint16_t)(port > 0 ? port : DNS_PORT));
-    if (inet_pton(AF_INET, server, &dst.sin_addr) != 1) {
-        close(fd);
-        return -1;
-    }
     if (sendto(fd, query, (size_t)qlen, 0,
-               (struct sockaddr *)&dst, sizeof(dst)) < 0) {
+               (struct sockaddr *)&dst, dlen) < 0) {
         close(fd);
         return -1;
     }
@@ -496,6 +511,87 @@ static int dns_servfail(const unsigned char *query, int qlen,
     if (qend >= 0 && qend + 4 <= outn)
         return qend + 4;
     return 12;
+}
+
+/* Builds a minimal error reply (REFUSED) for a well-formed query. */
+static int dns_refused(const unsigned char *query, int qlen,
+                       unsigned char *out, int outn)
+{
+    int qend;
+
+    if (qlen < 12 || outn < 12)
+        return -1;
+    memcpy(out, query, (size_t)(qlen < outn ? qlen : outn));
+    out[2] = (unsigned char)(0x80 | (query[2] & 0x01));
+    out[3] = 0x85; /* RA=1, rcode REFUSED */
+    out[6] = 0;
+    out[7] = 0;
+    out[8] = 0;
+    out[9] = 0;
+    out[10] = 0;
+    out[11] = 0;
+    qend = dns_skip_name(query, qlen, 12);
+    if (qend >= 0 && qend + 4 <= outn)
+        return qend + 4;
+    return 12;
+}
+
+/* Clients from loopback or from a directly connected subnet (or the router's
+ * own addresses) are always served; other source addresses are only accepted
+ * when allow-remote-requests is enabled. */
+static int dns_client_allowed(int family, const void *addr)
+{
+    struct ifaddrs *list = NULL, *ifa;
+    int allow, ok = 0;
+
+    config_lock();
+    allow = g_cfg.dns.allow_remote;
+    config_unlock();
+    if (allow)
+        return 1;
+    if (family == AF_INET) {
+        const struct in_addr *a = addr;
+        if ((ntohl(a->s_addr) >> 24) == 127)
+            return 1;
+    } else if (family == AF_INET6) {
+        if (IN6_IS_ADDR_LOOPBACK((const struct in6_addr *)addr))
+            return 1;
+    }
+    if (getifaddrs(&list) != 0)
+        return 0;
+    for (ifa = list; ifa != NULL && !ok; ifa = ifa->ifa_next) {
+        if (ifa->ifa_addr == NULL || ifa->ifa_netmask == NULL ||
+            ifa->ifa_addr->sa_family != family)
+            continue;
+        if (family == AF_INET) {
+            uint32_t ip = ntohl(((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
+            uint32_t mask = ntohl(((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr);
+            uint32_t src = ntohl(((const struct in_addr *)addr)->s_addr);
+            if (mask != 0 && (src & mask) == (ip & mask))
+                ok = 1;
+        } else {
+            const struct sockaddr_in6 *sin6 =
+                (const struct sockaddr_in6 *)ifa->ifa_addr;
+            struct in6_addr mask =
+                ((const struct sockaddr_in6 *)ifa->ifa_netmask)->sin6_addr;
+            const struct in6_addr *src = addr;
+            int b, any = 0, same = 1;
+
+            for (b = 0; b < 16; b++) {
+                if (mask.s6_addr[b])
+                    any = 1;
+                if ((src->s6_addr[b] & mask.s6_addr[b]) !=
+                    (sin6->sin6_addr.s6_addr[b] & mask.s6_addr[b])) {
+                    same = 0;
+                    break;
+                }
+            }
+            if (any && same)
+                ok = 1;
+        }
+    }
+    freeifaddrs(list);
+    return ok;
 }
 
 static void dns_trim_dot(char *s)
@@ -621,6 +717,34 @@ static int dns_static_answer(const unsigned char *query, int qlen,
             if (rdlen < 0)
                 continue;
             total = dns_put_rr(out, outn, total, rtype, ttl, rdata, rdlen);
+        } else if (!strcmp(rt, "PTR")) {
+            if (qtype != 12 && qtype != 255)
+                continue;
+            rdlen = dns_encode_name(d->address, rdata, (int)sizeof(rdata));
+            if (rdlen < 0)
+                continue;
+            total = dns_put_rr(out, outn, total, 12, ttl, rdata, rdlen);
+        } else if (!strcmp(rt, "SRV")) {
+            unsigned int pri, weight, port;
+            char target[128], extra;
+            if (qtype != 33 && qtype != 255)
+                continue;
+            if (sscanf(d->address, "%u %u %u %127s %c", &pri, &weight, &port,
+                       target, &extra) != 4)
+                continue;
+            if (pri > 65535 || weight > 65535 || port > 65535)
+                continue;
+            rdata[0] = (unsigned char)(pri >> 8);
+            rdata[1] = (unsigned char)(pri & 0xff);
+            rdata[2] = (unsigned char)(weight >> 8);
+            rdata[3] = (unsigned char)(weight & 0xff);
+            rdata[4] = (unsigned char)(port >> 8);
+            rdata[5] = (unsigned char)(port & 0xff);
+            rdlen = dns_encode_name(target, rdata + 6, (int)sizeof(rdata) - 6);
+            if (rdlen < 0)
+                continue;
+            rdlen += 6;
+            total = dns_put_rr(out, outn, total, 33, ttl, rdata, rdlen);
         } else if (!strcmp(rt, "MX")) {
             const char *sp;
             int pref;
@@ -673,7 +797,7 @@ static int dns_static_answer(const unsigned char *query, int qlen,
 }
 
 static int dns_process(const unsigned char *query, int qlen,
-                       unsigned char *out, int outn)
+                       unsigned char *out, int outn, int allowed)
 {
     char name[256];
     uint16_t qtype, qclass;
@@ -686,6 +810,8 @@ static int dns_process(const unsigned char *query, int qlen,
     if (dns_parse_question(query, qlen, name, sizeof(name), &qtype, &qclass,
                            &qend) != 0)
         return -1;
+    if (!allowed)
+        return dns_refused(query, qlen, out, outn);
     /* DNS server is a licensed feature (basic and above, or during trial). */
     if (!license_has_feature("dns-server"))
         return dns_servfail(query, qlen, out, outn);
@@ -947,47 +1073,96 @@ int services_dns_lookup(const char *name, const char *type_name,
     return printed;
 }
 
-static void *dns_udp_thread(void *arg)
+static void dns_udp_serve(int fd, int family)
 {
-    struct sockaddr_in addr;
-    int fd;
-
-    (void)arg;
-    fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) {
-        rw_log(2, "dns", "cannot create UDP socket: %s", strerror(errno));
-        return NULL;
-    }
-    {
-        int one = 1;
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    }
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(DNS_PORT);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        rw_log(2, "dns", "cannot bind UDP 53: %s", strerror(errno));
-        close(fd);
-        return NULL;
-    }
-    rw_log(0, "dns", "UDP server listening on port 53");
     for (;;) {
-        struct sockaddr_in from;
+        struct sockaddr_storage from;
         socklen_t flen = sizeof(from);
         unsigned char query[DNS_MAX_PACKET], resp[DNS_MAX_PACKET];
         ssize_t n;
-        int rn;
+        int rn, allowed;
 
+        flen = sizeof(from);
         n = recvfrom(fd, query, sizeof(query), 0,
                      (struct sockaddr *)&from, &flen);
         if (n <= 0)
             continue;
-        rn = dns_process(query, (int)n, resp, sizeof(resp));
+        if (family == AF_INET6)
+            allowed = dns_client_allowed(family,
+                        &((struct sockaddr_in6 *)&from)->sin6_addr);
+        else
+            allowed = dns_client_allowed(family,
+                        &((struct sockaddr_in *)&from)->sin_addr);
+        rn = dns_process(query, (int)n, resp, sizeof(resp), allowed);
         if (rn > 0)
             sendto(fd, resp, (size_t)rn, 0,
                    (struct sockaddr *)&from, flen);
     }
+}
+
+static int dns_open_udp(int family)
+{
+    int fd = socket(family, SOCK_DGRAM, 0);
+    int one = 1;
+
+    if (fd < 0)
+        return -1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (family == AF_INET6) {
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+        {
+            struct sockaddr_in6 addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sin6_family = AF_INET6;
+            addr.sin6_addr = in6addr_any;
+            addr.sin6_port = htons(DNS_PORT);
+            if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+                close(fd);
+                return -1;
+            }
+        }
+    } else {
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(DNS_PORT);
+        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+static void *dns_udp_thread(void *arg)
+{
+    int fd;
+
+    (void)arg;
+    fd = dns_open_udp(AF_INET);
+    if (fd < 0) {
+        rw_log(2, "dns", "cannot bind UDP 53: %s", strerror(errno));
+        return NULL;
+    }
+    rw_log(0, "dns", "UDP server listening on port 53");
+    dns_udp_serve(fd, AF_INET);
+    return NULL;
+}
+
+static void *dns_udp6_thread(void *arg)
+{
+    int fd;
+
+    (void)arg;
+    fd = dns_open_udp(AF_INET6);
+    if (fd < 0) {
+        rw_log(1, "dns", "IPv6 UDP server not available on port 53: %s",
+               strerror(errno));
+        return NULL;
+    }
+    rw_log(0, "dns", "UDP server listening on port 53 (IPv6)");
+    dns_udp_serve(fd, AF_INET6);
     return NULL;
 }
 
@@ -1017,38 +1192,25 @@ static int tcp_write_full(int fd, const void *buf, size_t n)
     return 0;
 }
 
-static void *dns_tcp_thread(void *arg)
+static void dns_tcp_serve(int fd, int family)
 {
-    struct sockaddr_in addr;
-    int fd;
-
-    (void)arg;
-    fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0)
-        return NULL;
-    {
-        int one = 1;
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    }
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(DNS_PORT);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
-        listen(fd, 4) != 0) {
-        rw_log(2, "dns", "cannot bind TCP 53: %s", strerror(errno));
-        close(fd);
-        return NULL;
-    }
-    rw_log(0, "dns", "TCP server listening on port 53");
     for (;;) {
-        int c = accept(fd, NULL, NULL);
+        struct sockaddr_storage from;
+        socklen_t flen = sizeof(from);
+        int c, qlen, rn, allowed;
         struct timeval tv;
         unsigned char hdr[2], query[DNS_MAX_PACKET], resp[DNS_MAX_PACKET];
-        int qlen, rn;
 
+        flen = sizeof(from);
+        c = accept(fd, (struct sockaddr *)&from, &flen);
         if (c < 0)
             continue;
+        if (family == AF_INET6)
+            allowed = dns_client_allowed(family,
+                        &((struct sockaddr_in6 *)&from)->sin6_addr);
+        else
+            allowed = dns_client_allowed(family,
+                        &((struct sockaddr_in *)&from)->sin_addr);
         tv.tv_sec = 3;
         tv.tv_usec = 0;
         setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -1063,7 +1225,7 @@ static void *dns_tcp_thread(void *arg)
             close(c);
             continue;
         }
-        rn = dns_process(query, qlen, resp, sizeof(resp));
+        rn = dns_process(query, qlen, resp, sizeof(resp), allowed);
         if (rn > 0) {
             hdr[0] = (unsigned char)(rn >> 8);
             hdr[1] = (unsigned char)(rn & 0xff);
@@ -1072,6 +1234,71 @@ static void *dns_tcp_thread(void *arg)
         }
         close(c);
     }
+}
+
+static int dns_open_tcp(int family)
+{
+    int fd = socket(family, SOCK_STREAM, 0);
+    int one = 1;
+
+    if (fd < 0)
+        return -1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (family == AF_INET6) {
+        struct sockaddr_in6 addr;
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+        memset(&addr, 0, sizeof(addr));
+        addr.sin6_family = AF_INET6;
+        addr.sin6_addr = in6addr_any;
+        addr.sin6_port = htons(DNS_PORT);
+        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+            listen(fd, 4) != 0) {
+            close(fd);
+            return -1;
+        }
+    } else {
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(DNS_PORT);
+        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+            listen(fd, 4) != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+static void *dns_tcp_thread(void *arg)
+{
+    int fd;
+
+    (void)arg;
+    fd = dns_open_tcp(AF_INET);
+    if (fd < 0) {
+        rw_log(2, "dns", "cannot bind TCP 53: %s", strerror(errno));
+        return NULL;
+    }
+    rw_log(0, "dns", "TCP server listening on port 53");
+    dns_tcp_serve(fd, AF_INET);
+    return NULL;
+}
+
+static void *dns_tcp6_thread(void *arg)
+{
+    int fd;
+
+    (void)arg;
+    fd = dns_open_tcp(AF_INET6);
+    if (fd < 0) {
+        rw_log(1, "dns", "IPv6 TCP server not available on port 53: %s",
+               strerror(errno));
+        return NULL;
+    }
+    rw_log(0, "dns", "TCP server listening on port 53 (IPv6)");
+    dns_tcp_serve(fd, AF_INET6);
     return NULL;
 }
 
@@ -2072,29 +2299,42 @@ static uint64_t ntp_unix_time(const unsigned char *p)
 
 static int ntp_query_server(const char *server, uint64_t *when, int *stratum)
 {
-    struct sockaddr_in dst;
+    struct sockaddr_storage dst;
+    socklen_t dlen;
     struct timeval tv;
+    struct in_addr v4;
+    struct in6_addr v6;
     unsigned char req[48], resp[48];
     ssize_t n;
-    int fd;
+    int fd, family;
 
     memset(req, 0, sizeof(req));
     req[0] = 0x1b; /* LI=0, VN=3, mode=3 (client) */
-    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    memset(&dst, 0, sizeof(dst));
+    if (inet_pton(AF_INET, server, &v4) == 1) {
+        struct sockaddr_in *sa = (struct sockaddr_in *)&dst;
+        sa->sin_family = AF_INET;
+        sa->sin_port = htons(123);
+        sa->sin_addr = v4;
+        dlen = sizeof(*sa);
+        family = AF_INET;
+    } else if (inet_pton(AF_INET6, server, &v6) == 1) {
+        struct sockaddr_in6 *sa6 = (struct sockaddr_in6 *)&dst;
+        sa6->sin6_family = AF_INET6;
+        sa6->sin6_port = htons(123);
+        sa6->sin6_addr = v6;
+        dlen = sizeof(*sa6);
+        family = AF_INET6;
+    } else {
+        return -1;
+    }
+    fd = socket(family, SOCK_DGRAM, 0);
     if (fd < 0)
         return -1;
     tv.tv_sec = 2;
     tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    memset(&dst, 0, sizeof(dst));
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(123);
-    if (inet_pton(AF_INET, server, &dst.sin_addr) != 1) {
-        close(fd);
-        return -1;
-    }
-    if (sendto(fd, req, sizeof(req), 0, (struct sockaddr *)&dst,
-               sizeof(dst)) < 0) {
+    if (sendto(fd, req, sizeof(req), 0, (struct sockaddr *)&dst, dlen) < 0) {
         close(fd);
         return -1;
     }
@@ -2191,6 +2431,224 @@ static void *ntp_thread(void *arg)
             wait = 1;
         } else {
             wait = 30;
+        }
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* NTP server (/system ntp server)                                     */
+/* ------------------------------------------------------------------ */
+
+#define NTP_SERVER_PORT 123
+
+static void ntp_put_ts(unsigned char *p, time_t sec, long nsec)
+{
+    uint64_t s = (uint64_t)sec + 2208988800ull;
+    uint32_t f = (uint32_t)(((uint64_t)nsec << 32) / 1000000000ull);
+
+    p[0] = (unsigned char)(s >> 24);
+    p[1] = (unsigned char)(s >> 16);
+    p[2] = (unsigned char)(s >> 8);
+    p[3] = (unsigned char)s;
+    p[4] = (unsigned char)(f >> 24);
+    p[5] = (unsigned char)(f >> 16);
+    p[6] = (unsigned char)(f >> 8);
+    p[7] = (unsigned char)f;
+}
+
+/* Builds a 48-byte NTP server reply for a client (mode 3) request. Returns
+ * the reply length, or 0 when the packet is not a client request. */
+static int ntp_serve_reply(const unsigned char *req, int reqlen,
+                           unsigned char *resp, int respn)
+{
+    int version, synced, cstratum, stratum;
+    time_t now, ref;
+    long nsec = 0;
+    unsigned char refid[4] = { 'L', 'O', 'C', 'L' };
+    char refname[64] = "";
+    struct timespec ts;
+    struct in_addr a4;
+    struct in6_addr a6;
+
+    if (reqlen < 48 || respn < 48)
+        return 0;
+    if ((req[0] & 0x07) != 3)
+        return 0;
+    version = (req[0] >> 3) & 0x07;
+    if (version < 1 || version > 4)
+        version = 4;
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+        now = ts.tv_sec;
+        nsec = ts.tv_nsec;
+    } else {
+        now = time(NULL);
+    }
+    config_lock();
+    synced = g_cfg.ntp.synced && g_cfg.ntp.stratum > 0;
+    cstratum = g_cfg.ntp.stratum;
+    ref = g_cfg.ntp.last_sync > 0 ? g_cfg.ntp.last_sync : now;
+    rw_strlcpy(refname, g_cfg.ntp.server_used, sizeof(refname));
+    config_unlock();
+    if (synced) {
+        stratum = cstratum >= 15 ? 15 : cstratum + 1;
+        if (inet_pton(AF_INET, refname, &a4) == 1) {
+            memcpy(refid, &a4, 4);
+        } else if (inet_pton(AF_INET6, refname, &a6) == 1) {
+            memcpy(refid, a6.s6_addr, 4);
+        } else if (refname[0] != '\0') {
+            memset(refid, 0, sizeof(refid));
+            memcpy(refid, refname, strlen(refname) < 4 ? strlen(refname) : 4);
+        }
+    } else {
+        stratum = 3;
+        ref = now;
+    }
+    memset(resp, 0, 48);
+    resp[0] = (unsigned char)((version << 3) | 4); /* LI=0, mode=4 (server) */
+    resp[1] = (unsigned char)stratum;
+    resp[2] = req[2];
+    resp[3] = 0xec; /* precision -20 */
+    /* root delay 0, root dispersion 0x00000100 (1/256 s) */
+    resp[11] = 0x01;
+    memcpy(resp + 12, refid, 4);
+    ntp_put_ts(resp + 16, ref, 0);
+    memcpy(resp + 24, req + 40, 8); /* originate = client transmit timestamp */
+    ntp_put_ts(resp + 32, now, nsec);
+    ntp_put_ts(resp + 40, now, nsec);
+    return 48;
+}
+
+static int ntp_server_bind4(void)
+{
+    struct sockaddr_in sa;
+    int fd, one = 1;
+
+    fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    sa.sin_port = htons(NTP_SERVER_PORT);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int ntp_server_bind6(void)
+{
+    struct sockaddr_in6 sa;
+    int fd, one = 1;
+
+    fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+    memset(&sa, 0, sizeof(sa));
+    sa.sin6_family = AF_INET6;
+    sa.sin6_addr = in6addr_any;
+    sa.sin6_port = htons(NTP_SERVER_PORT);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void *ntp_server_thread(void *arg)
+{
+    int fd = -1, fd6 = -1, was_active = 0, logged_err = 0;
+
+    (void)arg;
+    for (;;) {
+        int enabled;
+
+        config_lock();
+        enabled = g_cfg.ntp.server_enabled;
+        config_unlock();
+        if (!enabled) {
+            if (fd >= 0 || fd6 >= 0 || was_active) {
+                if (fd >= 0)
+                    close(fd);
+                if (fd6 >= 0)
+                    close(fd6);
+                fd = fd6 = -1;
+                if (was_active) {
+                    rw_log(0, "ntp", "server stopped");
+                    config_lock();
+                    g_cfg.ntp.server_active = 0;
+                    config_unlock();
+                }
+                was_active = 0;
+            }
+            logged_err = 0;
+            usleep(300000);
+            continue;
+        }
+        if (fd < 0) {
+            fd = ntp_server_bind4();
+            if (fd < 0) {
+                if (!logged_err)
+                    rw_log(2, "ntp", "cannot bind UDP 123: %s", strerror(errno));
+                logged_err = 1;
+                usleep(500000);
+                continue;
+            }
+        }
+        if (fd6 < 0)
+            fd6 = ntp_server_bind6();
+        if (!was_active) {
+            rw_log(0, "ntp", "server listening on UDP port 123");
+            was_active = 1;
+            logged_err = 0;
+            config_lock();
+            g_cfg.ntp.server_active = 1;
+            config_unlock();
+        }
+        {
+            struct pollfd pfds[2];
+            int nfds = 0, i;
+
+            pfds[nfds].fd = fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+            if (fd6 >= 0) {
+                pfds[nfds].fd = fd6;
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                nfds++;
+            }
+            if (poll(pfds, (nfds_t)nfds, 500) <= 0)
+                continue;
+            for (i = 0; i < nfds; i++) {
+                unsigned char req[512], resp[512];
+                struct sockaddr_storage from;
+                socklen_t flen = sizeof(from);
+                ssize_t n;
+                int rlen;
+
+                if (!(pfds[i].revents & POLLIN))
+                    continue;
+                n = recvfrom(pfds[i].fd, req, sizeof(req), 0,
+                             (struct sockaddr *)&from, &flen);
+                if (n <= 0)
+                    continue;
+                rlen = ntp_serve_reply(req, (int)n, resp, (int)sizeof(resp));
+                if (rlen <= 0)
+                    continue;
+                if (sendto(pfds[i].fd, resp, (size_t)rlen, 0,
+                           (struct sockaddr *)&from, flen) > 0) {
+                    config_lock();
+                    g_cfg.ntp.server_requests++;
+                    config_unlock();
+                }
+            }
         }
     }
     return NULL;
@@ -4087,7 +4545,13 @@ void services_start(void)
         pthread_detach(t);
     if (pthread_create(&t, NULL, dns_tcp_thread, NULL) == 0)
         pthread_detach(t);
+    if (pthread_create(&t, NULL, dns_udp6_thread, NULL) == 0)
+        pthread_detach(t);
+    if (pthread_create(&t, NULL, dns_tcp6_thread, NULL) == 0)
+        pthread_detach(t);
     if (pthread_create(&t, NULL, ntp_thread, NULL) == 0)
+        pthread_detach(t);
+    if (pthread_create(&t, NULL, ntp_server_thread, NULL) == 0)
         pthread_detach(t);
     if (pthread_create(&t, NULL, route_monitor_thread, NULL) == 0)
         pthread_detach(t);

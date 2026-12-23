@@ -1463,6 +1463,8 @@ void config_export(FILE *out)
         export_kv(out, "servers", servers);
         fprintf(out, "\n");
     }
+    if (g_cfg.ntp.server_enabled)
+        fprintf(out, "/system ntp server set enabled=yes\n");
     for (i = 0; i < g_cfg.nlog_actions; i++) {
         rw_log_action *a = &g_cfg.log_actions[i];
         fprintf(out, "/system logging action add");

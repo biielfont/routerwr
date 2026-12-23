@@ -167,15 +167,22 @@ configuración. Los hilos de servicios de red son:
 - `dhcp6_client_thread` y `dhcp6_server_thread`: cliente (UDP 546) y servidor
   (UDP 547) DHCPv6; el servidor mantiene los leases IPv6 en memoria y los
   expone a `/ipv6 dhcp-server lease print` y `/api/state`.
-- `dns_udp_thread` y `dns_tcp_thread`: escuchan en 53, responden primero
-  `/ip dns static` (A, AAAA, CNAME, NS, MX y TXT; ANY devuelve todo; wildcard
-  `*.` simple; NODATA para otros tipos; `dns_static_answer()` construye cada
-  RR con `dns_put_rr()` y `dns_encode_name()`), reenvían a los upstreams
-  configurados (estáticos o dinámicos del DHCP cliente), guardan respuestas en
-  una caché con TTL y responden SERVFAIL si no hay upstream.
-- `ntp_thread`: cliente SNTP en UDP 123. Consulta los servidores de
-  `/system ntp client`, guarda `synced/status/server/stratum/last-sync` y fija
-  el reloj del sistema con `settimeofday` cuando la respuesta es válida.
+- `dns_udp_thread`, `dns_tcp_thread`, `dns_udp6_thread` y `dns_tcp6_thread`:
+  escuchan en 53 IPv4 e IPv6 (`::` con `IPV6_V6ONLY`). `dns_client_allowed()`
+  aplica `allow-remote-requests` (loopback y subredes conectadas siempre;
+  resto REFUSED con `dns_refused()`). Responden primero `/ip dns static` (A,
+  AAAA, CNAME, NS, MX, TXT, PTR y SRV; ANY devuelve todo; wildcard `*.` simple;
+  NODATA para otros tipos; `dns_static_answer()` construye cada RR con
+  `dns_put_rr()` y `dns_encode_name()`), reenvían a los upstreams configurados
+  (estáticos IPv4/IPv6 o dinámicos del DHCP cliente), guardan respuestas en una
+  caché con TTL y responden SERVFAIL si no hay upstream.
+- `ntp_thread`: cliente SNTP en UDP 123 (servidores IPv4 o IPv6). Consulta los
+  servidores de `/system ntp client`, guarda `synced/status/server/stratum/last-sync`
+  y fija el reloj del sistema con `settimeofday` cuando la respuesta es válida.
+- `ntp_server_thread`: servidor NTPv4 en UDP 123 IPv4 e IPv6 cuando
+  `/system ntp server enabled=yes`. Responde a peticiones de cliente (modo 3)
+  con 48 bytes en modo 4, stratum del cliente sincronizado + 1 o 3 con reloj
+  local (`LOCL`), originate ecoado y contadores en `/api/state`.
 - `route_monitor_thread`: cada 500 ms llama a `config_route_health_tick()` para
   sondear los gateways con `check-gateway=ping` y reconciliar las rutas en el
   kernel. Es el que provoca el failover y el retorno automático de multi-WAN.

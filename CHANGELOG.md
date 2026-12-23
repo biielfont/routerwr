@@ -1,5 +1,21 @@
 # RouterWR Changelog
 
+## RouterWR 0.26.0 build (2026-12-23)
+
+RouterWR 0.26.0 build
+
+Architectures: mipsbe, x86_64, arm64, armhf, i686, riscv64, powerpc (all static).
+
+What's new in 0.26.0 (2026-12-23):
+
+*) dns-ipv6 - the built-in DNS server listens on IPv6 UDP and TCP port 53 (:: with IPV6_V6ONLY) alongside IPv4, answering static records and cached entries over both families; DNS upstreams (servers=) accept IPv6 addresses and are queried over AF_INET6; /system ntp client servers= accepts IPv6 addresses too;
+*) dns-allow-remote-requests - allow-remote-requests is enforced: loopback and clients from directly connected subnets (or the router's own addresses) are always served, while other sources receive REFUSED until allow-remote-requests=yes is configured;
+*) dns-static-ptr-srv - /ip dns static adds PTR (reverse name to host name) and SRV (address="<priority> <weight> <port> <target>") record types with validation, print, export/import, web form selector and answers over UDP/TCP IPv4/IPv6 and ANY;
+*) ntp-server - new /system ntp server (set/print/enable/disable/export, enabled) starts a real NTPv4 server on UDP 123 for IPv4 and IPv6: mode 3 client requests get 48-byte mode 4 replies with LI=0, stratum from the synced NTP client (or 3 on the local clock), refid from the upstream or LOCAL, echoed originate timestamp and current transmit timestamp; served requests are counted in /api/state;
+*) cli - autocompletion for type= in /ip dns static (A, AAAA, CNAME, NS, MX, TXT, PTR, SRV) and for enabled= in /system ntp server; print/export include the new NTP server settings;
+*) web - System -> NTP Server page (Enabled, Status, Port, Stratum, Requests Served, Time Source) with the ntp-server-set form; DNS form offers PTR/SRV; NTP Client/Server fields mention IPv6; /api/state ntp gains serverEnabled, serverActive and serverRequests;
+*) tests - tests/dns_selftest.py grows from 29 to 66 checks: IPv6 UDP/TCP queries on ::1, a fake IPv6 upstream on 2001:db8:aa::53 with caching, PTR/SRV answers, validation and export/import, allow-remote-requests=no refusing a client in a separate network namespace (veth + ip netns) while loopback is still served, allow-remote-requests=yes answering that client, NTPv4 replies over 127.0.0.1 and ::1 (length/header, stratum 3, echoed originate timestamp, current transmit timestamp, LOCAL refid) and no reply when disabled; tests/test_host.py 386 PASS; scripts/qemu-demo.py adds four web checks for PTR/SRV, allow-remote-requests + IPv6 DNS servers and the NTP server (301 PASS / 0 FAIL);
+
 ## RouterWR 0.25.0 build (2026-12-22)
 
 RouterWR 0.25.0 build

@@ -2371,6 +2371,20 @@ static void print_ntp_client(void)
     printf("last-sync: %s\n", last);
 }
 
+static void print_ntp_server(void)
+{
+    rw_ntp *n = &g_cfg.ntp;
+    int stratum = n->synced && n->stratum > 0 ?
+                  (n->stratum >= 15 ? 15 : n->stratum + 1) : 3;
+
+    printf("enabled: %s\n", n->server_enabled ? "yes" : "no");
+    printf("status: %s\n", n->server_enabled ?
+           (n->server_active ? "running" : "starting") : "stopped");
+    printf("port: 123\n");
+    printf("stratum: %d\n", n->server_enabled ? stratum : 0);
+    printf("requests: %lu\n", n->server_requests);
+}
+
 static void print_snmp(void)
 {
     rw_snmp *s = &g_cfg.snmp;
@@ -2500,6 +2514,9 @@ int cmd_print(Menu *m, Args *a)
         return 0;
     case M_SYSTEM_NTP_CLIENT:
         print_ntp_client();
+        return 0;
+    case M_SYSTEM_NTP_SERVER:
+        print_ntp_server();
         return 0;
     case M_SYSTEM_BACKUP:
         print_backups();
@@ -4749,9 +4766,14 @@ static int parse_dns_list(const char *s, char out[][64], int *n)
         }
         memcpy(out[count], start, len);
         out[count][len] = '\0';
-        if (!is_ipv4(out[count])) {
-            cli_fail("bad DNS server: %s", out[count]);
-            return -1;
+        {
+            struct in_addr v4;
+            struct in6_addr v6;
+            if (inet_pton(AF_INET, out[count], &v4) != 1 &&
+                inet_pton(AF_INET6, out[count], &v6) != 1) {
+                cli_fail("bad DNS server: %s", out[count]);
+                return -1;
+            }
         }
         count++;
     }
@@ -5081,7 +5103,8 @@ static int valid_dns_name(const char *s)
  * on success, -1 for an unsupported type. */
 static int dns_record_type(const char *s, char *out, size_t outn)
 {
-    static const char *types[] = { "A", "AAAA", "CNAME", "NS", "MX", "TXT" };
+    static const char *types[] = { "A", "AAAA", "CNAME", "NS", "MX", "TXT",
+                                   "PTR", "SRV" };
     size_t i;
 
     if (s == NULL || s[0] == '\0') {
@@ -5113,8 +5136,21 @@ static int dns_record_value_ok(const char *rtype, const char *value)
         return 0;
     if (!strcmp(rtype, "AAAA"))
         return inet_pton(AF_INET6, value, &v6) == 1;
-    if (!strcmp(rtype, "CNAME") || !strcmp(rtype, "NS"))
+    if (!strcmp(rtype, "CNAME") || !strcmp(rtype, "NS") ||
+        !strcmp(rtype, "PTR"))
         return value[0] != '*' && valid_dns_name(value);
+    if (!strcmp(rtype, "SRV")) {
+        char target[128];
+        unsigned int pri, weight, port;
+        char extra;
+
+        if (sscanf(value, "%u %u %u %127s %c", &pri, &weight, &port, target,
+                   &extra) != 4)
+            return 0;
+        if (pri > 65535 || weight > 65535 || port > 65535)
+            return 0;
+        return target[0] != '*' && valid_dns_name(target);
+    }
     if (!strcmp(rtype, "MX")) {
         const char *sp = strchr(value, ' ');
         char num[8];
@@ -5153,7 +5189,7 @@ static int add_dns_static(Args *a)
         return -1;
     }
     if (dns_record_type(type, rtype, sizeof(rtype)) != 0) {
-        cli_fail("unsupported DNS record type: %s (use A, AAAA, CNAME, NS, MX or TXT)",
+        cli_fail("unsupported DNS record type: %s (use A, AAAA, CNAME, NS, MX, TXT, PTR or SRV)",
                  type ? type : "");
         return -1;
     }
@@ -5162,10 +5198,13 @@ static int add_dns_static(Args *a)
             cli_fail("address is required and must be an IPv4 address");
         else if (!strcmp(rtype, "AAAA"))
             cli_fail("address is required and must be an IPv6 address");
-        else if (!strcmp(rtype, "CNAME") || !strcmp(rtype, "NS"))
+        else if (!strcmp(rtype, "CNAME") || !strcmp(rtype, "NS") ||
+                 !strcmp(rtype, "PTR"))
             cli_fail("address is required and must be a valid host name");
         else if (!strcmp(rtype, "MX"))
             cli_fail("address must be \"<preference> <host>\" (for example \"10 mail.example.com\")");
+        else if (!strcmp(rtype, "SRV"))
+            cli_fail("address must be \"<priority> <weight> <port> <target>\" (for example \"10 20 443 host.example.com\")");
         else
             cli_fail("address is required for TXT record (up to 127 characters)");
         return -1;
@@ -6127,7 +6166,7 @@ static int set_dns_static(Args *a)
 
                 if (newtype != NULL) {
                     if (dns_record_type(newtype, rt, sizeof(rt)) != 0) {
-                        cli_fail("unsupported DNS record type: %s (use A, AAAA, CNAME, NS, MX or TXT)",
+                        cli_fail("unsupported DNS record type: %s (use A, AAAA, CNAME, NS, MX, TXT, PTR or SRV)",
                                  newtype);
                         return -1;
                     }
@@ -6193,6 +6232,21 @@ static int set_ntp_client(Args *a)
         n->server_used[0] = '\0';
         rw_strlcpy(n->status, n->enabled ? "syncing" : "disabled",
                    sizeof(n->status));
+    }
+    maybe_save();
+    return 0;
+}
+
+static int set_ntp_server(Args *a)
+{
+    rw_ntp *n = &g_cfg.ntp;
+    int ok;
+
+    if (arg_get(a, "enabled") != NULL) {
+        int en = bool_value(a, "enabled", 0, &ok);
+        if (!ok)
+            return -1;
+        n->server_enabled = en;
     }
     maybe_save();
     return 0;
@@ -6290,6 +6344,8 @@ int cmd_set(Menu *m, Args *a)
         return set_dns_static(a);
     case M_SYSTEM_NTP_CLIENT:
         return set_ntp_client(a);
+    case M_SYSTEM_NTP_SERVER:
+        return set_ntp_server(a);
     case M_SYSTEM_LOGGING:
         return set_log_rule(a);
     case M_SYSTEM_LOGGING_ACTION:
@@ -6909,6 +6965,11 @@ int cmd_toggle(Menu *m, Args *a, int enable)
 
     if (m->id == M_IP_DNS) {
         g_cfg.dns.enabled = enable;
+        maybe_save();
+        return 0;
+    }
+    if (m->id == M_SYSTEM_NTP_SERVER) {
+        g_cfg.ntp.server_enabled = enable;
         maybe_save();
         return 0;
     }

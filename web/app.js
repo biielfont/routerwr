@@ -239,6 +239,7 @@ const MENU = [
     { label: "License", route: "system/license" },
     { label: "Logging", route: "system/logging" },
     { label: "NTP Client", route: "system/ntp" },
+    { label: "NTP Server", route: "system/ntp-server" },
     { label: "Password", route: "system/password" },
     { label: "Resources", route: "system/resources" },
     { label: "Scheduler", route: "system/scheduler" },
@@ -289,6 +290,7 @@ const ALIASES = {
   "IP:DHCP_Client": "dhcp-client/list", "IP:Firewall": "firewall/filter",
   "Bridge": "bridges/bridge", "System:Identity": "system/identity",
   "System:Password": "system/password", "System:NTP_Client": "system/ntp",
+  "System:NTP_Server": "system/ntp-server",
   "System:Resources": "system/resources", "System:Users": "users", "Log": "logs",
   "System:License": "system/license", "System:Update": "system/update",
   "System:Package_Update": "system/update", "System:Logging": "system/logging",
@@ -1045,7 +1047,7 @@ function renderDns(tab) {
   }
   const sections =
     accBody(
-      fItem("Servers", '<input type="text" name="servers" value="' + esc((d.servers || []).join(",")) + '" placeholder="10.0.2.3">') +
+      fItem("Servers", '<input type="text" name="servers" value="' + esc((d.servers || []).join(",")) + '" placeholder="10.0.2.3 or 2001:db8::53">') +
       roItem("Dynamic Servers", (d.dynamicServers || []).join(", ") || "") +
       fItem("Allow Remote Requests", '<div class="check"><input class="switch" type="checkbox" id="dns-allow" name="allow"' + (d.allowRemote ? " checked" : "") + '><label for="dns-allow">Allow Remote Requests</label></div>') +
       fItem("Cache Size", '<input type="number" name="cache" min="8" max="128" value="' + esc(d.cacheSize || 128) + '">') +
@@ -1432,7 +1434,7 @@ function renderSystem(tab) {
     const ntp = S.ntp || {};
     const sections = accBody(
       fItem("Enabled", '<div class="check"><input class="switch" type="checkbox" id="ntp-enabled" name="enabled"' + (ntp.enabled ? " checked" : "") + '><label for="ntp-enabled">Enabled</label></div>') +
-      fItem("NTP Servers", '<input type="text" name="servers" value="' + esc((ntp.servers || []).join(",")) + '" placeholder="10.0.2.2">') + sep() +
+      fItem("NTP Servers", '<input type="text" name="servers" value="' + esc((ntp.servers || []).join(",")) + '" placeholder="10.0.2.2 or 2001:db8::123">') + sep() +
       roItem("Status", ntp.status || "disabled") + sep() +
       roItem("Synced", ntp.synced ? "yes" : "no") + sep() +
       roItem("Synced Server", ntp.server || "") + sep() +
@@ -1440,6 +1442,21 @@ function renderSystem(tab) {
       roItem("Last Sync", ntp.lastSync || ""));
     return formPage({
       title: "NTP Client", icon: "System", action: "ntp-set", sectionsHtml: sections, ok: "Apply"
+    });
+  }
+  if (activeTab === "ntp-server") {
+    const ntp = S.ntp || {};
+    const stratum = ntp.stratum > 0 ? (ntp.stratum >= 15 ? 15 : ntp.stratum + 1) : 3;
+    const status = ntp.serverEnabled ? (ntp.serverActive ? "running" : "starting") : "stopped";
+    const sections = accBody(
+      fItem("Enabled", '<div class="check"><input class="switch" type="checkbox" id="ntps-enabled" name="enabled"' + (ntp.serverEnabled ? " checked" : "") + '><label for="ntps-enabled">Enabled</label></div>') + sep() +
+      roItem("Status", status) + sep() +
+      roItem("Port", "123 (UDP)") + sep() +
+      roItem("Stratum", ntp.serverEnabled ? stratum : 0) + sep() +
+      roItem("Requests Served", ntp.serverRequests || 0) + sep() +
+      roItem("Time Source", ntp.synced ? ("NTP client synced (" + (ntp.server || "") + ")") : "local clock"));
+    return formPage({
+      title: "NTP Server", icon: "System", action: "ntp-server-set", sectionsHtml: sections, ok: "Apply"
     });
   }
   if (activeTab === "resources") {
@@ -1731,7 +1748,7 @@ const SEARCH_INDEX = [
   { title: "Routes", route: "routes/list", menu: "IP", desc: "IPv4 static, connected and blackhole routes with distance, check-gateway, interface and comment", keywords: "ip route gateway dst distance check-gateway ping failover multi-wan blackhole interface" },
   { title: "Pool", route: "pools", menu: "IP", desc: "IP address pools used by DHCP servers", keywords: "pool pools dhcp range ranges address" },
   { title: "ARP", route: "arp", menu: "IP", desc: "Kernel ARP table: IP, MAC, interface and complete flag", keywords: "arp neighbour neighbor mac" },
-  { title: "DNS", route: "dns/settings", menu: "IP", desc: "DNS server settings, static records, upstream servers and cache", keywords: "dns cache resolver server static" },
+  { title: "DNS", route: "dns/settings", menu: "IP", desc: "DNS server settings (IPv4/IPv6), allow-remote-requests, static records (A, AAAA, CNAME, NS, MX, TXT, PTR, SRV), upstream servers and cache", keywords: "dns cache resolver server static ipv6 ptr srv allow-remote-requests" },
   { title: "DHCP Server", route: "dhcp-server/server", menu: "IP", desc: "DHCP servers, networks, leases and static leases", keywords: "dhcp server network lease pool gateway dns domain" },
   { title: "DHCP Client", route: "dhcp-client/list", menu: "IP", desc: "DHCP clients and received address, gateway and DNS", keywords: "dhcp client" },
   { title: "Firewall", route: "firewall/filter", menu: "IP", desc: "Filter rules: chain, action, protocol, addresses, address lists, ports and interfaces", keywords: "firewall filter rules nat masquerade dst-nat address-list" },
@@ -1752,7 +1769,8 @@ const SEARCH_INDEX = [
   { title: "Wake-on-LAN", route: "wol", menu: "Tools", desc: "Send a Wake-on-LAN magic packet to a MAC address on the LAN", keywords: "wol wake on lan magic packet mac boot tool tools" },
   { title: "Password", route: "system/password", menu: "System", desc: "Change the login password for the current user", keywords: "password change account user security" },
   { title: "Log", route: "logs", menu: "Log", desc: "RouterWR system log", keywords: "log logs events" },
-  { title: "NTP Client", route: "system/ntp", menu: "System", desc: "NTP client: enabled, servers, sync status and last sync", keywords: "ntp client time clock sync server" },
+  { title: "NTP Client", route: "system/ntp", menu: "System", desc: "NTP client: enabled, IPv4/IPv6 servers, sync status and last sync", keywords: "ntp client time clock sync server ipv6" },
+  { title: "NTP Server", route: "system/ntp-server", menu: "System", desc: "NTP server on UDP 123: enabled, status, stratum and served requests", keywords: "ntp server time clock sync stratum 123" },
   { title: "Resources", route: "system/resources", menu: "System", desc: "CPU, memory, disk, uptime and version", keywords: "system resource resources cpu memory disk clock" },
   { title: "Export", route: "system/export", menu: "System", desc: "Export the running configuration", keywords: "system export configuration backup" },
   { title: "Logging", route: "system/logging", menu: "System", desc: "Logging rules and actions: topics, action target (memory, disk, remote syslog), prefix", keywords: "system logging log rules actions syslog remote disk memory topics prefix" },
@@ -1902,8 +1920,9 @@ function addFormDef(key) {
       fItem("Type", '<select name="type">' +
         '<option value="A">A</option><option value="AAAA">AAAA</option>' +
         '<option value="CNAME">CNAME</option><option value="NS">NS</option>' +
-        '<option value="MX">MX</option><option value="TXT">TXT</option></select>') +
-      fItem("Address", '<input type="text" name="address" placeholder="192.168.88.1 / 2001:db8::1 / host / &quot;10 mail.lan&quot; / text" required>') +
+        '<option value="MX">MX</option><option value="TXT">TXT</option>' +
+        '<option value="PTR">PTR</option><option value="SRV">SRV</option></select>') +
+      fItem("Address", '<input type="text" name="address" placeholder="192.168.88.1 / 2001:db8::1 / host / &quot;10 mail.lan&quot; / &quot;10 20 443 host.lan&quot; / text" required>') +
       fItem("TTL", '<input type="number" name="ttl" min="1" max="604800" value="3600">') },
     "dhcp-server": { title: "New DHCP Server", icon: "IP", action: "dhcp-server-add", fields:
       fItem("Interface", '<select name="iface">' + ifaceOptions("") + "</select>") +
@@ -2386,6 +2405,9 @@ async function handleForm(form) {
     cmd = "/system ntp client set enabled=" +
       (form.querySelector("[name=enabled]").checked ? "yes" : "no") +
       " servers=" + q(d.servers || "");
+  } else if (action === "ntp-server-set") {
+    cmd = "/system ntp server set enabled=" +
+      (form.querySelector("[name=enabled]").checked ? "yes" : "no");
   } else if (action === "identity-set" || action === "quickset-set") {
     cmd = "/system identity set name=" + q(d.name);
   } else if (action === "license-import") {

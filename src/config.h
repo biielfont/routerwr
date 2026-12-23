@@ -290,7 +290,7 @@ typedef struct {
 typedef struct {
     char name[128];
     char address[128];
-    char type[8]; /* A, AAAA, CNAME, MX, NS, TXT */
+    char type[8]; /* A, AAAA, CNAME, MX, NS, TXT, PTR, SRV */
     int ttl;
     int disabled;
     char comment[128];
@@ -300,9 +300,12 @@ typedef struct {
     int enabled;
     char servers[RW_MAX_DNS_SERVERS][64];
     int nservers;
+    int server_enabled; /* /system ntp server */
     /* Runtime state. Not written by /export. */
     int synced;
     int stratum;
+    int server_active;
+    unsigned long server_requests;
     time_t last_sync;
     char status[16];
     char server_used[64];

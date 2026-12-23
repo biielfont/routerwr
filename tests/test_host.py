@@ -349,6 +349,52 @@ def main():
               "nameserver 192.0.2.53" in txt and "1.1.1.1" not in txt, txt)
         ok(root, "/ip dns set servers=")
 
+        # v0.26.0: DNS IPv6 upstreams, PTR/SRV records and /system ntp server
+        out = ok(root, "/ip dns static add name=1.88.168.192.in-addr.arpa type=PTR address=router.lan ttl=60")
+        out = ok(root, '/ip dns static add name=_http._tcp.lan type=SRV address="10 20 8080 web.lan" ttl=60')
+        out = ok(root, "/ip dns static print detail")
+        check("dns static PTR and SRV records",
+              'type="PTR"' in out and 'name="_http._tcp.lan" type="SRV"' in out and
+              'address="10 20 8080 web.lan"' in out, out)
+        out = fail(root, '/ip dns static add name=bad.lan type=SRV address="1 2"')
+        check("dns static rejects malformed SRV", "priority" in out, out)
+        out = fail(root, '/ip dns static add name=bad.lan type=PTR address="not a host"')
+        check("dns static rejects malformed PTR", "host name" in out, out)
+        out = fail(root, "/ip dns static add name=bad.lan type=FOO address=x")
+        check("dns static rejects unknown type", "unsupported" in out, out)
+        ok(root, "/ip dns set servers=2001:db8::53,192.0.2.53")
+        out = ok(root, "/ip dns print")
+        check("dns accepts mixed IPv4/IPv6 upstreams",
+              "servers: 2001:db8::53,192.0.2.53" in out, out)
+        out = fail(root, "/ip dns set servers=not-an-ip")
+        check("dns rejects bad IPv6 upstream", "bad DNS server" in out, out)
+        out = ok(root, "/system ntp client set enabled=no servers=2001:db8::123")
+        out = ok(root, "/system ntp client print")
+        check("ntp client accepts IPv6 server",
+              "servers: 2001:db8::123" in out, out)
+        out = fail(root, "/system ntp client set servers=bogus")
+        check("ntp client rejects bad server", "bad DNS server" in out, out)
+        ok(root, "/system ntp client set servers=")
+        ok(root, "/system ntp server set enabled=yes")
+        out = ok(root, "/system ntp server print")
+        check("ntp server set/print",
+              "enabled: yes" in out and "port: 123" in out and "stratum: 3" in out, out)
+        out = fail(root, "/system ntp server set enabled=maybe")
+        check("ntp server rejects bad bool", "bad value" in out, out)
+        out = ok(root, "/system ntp server print")
+        check("ntp server failed set leaves state untouched", "enabled: yes" in out, out)
+        out = ok(root, "/export")
+        check("export includes ntp server and PTR/SRV records",
+              "/system ntp server set enabled=yes" in out and
+              "type=PTR" in out and "type=SRV" in out, out)
+        ok(root, "/system ntp server set enabled=no")
+        ok(root, "/ip dns set servers=")
+        out = ok(root, "/ip dns static print")
+        ids = [ln.split()[0] for ln in out.splitlines()
+               if "in-addr.arpa" in ln or "_http._tcp.lan" in ln]
+        for idx in sorted(ids, key=int, reverse=True):
+            ok(root, "/ip dns static remove %s" % idx)
+
         # restart with same hardware -> loaded from file
         out = ok(root, "/system license print")
         check("license persists across restart", "status: valid" in out, out)

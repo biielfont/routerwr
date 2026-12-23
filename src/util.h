@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define RW_VERSION "0.25.0"
+#define RW_VERSION "0.26.0"
 #define RW_NAME "RouterWR"
 #define RW_BUILD_DATE "2026-12-21"
 
