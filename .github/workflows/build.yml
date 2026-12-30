@@ -108,12 +108,7 @@ jobs:
         run: |
           # dist/ holds .rw packages: verify the payload inside each package.
           for p in dist/routerwr-*.rw; do
-            python3 - "$p" > "$RUNNER_TEMP/rw-payload.bin" <<'PY'
-import sys
-data = open(sys.argv[1], "rb").read()
-idx = data.index(b"\n\n") + 2
-sys.stdout.buffer.write(data[idx:])
-PY
+            python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); sys.stdout.buffer.write(d[d.index(b"\n\n")+2:])' "$p" > "$RUNNER_TEMP/rw-payload.bin"
             if grep -a -q "RW_TEST_KEY_ENABLED" "$RUNNER_TEMP/rw-payload.bin"; then
               echo "::error::test signing key marker found in $p"
               exit 1
