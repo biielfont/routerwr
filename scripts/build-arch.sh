@@ -1,8 +1,9 @@
 #!/bin/sh
 # Build RouterWR for every cross toolchain available on this machine.
 #
-# Outputs out/routerwr-<arch> static binaries, matching the asset names that
-# src/update.c picks for each architecture:
+# Outputs out/routerwr-<arch> static binaries plus the signed-manifest update
+# packages out/routerwr-<arch>.rw (built with scripts/mkpackage.py) whose names
+# match the assets that src/update.c picks for each architecture:
 #
 #   routerwr-x86_64   host build (CC, usually cc)
 #   routerwr-mips     CROSS (default /opt/toolchain/bin/mips-buildroot-linux-gnu-gcc)
@@ -49,6 +50,7 @@ routerwr-powerpc:powerpc-linux-gnu-gcc"
 WANT="$*"
 built=""
 skipped=""
+RW_VERSION=$(sed -n 's/^#define RW_VERSION "\(.*\)"/\1/p' "$HERE/src/util.h")
 
 for spec in $TARGETS; do
     name=${spec%%:*}
@@ -89,6 +91,10 @@ for spec in $TARGETS; do
             exit 1
         fi
     fi
+    arch=${name#routerwr-}
+    python3 "$HERE/scripts/mkpackage.py" --version "$RW_VERSION" \
+        --arch "$arch" --binary "$HERE/out/$name" \
+        --out "$HERE/out/$name.rw" >/dev/null
     built="$built $name"
 done
 
@@ -100,6 +106,8 @@ echo "built:${built:- (none)}"
 [ -n "$skipped" ] && echo "skipped:$skipped"
 for name in $built; do
     ls -l "$HERE/out/$name" | awk '{printf "  %-22s %s bytes\n", $9, $5}'
+    [ -f "$HERE/out/$name.rw" ] && \
+        ls -l "$HERE/out/$name.rw" | awk '{printf "  %-22s %s bytes\n", $9, $5}'
 done
 
 [ "${RW_NO_INITRAMFS:-0}" = "1" ] && exit 0

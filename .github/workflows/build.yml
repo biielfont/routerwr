@@ -29,7 +29,8 @@ jobs:
             gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
             gcc-i686-linux-gnu libc6-dev-i386-cross \
             gcc-riscv64-linux-gnu libc6-dev-riscv64-cross \
-            gcc-powerpc-linux-gnu libc6-dev-powerpc-cross
+            gcc-powerpc-linux-gnu libc6-dev-powerpc-cross \
+            busybox-static xorriso grub-pc-bin grub-efi-amd64-bin mtools
 
       - name: Toolchain info
         run: |
@@ -73,10 +74,12 @@ jobs:
         run: |
           rm -f out/routerwr-host out/routerwr-mips out/routerwr-x86_64
           sh scripts/build-arch.sh
-          rm -f out/routerwr-host
+          sh scripts/mkimage-x86.sh
           mkdir -p dist
-          cp out/routerwr-* dist/
-          rm -f dist/routerwr-host
+          for arch in x86_64 mips arm64 armhf i686 riscv64 powerpc; do
+            cp "out/routerwr-$arch" "out/routerwr-$arch.rw" dist/
+          done
+          cp out/routerwr-x86_64.iso dist/
           (cd dist && sha256sum routerwr-* > SHA256SUMS)
           cat dist/SHA256SUMS
 
@@ -93,9 +96,17 @@ jobs:
           sh scripts/build-arch.sh
           python3 tests/arch_selftest.py
 
+      - name: Live ISO smoke test (QEMU x86_64, BIOS + UEFI)
+        run: |
+          sudo apt-get install -y qemu-system-x86 ovmf
+          ROUTERWR_IMAGE=dist/routerwr-x86_64.iso python3 tests/image_selftest.py
+
       - name: Check release binaries contain no test keys
         run: |
           for b in dist/routerwr-*; do
+            case "$b" in
+              *.rw|*.iso) continue ;;
+            esac
             if grep -a -q "RW_TEST_KEY_ENABLED" "$b"; then
               echo "::error::test signing key marker found in $b"
               exit 1

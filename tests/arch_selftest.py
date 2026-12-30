@@ -28,13 +28,13 @@ OUT = os.path.join(ROOT, "out")
 
 # arch suffix -> (emulator, uname machine, expected asset name)
 ARCHES = [
-    ("arm64", "qemu-aarch64", "aarch64", "routerwr-arm64"),
-    ("armhf", "qemu-arm", "armv7l", "routerwr-armhf"),
-    ("i686", "qemu-i386", "i686", "routerwr-i686"),
-    ("riscv64", "qemu-riscv64", "riscv64", "routerwr-riscv64"),
-    ("powerpc", "qemu-ppc", "ppc", "routerwr-powerpc"),
+    ("arm64", "qemu-aarch64", "aarch64", "routerwr-arm64.rw"),
+    ("armhf", "qemu-arm", "armv7l", "routerwr-armhf.rw"),
+    ("i686", "qemu-i386", "i686", "routerwr-i686.rw"),
+    ("riscv64", "qemu-riscv64", "riscv64", "routerwr-riscv64.rw"),
+    ("powerpc", "qemu-ppc", "ppc", "routerwr-powerpc.rw"),
 ]
-HOST = ("x86_64", None, "x86_64", "routerwr-x86_64")
+HOST = ("x86_64", None, "x86_64", "routerwr-x86_64.rw")
 
 PASSES = 0
 

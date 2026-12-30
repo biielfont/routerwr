@@ -1,5 +1,20 @@
 # RouterWR Changelog
 
+## RouterWR 0.28.0 build (2026-12-30)
+
+RouterWR 0.28.0 build
+
+Architectures: mipsbe, x86_64, arm64, armhf, i686, riscv64, powerpc (all static).
+
+What's new in 0.28.0 (2026-12-30):
+
+*) rw-packages - releases now publish a .rw update package for every architecture next to the raw binary; a .rw container is an ASCII header (magic RWRW1, asset, version, arch, size, payload sha256), a blank line and the raw architecture binary as payload, built deterministically by the new scripts/mkpackage.py and covered as a whole by the signed SHA256SUMS;
+*) updater - /system package update selects routerwr-<arch>.rw, verifies the signed manifest and the package SHA-256, rejects malformed headers, wrong payload size/hash or asset/version identity mismatches, and stages upgrade/routerwr-<version>.rw; on boot update_boot_apply re-verifies manifest+package hash+identity, extracts the payload, installs the executable and leaves the staged package for audit; raw binaries remain published for manual installs and v0.27 clients;
+*) live-iso - new scripts/mkimage-x86.sh builds out/routerwr-x86_64.iso, a bootable live image for PCs and VMs with the Alpine Linux v3.25 virt kernel (7.3.9-0-virt) and its network modules, BusyBox static userland and RouterWR x86_64 as PID 1; preloaded config sets identity RouterWR and adds a DHCP client on ether1; GRUB BIOS+UEFI menu offers VGA/teclado and serial 115200 consoles; the image runs in RAM and configuration changes are lost on reboot (disk persistence is the next roadmap item);
+*) ci-release - the workflow installs busybox-static/xorriso/grub/mtools, builds the ISO and publishes 7 raw binaries, 7 .rw packages, routerwr-x86_64.iso, SHA256SUMS and SHA256SUMS.sig in the GitHub release; adds a QEMU x86_64 live ISO smoke test (BIOS and UEFI with OVMF);
+*) tests - tests/test_host.py adds .rw package builder checks plus malformed/wrong-identity/non-package rejection and boot extraction checks (435 PASS); tests/image_selftest.py boots the ISO in QEMU BIOS and UEFI and verifies web login, /api/state, DHCP lease on ether1 and CLI via /api/exec; scripts/qemu-demo.py adds malformed .rw package rejection checks; tests/arch_selftest.py expects .rw assets;
+*) docs - README, COMPATIBILITY, ARCHITECTURE, GAP_ASSESSMENT, TESTING and AGENTS document the .rw format, ISO artifacts and tests;
+
 ## RouterWR 0.27.0 build (2026-12-30)
 
 RouterWR 0.27.0 build

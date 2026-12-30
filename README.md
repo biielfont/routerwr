@@ -7,7 +7,7 @@ RouterWR es un sistema de router **propio**, con una consola y un modelo de
 configuración inspirados en RouterOS. No contiene código de MikroTik y no
 necesita licencia de MikroTik.
 
-> **Estado real:** es una **base funcional v0.27**, no un clon completo de
+> **Estado real:** es una **base funcional v0.28**, no un clon completo de
 > RouterOS. La consola, la configuración, las interfaces, las direcciones IPv4
 > e **IPv6 dual-stack real** (fase 1: direcciones y rutas IPv6 en el kernel por
 > netlink, vecinos NDP y firewall IPv6; fase 2: `ping` IPv6,
@@ -23,28 +23,33 @@ necesita licencia de MikroTik.
 > caché y registros estáticos, el cliente y el servidor NTP (IPv4/IPv6), el logging configurable con
 > syslog UDP, el scheduler, el backup/restore real, Netwatch, el agente SNMP
 > v2c, las **licencias firmadas con RSA-2048 ligadas al hardware**, las
-> **actualizaciones desde los releases de GitHub con verificación SHA-256** y
-> una **interfaz web de gestión en TCP 80 que es una copia visual exacta de
+> **actualizaciones .rw desde los releases de GitHub con verificación SHA-256**
+> y una **interfaz web de gestión en TCP 80 que es una copia visual exacta de
 > WebFig 7.17** ya funcionan. El **mismo código se compila para siete
 > arquitecturas** (x86_64, MIPS BE, ARM64, ARMhf, i686, RISC-V y PowerPC) y
 > puede correr como `init` (PID 1) o como **servicio (`--service`) en cualquier
-> Linux**. Winbox, HTTPS, VPN y una API REST completa son los
-> siguientes bloques. La tabla exacta está en
+> Linux**; además se publica una **ISO live x86_64** arrancable en BIOS y UEFI
+> para virtualizar o instalar en PCs/routers x64. Winbox, HTTPS, VPN y una API
+> REST completa son los siguientes bloques. La tabla exacta está en
 > [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 Probado en **QEMU Malta, MIPS big-endian** con el kernel Linux 5.6.3 que ya usa
-el proyecto del ED500, y los binarios de las otras seis arquitecturas en
-emulación de usuario (`qemu-user`). El ED500 físico no se toca en esta fase.
+el proyecto del ED500, los binarios de las otras seis arquitecturas en
+emulación de usuario (`qemu-user`) y la ISO live x86_64 en QEMU (BIOS y UEFI
+con OVMF). El ED500 físico no se toca en esta fase.
 
 ## Multiplataforma y multiarquitectura
 
 ```bash
-sh scripts/build-arch.sh              # x86_64, mips, arm64, armhf, i686, riscv64, powerpc
+sh scripts/build-arch.sh              # 7 binarios + 7 paquetes .rw
 python3 tests/arch_selftest.py        # 48 comprobaciones con qemu-user (binarios de test)
 routerwr --service                    # router completo como servicio (root)
 routerwr --service --web-port 8080 --web-bind 127.0.0.1
 sudo sh scripts/install.sh            # /usr/sbin/routerwr + unidad systemd/OpenRC
 sudo sh scripts/install.sh --from dist --uninstall
+
+sh scripts/mkimage-x86.sh             # out/routerwr-x86_64.iso (BIOS + UEFI)
+python3 tests/image_selftest.py       # arranca la ISO en QEMU y verifica web/DHCP
 ```
 
 - `--service` arranca firewall, interfaces, rutas, licencia, DHCP, DNS, NTP,
@@ -52,11 +57,23 @@ sudo sh scripts/install.sh --from dist --uninstall
   VM). Requiere root para tocar la red.
 - `--web-port` / `--web-bind` cambian el puerto (80 por defecto) y la dirección
   de escucha de la web.
-- El auto-actualizador elige el asset de la arquitectura en ejecución
-  (`routerwr-arm64`, `routerwr-armhf`, `routerwr-i686`, `routerwr-riscv64`,
-  `routerwr-powerpc`, `routerwr-mips`, `routerwr-x86_64`).
+- El auto-actualizador elige el paquete `.rw` de la arquitectura en ejecución
+  (`routerwr-arm64.rw`, `routerwr-armhf.rw`, `routerwr-i686.rw`,
+  `routerwr-riscv64.rw`, `routerwr-powerpc.rw`, `routerwr-mips.rw`,
+  `routerwr-x86_64.rw`). Los binarios crudos (`routerwr-<arch>`) siguen
+  publicados para instalación manual y clientes v0.27.
+- La release incluye `routerwr-x86_64.iso`: kernel Linux `virt` de Alpine
+  v3.25 con sus módulos de red, BusyBox estático, GRUB BIOS+UEFI (entradas VGA
+  y consola serie) y RouterWR como PID 1 con identidad `RouterWR` y cliente
+  DHCP en `ether1`. Es una imagen **live en RAM**: los cambios se pierden al
+  reiniciar hasta que llegue la persistencia en disco.
 - `docs/PORTING.md` describe los binarios, el modo servicio y cómo añadir
   perfiles de placa para hardware propio.
+
+Cada release publica: los 7 binarios crudos `routerwr-<arch>`, los 7 paquetes
+de actualización `routerwr-<arch>.rw`, la imagen live `routerwr-x86_64.iso`,
+`SHA256SUMS` (con el SHA-256 de todos ellos) y la firma RSA-2048
+`SHA256SUMS.sig`.
 
 ## Lo que ya funciona
 
@@ -227,12 +244,16 @@ sudo sh scripts/install.sh --from dist --uninstall
   inválida conserva el archivo pero no concede ninguna feature. Sin licencia hay
   24 h de prueba completa y después el router queda bloqueado.
 - `/system package update`: `print`, `print detail`, `check-for-updates` e
-  `install`. Consulta el último release de GitHub, descarga el binario de la
-  arquitectura y `SHA256SUMS` con `wget`, verifica el SHA-256, deja el binario
-  en staging (`staged-status: installed`) y en el siguiente arranque lo aplica
-  al destino (`staged-status: active`). Las actualizaciones son **gratis para
-  todo el mundo**: `check-for-updates` e `install` no dependen de la licencia
-  (funcionan sin licencia, con licencia caducada o en router bloqueado).
+  `install`. Consulta el último release de GitHub, descarga el paquete `.rw`
+  de la arquitectura y `SHA256SUMS` con `wget`, verifica el SHA-256 del paquete
+  contra el manifiesto firmado, valida la cabecera `RWRW1` (asset, versión,
+  arquitectura, tamaño y SHA-256 del payload) y deja el paquete en staging
+  (`upgrade/routerwr-<versión>.rw`, `staged-status: installed`). En el
+  siguiente arranque se reverifica el manifiesto, el hash y la identidad,
+  se extrae el binario y se aplica al destino (`staged-status: active`). Las
+  actualizaciones son **gratis para todo el mundo**: `check-for-updates` e
+  `install` no dependen de la licencia (funcionan sin licencia, con licencia
+  caducada o en router bloqueado).
 - `/system identity`, `resource`, `clock`, `routerboard`.
 - `/system logging`: reglas `topics` → `action` con prefijo, `comment` y
   `disabled`; acciones `memory`, `disk` y `remote` (syslog UDP RFC 3164 con
@@ -318,6 +339,25 @@ python3 tests/arch_selftest.py            # ejecuta cada binario con qemu-user
 ./out/routerwr-x86_64 --service --web-port 8080 --web-bind 127.0.0.1
 ```
 
+Para construir la ISO live x86_64 y probarla en QEMU (BIOS y, si hay OVMF,
+UEFI):
+
+```bash
+sudo apt-get install -y busybox-static xorriso grub-pc-bin grub-efi-amd64-bin mtools ovmf qemu-system-x86
+sh scripts/mkimage-x86.sh                 # out/routerwr-x86_64.iso
+qemu-system-x86_64 -m 512 -cdrom out/routerwr-x86_64.iso
+qemu-system-x86_64 -m 512 -cdrom out/routerwr-x86_64.iso \
+  -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:8080-:80
+python3 tests/image_selftest.py           # 4 checks BIOS + 4 checks UEFI
+```
+
+La ISO descarga el kernel y el initramfs `virt` de Alpine `v3.25` la primera
+vez y los cachea en `out/image-cache/`; se puede fijar otra rama con
+`RW_ALPINE_RELEASE`. El menú GRUB arranca por defecto con consola VGA/teclado
+y ofrece una entrada de consola serie a 115200. Al arrancar, RouterWR toma
+`ether1` como WAN con DHCP cliente y sirve la web en TCP 80 (usuario `admin`,
+contraseña vacía).
+
 Login inicial:
 
 ```text
@@ -336,24 +376,29 @@ python3 scripts/qemu-demo.py
 
 El registro de la consola queda en `out/qemu-demo.log`; las pruebas de red
 escriben `out/qemu-net-demo-tap.log`, `out/qemu-net-demo-socket.log` y
-`out/qemu-multiwan-demo.log`. Resultado actual: **303 PASS, 0 FAIL**
-(v0.27.0, 2026-12-30), incluyendo `connection-state` en filtros, reserva DHCP
-estática entregada a un cliente real fuera del pool, registros DNS estáticos
-A/AAAA/CNAME/NS/MX/TXT/PTR/SRV, `allow-remote-requests` y upstreams DNS IPv6,
-servidor NTP (`/system ntp server`) por la API web, opciones DHCP, option sets
-y relay por la API web, alta/baja IPv6 (dirección,
-ruta, regla de firewall, `/ipv6 nd`, `/ipv6 dhcp-client`, NAT66 y
-`/ipv6 dhcp-server`), cabeceras de
-seguridad, POST cross-origin rechazado, usuario `read` sin permiso de
-ejecución y bloqueo del login tras fallos. Registro: `out/qemu-demo-run.log`.
-Las pruebas de host incluyen `tests/ipv6_selftest.py` (68 checks en
-`unshare -n`, red IPv6 real por netlink), `tests/ipv6_phase2_selftest.py`
-(131 checks en `unshare -n`: ping IPv6, RA real capturado con RDNSS/DNSSL,
-DHCPv6 cliente y servidor, `check-gateway=ping` y NAT66) y
-`tests/dns_selftest.py` (66 checks: DNS IPv4/IPv6 UDP/TCP, PTR/SRV, upstream
-IPv6, `allow-remote-requests` con cliente en otro netns y servidor NTPv4) y
-`tests/dhcp_selftest.py` (64 checks en `unshare -n`: opciones personalizadas,
-option sets, emisión en Offer/Ack, relay cliente→servidor y vuelta, web).
+`out/qemu-multiwan-demo.log`. Resultado actual: **306 PASS, 0 FAIL**
+(v0.28.0, 2026-12-30), incluyendo actualizaciones `.rw` firmadas y rechazo de
+paquetes manipulados o con identidad incorrecta, `connection-state` en
+filtros, reserva DHCP estática entregada a un cliente real fuera del pool,
+registros DNS estáticos A/AAAA/CNAME/NS/MX/TXT/PTR/SRV,
+`allow-remote-requests` y upstreams DNS IPv6, servidor NTP
+(`/system ntp server`) por la API web, opciones DHCP, option sets y relay por
+la API web, alta/baja IPv6 (dirección, ruta, regla de firewall, `/ipv6 nd`,
+`/ipv6 dhcp-client`, NAT66 y `/ipv6 dhcp-server`), cabeceras de seguridad, POST
+cross-origin rechazado, usuario `read` sin permiso de ejecución y bloqueo del
+login tras fallos. Registro: `out/qemu-demo-run.log`.
+Las pruebas de host incluyen `tests/test_host.py` (**435 PASS**, con
+`.rw`/staging/extracción y rechazo de paquetes corruptos),
+`tests/image_selftest.py` (**8 PASS**: 4 checks de la ISO en QEMU BIOS + 4 en
+UEFI con OVMF), `tests/arch_selftest.py` (48 checks con `qemu-user`),
+`tests/ipv6_selftest.py` (68 checks en `unshare -n`, red IPv6 real por
+netlink), `tests/ipv6_phase2_selftest.py` (131 checks en `unshare -n`: ping
+IPv6, RA real capturado con RDNSS/DNSSL, DHCPv6 cliente y servidor,
+`check-gateway=ping` y NAT66), `tests/dns_selftest.py` (66 checks: DNS
+IPv4/IPv6 UDP/TCP, PTR/SRV, upstream IPv6, `allow-remote-requests` con cliente
+en otro netns y servidor NTPv4) y `tests/dhcp_selftest.py` (64 checks en
+`unshare -n`: opciones personalizadas, option sets, emisión en Offer/Ack,
+relay cliente→servidor y vuelta, web).
 
 La prueba de red crea un puente temporal en el host con dos TAP y conecta dos
 QEMU Malta: RouterWR y un cliente BusyBox real (`udhcpc`, `ping`, `nslookup`,

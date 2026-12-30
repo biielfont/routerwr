@@ -2,12 +2,16 @@
  *
  * Checks the GitHub Releases API (or, in test builds only, a URL given by
  * ROUTERWR_UPDATE_URL or the kernel command line rw.update_url=...), compares
- * semantic versions, downloads the architecture asset plus SHA256SUMS and its
- * detached RSA signature SHA256SUMS.sig with BusyBox wget and stages the
- * verified binary under <storage>/upgrade.
+ * semantic versions, downloads the architecture .rw package plus SHA256SUMS
+ * and its detached RSA signature SHA256SUMS.sig with BusyBox wget and stages
+ * the verified package under <storage>/upgrade.
  *
- * SHA256SUMS is trusted only after its RSA-2048 signature verifies against
- * the update public key embedded in the binary; TLS is not relied upon.
+ * A .rw package is an ASCII header (magic RWRW1, asset, version, arch, size,
+ * payload sha256), a blank line and the raw architecture binary as payload.
+ * SHA256SUMS covers the whole package and is trusted only after its RSA-2048
+ * signature verifies against the update public key embedded in the binary;
+ * TLS is not relied upon. On boot the package is verified again, its payload
+ * hash is checked and the binary is extracted before replacing the target.
  * Updates are free for everyone: installing is never gated by a license.
  */
 #define _GNU_SOURCE
@@ -39,6 +43,10 @@
 #define RW_UPDATE_SUMS "SHA256SUMS"
 #define RW_UPDATE_SUMS_SIG "SHA256SUMS.sig"
 #define RW_UPDATE_MAX_JSON (512 * 1024)
+/* Update assets are RouterWR .rw packages: ASCII header, blank line, binary. */
+#define RW_PACKAGE_MAGIC "RWRW1"
+#define RW_PACKAGE_MAX_HEADER 1024
+#define RW_PACKAGE_MAX_PAYLOAD (512ULL * 1024 * 1024)
 
 rw_update g_update;
 
@@ -93,22 +101,22 @@ const char *update_asset_name(void)
         return env;
 #endif
     if (rw_starts(g_board.arch, "mips"))
-        rw_strlcpy(name, "routerwr-mips", sizeof(name));
+        rw_strlcpy(name, "routerwr-mips.rw", sizeof(name));
     else if (!strcmp(g_board.arch, "x86_64") || !strcmp(g_board.arch, "amd64"))
-        rw_strlcpy(name, "routerwr-x86_64", sizeof(name));
+        rw_strlcpy(name, "routerwr-x86_64.rw", sizeof(name));
     else if (!strcmp(g_board.arch, "aarch64") || !strcmp(g_board.arch, "arm64"))
-        rw_strlcpy(name, "routerwr-arm64", sizeof(name));
+        rw_strlcpy(name, "routerwr-arm64.rw", sizeof(name));
     else if (rw_starts(g_board.arch, "armv") || rw_starts(g_board.arch, "arm"))
-        rw_strlcpy(name, "routerwr-armhf", sizeof(name));
+        rw_strlcpy(name, "routerwr-armhf.rw", sizeof(name));
     else if (!strcmp(g_board.arch, "i386") || !strcmp(g_board.arch, "i486") ||
              !strcmp(g_board.arch, "i586") || !strcmp(g_board.arch, "i686"))
-        rw_strlcpy(name, "routerwr-i686", sizeof(name));
+        rw_strlcpy(name, "routerwr-i686.rw", sizeof(name));
     else if (!strcmp(g_board.arch, "riscv64"))
-        rw_strlcpy(name, "routerwr-riscv64", sizeof(name));
+        rw_strlcpy(name, "routerwr-riscv64.rw", sizeof(name));
     else if (rw_starts(g_board.arch, "ppc") || rw_starts(g_board.arch, "powerpc"))
-        rw_strlcpy(name, "routerwr-powerpc", sizeof(name));
+        rw_strlcpy(name, "routerwr-powerpc.rw", sizeof(name));
     else
-        rw_strlcpy(name, "routerwr-host", sizeof(name));
+        rw_strlcpy(name, "routerwr-host.rw", sizeof(name));
     return name;
 }
 
@@ -635,6 +643,244 @@ static int hash_file(const char *path, char hex[65])
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* .rw update package                                                  */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char asset[64];
+    char version[32];
+    char arch[32];
+    unsigned long long payload_size;
+    char payload_sha256[65];
+    unsigned long payload_offset;
+} rw_package;
+
+static int hash_range(FILE *f, unsigned long offset, unsigned long long len,
+                      char hex[65])
+{
+    rw_sha256_ctx ctx;
+    unsigned char buf[8192];
+    unsigned char digest[32];
+    size_t i;
+
+    if (fseek(f, (long)offset, SEEK_SET) != 0)
+        return -1;
+    rw_sha256_init(&ctx);
+    while (len > 0) {
+        size_t want = len > sizeof(buf) ? sizeof(buf) : (size_t)len;
+        size_t r = fread(buf, 1, want, f);
+
+        if (r == 0)
+            return -1;
+        rw_sha256_update(&ctx, buf, r);
+        len -= r;
+    }
+    rw_sha256_final(&ctx, digest);
+    for (i = 0; i < sizeof(digest); i++)
+        snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    hex[64] = '\0';
+    return 0;
+}
+
+static int package_token_ok(const char *s)
+{
+    size_t i, len = strlen(s);
+
+    if (len == 0 || len > 31)
+        return 0;
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+
+        if (!isalnum(c) && c != '.' && c != '-' && c != '_')
+            return 0;
+    }
+    return 1;
+}
+
+/* Parse and verify the header and payload hash of a .rw package. The outer
+ * package hash is checked separately against the signed SHA256SUMS. */
+static int package_parse(const char *path, rw_package *pkg, char *err,
+                         size_t errn)
+{
+    FILE *f;
+    unsigned char hdr[RW_PACKAGE_MAX_HEADER + 1];
+    size_t n = 0;
+    int c;
+    long fsize;
+    char *line, *save = NULL;
+    char got[65];
+    int first = 1, have_size = 0, have_sha = 0;
+    unsigned long long declared = 0;
+
+    memset(pkg, 0, sizeof(*pkg));
+    f = fopen(path, "rb");
+    if (f == NULL) {
+        snprintf(err, errn, "cannot open package: %.60s", strerror(errno));
+        return -1;
+    }
+    while (n < RW_PACKAGE_MAX_HEADER) {
+        c = fgetc(f);
+        if (c == EOF)
+            break;
+        hdr[n++] = (unsigned char)c;
+        if (n >= 2 && hdr[n - 1] == '\n' && hdr[n - 2] == '\n')
+            break;
+    }
+    if (n < 2 || hdr[n - 1] != '\n' || hdr[n - 2] != '\n') {
+        snprintf(err, errn, "invalid .rw package header");
+        fclose(f);
+        return -1;
+    }
+    /* Drop the empty line: the header string ends at the last field's \n. */
+    hdr[n - 1] = '\0';
+    pkg->payload_offset = (unsigned long)n;
+    if (fseek(f, 0, SEEK_END) != 0 || (fsize = ftell(f)) < 0 ||
+        (unsigned long)fsize < pkg->payload_offset) {
+        snprintf(err, errn, "truncated .rw package");
+        fclose(f);
+        return -1;
+    }
+    line = strtok_r((char *)hdr, "\n", &save);
+    while (line != NULL) {
+        char *eq;
+
+        if (first) {
+            first = 0;
+            if (strcmp(line, RW_PACKAGE_MAGIC) != 0) {
+                snprintf(err, errn, "not a RouterWR .rw package");
+                fclose(f);
+                return -1;
+            }
+            line = strtok_r(NULL, "\n", &save);
+            continue;
+        }
+        eq = strchr(line, '=');
+        if (eq != NULL) {
+            *eq++ = '\0';
+            if (!strcmp(line, "asset")) {
+                rw_strlcpy(pkg->asset, eq, sizeof(pkg->asset));
+            } else if (!strcmp(line, "version")) {
+                rw_strlcpy(pkg->version, eq, sizeof(pkg->version));
+            } else if (!strcmp(line, "arch")) {
+                rw_strlcpy(pkg->arch, eq, sizeof(pkg->arch));
+            } else if (!strcmp(line, "size")) {
+                char *end = NULL;
+
+                if (*eq == '\0' || *eq == '-')
+                    declared = 0;
+                else
+                    declared = strtoull(eq, &end, 10);
+                if (end == NULL || *end != '\0' || *eq == '-')
+                    declared = 0;
+                have_size = 1;
+            } else if (!strcmp(line, "sha256")) {
+                size_t i, len = strlen(eq);
+
+                if (len != 64)
+                    have_sha = 0;
+                else {
+                    for (i = 0; i < 64; i++) {
+                        if (!isxdigit((unsigned char)eq[i]))
+                            break;
+                        pkg->payload_sha256[i] =
+                            (char)tolower((unsigned char)eq[i]);
+                    }
+                    if (i == 64) {
+                        pkg->payload_sha256[64] = '\0';
+                        have_sha = 1;
+                    } else {
+                        have_sha = 0;
+                    }
+                }
+            }
+        }
+        line = strtok_r(NULL, "\n", &save);
+    }
+    if (!first) {
+        size_t alen = strlen(pkg->asset);
+
+        if (alen < 4 || alen > 63 ||
+            strcmp(pkg->asset + alen - 3, ".rw") != 0 ||
+            strchr(pkg->asset, '/') != NULL)
+            first = 1;
+    }
+    if (first || !package_token_ok(pkg->version) ||
+        !package_token_ok(pkg->arch) || !have_size || !have_sha ||
+        declared == 0 || declared > RW_PACKAGE_MAX_PAYLOAD ||
+        declared != (unsigned long long)((unsigned long)fsize -
+                                         pkg->payload_offset)) {
+        snprintf(err, errn, "invalid .rw package fields");
+        fclose(f);
+        return -1;
+    }
+    pkg->payload_size = declared;
+    if (hash_range(f, pkg->payload_offset, pkg->payload_size, got) != 0 ||
+        strcmp(got, pkg->payload_sha256) != 0) {
+        snprintf(err, errn, "package payload SHA-256 mismatch");
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+    return 0;
+}
+
+static int package_extract(const char *path, const rw_package *pkg,
+                           const char *dest, char *err, size_t errn)
+{
+    FILE *in = fopen(path, "rb");
+    FILE *out;
+    unsigned char buf[8192];
+    unsigned long long left = pkg->payload_size;
+    char tmp[512];
+    int fd;
+
+    if (in == NULL) {
+        snprintf(err, errn, "cannot open package: %.60s", strerror(errno));
+        return -1;
+    }
+    if (fseek(in, (long)pkg->payload_offset, SEEK_SET) != 0) {
+        fclose(in);
+        snprintf(err, errn, "cannot seek package");
+        return -1;
+    }
+    snprintf(tmp, sizeof(tmp), "%s.new.%ld", dest, (long)getpid());
+    unlink(tmp);
+    out = fopen(tmp, "wb");
+    if (out == NULL) {
+        fclose(in);
+        snprintf(err, errn, "cannot write %.120s: %.40s", dest,
+                 strerror(errno));
+        return -1;
+    }
+    while (left > 0) {
+        size_t want = left > sizeof(buf) ? sizeof(buf) : (size_t)left;
+        size_t r = fread(buf, 1, want, in);
+
+        if (r == 0 || fwrite(buf, 1, r, out) != r) {
+            fclose(in);
+            fclose(out);
+            unlink(tmp);
+            snprintf(err, errn, "cannot extract package payload");
+            return -1;
+        }
+        left -= r;
+    }
+    fclose(in);
+    fflush(out);
+    fd = fileno(out);
+    fsync(fd);
+    fclose(out);
+    chmod(tmp, 0755);
+    if (rename(tmp, dest) != 0) {
+        unlink(tmp);
+        snprintf(err, errn, "cannot store %.120s: %.40s", dest,
+                 strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
 static int parse_sums(const char *text, const char *asset, char out[65])
 {
     const char *p = text;
@@ -869,6 +1115,8 @@ void update_boot_apply(void)
     size_t sums_len = 0, sig_len = 0;
     const char *target;
     char err[192];
+    rw_package pkg;
+    char pkgtmp[512] = "";
 
     if (!g_update.staged || strcmp(g_update.staged_status, "installed") != 0)
         return;
@@ -913,6 +1161,18 @@ void update_boot_apply(void)
                g_update.staged_version);
         return;
     }
+    if (package_parse(g_update.staged_file, &pkg, err, sizeof(err)) != 0) {
+        rw_log(2, "update", "staged update %s is not a valid .rw package: %s",
+               g_update.staged_version, err);
+        return;
+    }
+    if (strcmp(pkg.asset, g_update.staged_asset) != 0 ||
+        strcmp(pkg.version, g_update.staged_version) != 0) {
+        rw_log(2, "update",
+               "staged update %s package identity disagrees with state",
+               g_update.staged_version);
+        return;
+    }
     target = NULL;
 #ifdef RW_LICENSE_TEST_KEY
     target = getenv("ROUTERWR_UPGRADE_TARGET");
@@ -927,11 +1187,21 @@ void update_boot_apply(void)
             return;
         }
     }
-    if (copy_file(g_update.staged_file, target, err, sizeof(err)) != 0) {
+    snprintf(pkgtmp, sizeof(pkgtmp), "%s/.apply.%s.%ld", dir,
+             g_update.staged_version, (long)getpid());
+    if (package_extract(g_update.staged_file, &pkg, pkgtmp, err,
+                        sizeof(err)) != 0) {
+        rw_log(2, "update", "cannot unpack update %s: %s",
+               g_update.staged_version, err);
+        return;
+    }
+    if (copy_file(pkgtmp, target, err, sizeof(err)) != 0) {
+        unlink(pkgtmp);
         rw_log(2, "update", "cannot apply update %s: %s",
                g_update.staged_version, err);
         return;
     }
+    unlink(pkgtmp);
     rw_strlcpy(g_update.staged_status, "active", sizeof(g_update.staged_status));
     state_write();
     rw_log(0, "update", "update %s applied to %s", g_update.staged_version,
@@ -945,6 +1215,8 @@ int update_install(char *err, size_t errn)
     char *sums = NULL, *sig = NULL;
     size_t sums_len = 0, sig_len = 0;
     char wanted[65], got[65];
+    rw_package pkg;
+    char pkgerr[192];
 
     /* Updates are free for everyone: no license check gates an install. */
     /* Always refresh the release feed before downloading: a cached check may
@@ -1018,8 +1290,9 @@ int update_install(char *err, size_t errn)
     }
     free(sums);
 
-    snprintf(part, sizeof(part), "%s/routerwr-%s.part", dir, g_update.latest);
-    snprintf(final, sizeof(final), "%s/routerwr-%s", dir, g_update.latest);
+    snprintf(part, sizeof(part), "%s/routerwr-%s.rw.part", dir,
+             g_update.latest);
+    snprintf(final, sizeof(final), "%s/routerwr-%s.rw", dir, g_update.latest);
     unlink(part);
     if (fetch(g_update.binary_url, part, err, errn) != 0) {
         unlink(part);
@@ -1036,6 +1309,21 @@ int update_install(char *err, size_t errn)
                  asset, wanted, got);
         rw_log(2, "update", "checksum mismatch for %s: expected %s got %s",
                asset, wanted, got);
+        return -1;
+    }
+    if (package_parse(part, &pkg, pkgerr, sizeof(pkgerr)) != 0) {
+        unlink(part);
+        snprintf(err, errn, "invalid update package %s: %s", asset, pkgerr);
+        rw_log(2, "update", "%s", err);
+        return -1;
+    }
+    if (strcmp(pkg.asset, asset) != 0 ||
+        strcmp(pkg.version, g_update.latest) != 0) {
+        unlink(part);
+        snprintf(err, errn,
+                 "invalid update package %s: package identity does not match the release",
+                 asset);
+        rw_log(2, "update", "%s", err);
         return -1;
     }
     if (rename(part, final) != 0) {

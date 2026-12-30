@@ -89,17 +89,28 @@ class ReleaseServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
+def make_package(binary, version, asset="routerwr-mips.rw", arch="mips",
+                 payload_sha=None):
+    digest = payload_sha or hashlib.sha256(binary).hexdigest()
+    header = (
+        "RWRW1\nasset=%s\nversion=%s\narch=%s\nsize=%d\nsha256=%s\n\n" %
+        (asset, version, arch, len(binary), digest)
+    ).encode("ascii")
+    return header + binary
+
+
 def serve_release(version, binary, base, sums_override=None,
-                  signed=True, update_key=None):
-    digest = hashlib.sha256(binary).hexdigest()
-    sums = sums_override if sums_override is not None else "%s  routerwr-mips\n" % digest
+                  signed=True, update_key=None, pkg_override=None):
+    package = pkg_override if pkg_override is not None else make_package(binary, version)
+    digest = hashlib.sha256(package).hexdigest()
+    sums = sums_override if sums_override is not None else "%s  routerwr-mips.rw\n" % digest
     notes = "What's new in %s (2026-12-16):\n\n*) update - fixture release;\n" % version
     assets = [
         {
-            "name": "routerwr-mips",
+            "name": "routerwr-mips.rw",
             "content_type": "application/octet-stream",
-            "size": len(binary),
-            "browser_download_url": base + "/download/routerwr-mips",
+            "size": len(package),
+            "browser_download_url": base + "/download/routerwr-mips.rw",
         },
         {
             "name": "SHA256SUMS",
@@ -109,7 +120,7 @@ def serve_release(version, binary, base, sums_override=None,
         },
     ]
     payloads = {
-        "/download/routerwr-mips": binary,
+        "/download/routerwr-mips.rw": package,
         "/download/SHA256SUMS": sums.encode(),
     }
     if signed:
@@ -1454,7 +1465,7 @@ def main():
               "status: new version available" in out and "upgradable: yes" in out, out)
         out = s.command("/system package update print detail")
         check("update detail",
-              ("download-url: %s/download/routerwr-mips" % feed_base) in out and
+              ("download-url: %s/download/routerwr-mips.rw" % feed_base) in out and
               ("sha256-url: %s/download/SHA256SUMS" % feed_base) in out and
               ("signature-url: %s/download/SHA256SUMS.sig" % feed_base) in out and
               "signed-manifest: yes" in out and
@@ -1473,17 +1484,38 @@ def main():
         check("update install with license",
               "staged-update: yes" in out and
               "staged-version: %s" % newer in out, out)
-        digest = hashlib.sha256(fixture_binary).hexdigest()
+        digest = hashlib.sha256(make_package(fixture_binary, newer)).hexdigest()
         out = s.command("/system package update print detail")
         check("update staged details",
               "staged-status: installed" in out and
-              ("staged-sha256: " + digest) in out and "staged-file:" in out, out)
+              ("staged-sha256: " + digest) in out and
+              ("staged-file:" in out and ".rw" in out), out)
 
         serve_release(newer, fixture_binary, feed_base,
-                      sums_override="%s  routerwr-mips\n" % ("0" * 64))
+                      sums_override="%s  routerwr-mips.rw\n" % ("0" * 64))
         txt = s.command_expect_fail("/system package update install", timeout=60)
         check("update checksum mismatch rejected",
               "failure:" in txt and "checksum mismatch" in txt, txt)
+
+        bad_pkg = make_package(fixture_binary, newer, payload_sha="0" * 64)
+        serve_release(newer, fixture_binary, feed_base, pkg_override=bad_pkg)
+        txt = s.command_expect_fail("/system package update install", timeout=60)
+        check("update package payload hash mismatch rejected",
+              "invalid update package routerwr-mips.rw" in txt and
+              "payload SHA-256 mismatch" in txt, txt)
+        bad_pkg = make_package(fixture_binary, newer, asset="routerwr-other.rw")
+        serve_release(newer, fixture_binary, feed_base, pkg_override=bad_pkg)
+        txt = s.command_expect_fail("/system package update install", timeout=60)
+        check("update package identity mismatch rejected",
+              "invalid update package routerwr-mips.rw" in txt and
+              "does not match the release" in txt, txt)
+        bad_pkg = make_package(fixture_binary, newer, asset="routerwr-mips")
+        serve_release(newer, fixture_binary, feed_base, pkg_override=bad_pkg)
+        txt = s.command_expect_fail("/system package update install", timeout=60)
+        check("update package non-.rw asset field rejected",
+              "invalid update package routerwr-mips.rw" in txt and
+              "invalid .rw package" in txt, txt)
+        serve_release(newer, fixture_binary, feed_base)
 
         serve_release(version, fixture_binary, feed_base)
         out = s.command("/system package update check-for-updates", timeout=45)

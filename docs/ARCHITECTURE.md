@@ -219,6 +219,7 @@ y escritura.
   `HttpOnly` y `SameSite=Lax`.
 - **Páginas**: `/login`, `/` y `/logout`.
 - **API**: `/api/state` devuelve usuario, identidad, placa, versión, uptime,
+
   recursos, logs, interfaces (con tráfico, velocidad y dúplex), direcciones,
   rutas (con `iface`, `checkGateway`, `blackhole`, `active`, `reachable` y
   `comment`), bridge ports, DHCP (servidores, redes, opciones, option sets,
@@ -268,6 +269,67 @@ consola: no tiene nombres de placa ni rutas de plataforma cableadas.
 7. Arranca los hilos DHCP/DNS/NTP, el monitor de rutas y el servidor web si es
    PID 1.
 8. Muestra login y consola.
+
+### Imagen live x86_64
+
+`scripts/mkimage-x86.sh` construye `out/routerwr-x86_64.iso` sin tocar el
+código del router:
+
+1. Descarga (y cachea en `out/image-cache/`) `vmlinuz-virt` e
+   `initramfs-virt` de Alpine Linux `v3.25` (`netboot`, kernel `7.3.9-0-virt`).
+2. Extrae `/usr/lib/modules` del initramfs de Alpine a `/lib/modules` de la
+   imagen propia, con `modules.dep` y los módulos de red incluidos
+   (`virtio_net`, `e1000`, `e1000e`, `vmxnet3`, `ena`...).
+3. Monta una initramfs con BusyBox estático (`sh`, `ip`, `modprobe`, `udhcpc`,
+   ...), el binario `routerwr-x86_64` como `/routerwr`, un `/init` que monta
+   `/proc`, `/sys`, `/dev`, `/dev/pts`, `/tmp` y `/run`, prueba a cargar los
+   drivers de red del `for` y hace `exec /routerwr`, y un
+   `/etc/routerwr.conf` inicial con `/system identity set name="RouterWR"` y
+   `/ip dhcp-client add interface="ether1" add-default-route=yes
+   use-peer-dns=yes`.
+4. Genera la ISO con `grub-mkrescue` (BIOS + UEFI) y un `grub.cfg` con entrada
+   por defecto VGA/teclado (`console=ttyS0,115200 console=tty0`, deja
+   `/dev/console` en `tty0`) y entrada de consola serie
+   (`console=tty0 console=ttyS0,115200`).
+
+La imagen es **live en RAM**: la raíz es la propia initramfs y no hay disco
+persistente, así que los cambios de configuración se pierden al reiniciar.
+`tests/image_selftest.py` la arranca en QEMU con `hostfwd` al puerto 80, entra
+con `admin` sin contraseña, comprueba `/api/state`, el lease DHCP `10.0.2.15`
+en `ether1` y `/api/exec`, en BIOS y (si hay OVMF) en UEFI.
+
+## Actualizador y paquetes `.rw`
+
+`src/update.c` consulta el último release de GitHub, elige el asset
+`routerwr-<arch>.rw` según `g_board.arch` (o `ROUTERWR_UPDATE_ASSET` en builds
+de test), descarga el paquete, `SHA256SUMS` y `SHA256SUMS.sig`, y confía en el
+manifiesto solo si la firma RSA-2048 verifica contra la clave pública
+incrustada. El paquete `.rw` es un contenedor propio:
+
+```text
+RWRW1
+asset=routerwr-x86_64.rw
+version=0.28.0
+arch=x86_64
+size=<bytes del payload>
+sha256=<sha256 del payload>
+
+<binario estático de la arquitectura>
+```
+
+La cabecera ASCII (máximo 1024 bytes) se genera con `scripts/mkpackage.py`;
+`SHA256SUMS` cubre el paquete completo (cabecera + payload). En `install`,
+tras verificar el SHA-256 del paquete contra el manifiesto firmado,
+`package_parse()` valida la cabecera, `asset`, `version`, `arch`, que el
+tamaño declarado coincida con el fichero y que el SHA-256 del payload
+coincida; el paquete se guarda en `<storage>/upgrade/routerwr-<versión>.rw` y
+se registra en el estado. En el arranque, `update_boot_apply()` vuelve a
+verificar el manifiesto firmado y el hash del paquete staged, comprueba que
+`asset` y `version` coinciden con el estado, extrae el payload a un temporal,
+lo copia al destino ejecutable y marca el staged como `active`; el `.rw`
+queda en staging para auditoría. Cualquier fallo (manifiesto ausente o mal
+firmado, hash distinto, cabecera inválida, identidad que no casa, payload
+corrupto) se rechaza con un error explícito y no toca el destino.
 
 ## Rutas y multi-WAN
 

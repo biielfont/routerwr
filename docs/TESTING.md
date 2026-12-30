@@ -3,6 +3,118 @@
 > La revocación de licencias se eliminó por completo en v0.17.0; las
 > menciones de entradas anteriores se retiraron al quitar la función.
 
+## 2026-12-30 — v0.28.0: paquetes `.rw` e ISO live x86_64 (BIOS+UEFI)
+
+**Cambios probados**
+
+- **Paquete `.rw`**: nuevo `scripts/mkpackage.py` que empaqueta
+  `routerwr-<arch>` en un contenedor determinista con cabecera ASCII
+  `RWRW1`, líneas `asset=routerwr-<arch>.rw`, `version=<ver>`, `arch=<arch>`,
+  `size=<bytes payload>`, `sha256=<sha256 payload>`, línea en blanco y el
+  binario como payload; rechaza versiones/arquitecturas/asset inválidos.
+  `scripts/build-arch.sh` lee `RW_VERSION` de `src/util.h` y genera
+  `out/routerwr-<arch>.rw` junto a cada binario.
+- **Actualizador (`src/update.c`, `src/update.h`)**: `update_asset_name()`
+  elige `routerwr-<arch>.rw`; `RW_PACKAGE_MAGIC "RWRW1"`,
+  `RW_PACKAGE_MAX_HEADER 1024`, `RW_PACKAGE_MAX_PAYLOAD 512 MiB`; struct
+  `rw_package`; `package_parse()` valida cabecera, campos, extensión `.rw`,
+  identidad, tamaño exacto y SHA-256 del payload; `package_extract()` extrae
+  a temporal, hace `fsync`+`chmod 0755` y renombra. `update_install()`
+  verifica `SHA256SUMS` firmado y el SHA-256 del paquete, valida cabecera e
+  identidad (`asset`/`version`) y estagea `upgrade/routerwr-<ver>.rw`;
+  `update_boot_apply()` reverifica manifiesto+hash del paquete, identidad,
+  extrae el payload, lo copia al destino ejecutable y conserva el `.rw` para
+  auditoría. Se rechazan paquetes corruptos, con hash de payload incorrecto,
+  con `asset`/`version` que no casan, con `asset` que no termina en `.rw` y
+  activos que no son un paquete `.rw`.
+- **ISO live x86_64**: nuevo `scripts/mkimage-x86.sh` (Alpine `v3.25`
+  `netboot`: `vmlinuz-virt`, `initramfs-virt`, kernel `7.3.9-0-virt`; módulos
+  de `/usr/lib/modules`; BusyBox estático; `/init` que monta proc/sys/dev/
+  devpts/tmpfs, carga drivers y hace `exec /routerwr`; `/etc/routerwr.conf`
+  con identidad `RouterWR` y `/ip dhcp-client add interface=ether1
+  add-default-route=yes use-peer-dns=yes`; `grub-mkrescue` BIOS+UEFI con
+  entradas VGA y serie 115200). Salida `out/routerwr-x86_64.iso`. La imagen es
+  live en RAM (sin persistencia).
+- **CI/release**: `.github/workflows/build.yml` instala
+  `busybox-static xorriso grub-pc-bin grub-efi-amd64-bin mtools` (y `ovmf` +
+  `qemu-system-x86` para el smoke), construye la ISO, copia a `dist/` los 7
+  binarios crudos, los 7 `.rw` y la ISO, firma `SHA256SUMS` (cubre todos los
+  `routerwr-*`) y publica todo en el release.
+- **Pruebas**: `tests/test_host.py` ampliado con `make_package()`,
+  `unpack_payload()`, `serve_release()` sirviendo `routerwr-mips.rw`, checks
+  de staging `.rw`, extracción idéntica al aplicar en boot, rechazo de
+  payload/hash/identidad/asset inválidos, tampering no aplicado y pruebas
+  directas de `mkpackage.py` (contenedor esperado y rechazos) → **435 PASS**.
+  Nuevo `tests/image_selftest.py`: arranca la ISO en QEMU x86_64 con
+  `hostfwd` (BIOS y UEFI con OVMF), login `admin` sin contraseña,
+  `/api/state`, lease DHCP `10.0.2.15` en `ether1` y CLI vía `/api/exec` →
+  **8 PASS / 0 FAIL**. `scripts/qemu-demo.py` sirve `routerwr-mips.rw`,
+  comprueba staging `.rw` y añade rechazo de payload corrupto, identidad
+  incorrecta y asset no `.rw` con manifiesto firmado → **306 PASS / 0 FAIL**.
+  `tests/arch_selftest.py` espera assets `.rw` y `serve_feed()` publica el
+  `.rw` → **48 PASS / 0 FAIL**.
+- **Docs**: README, CHANGELOG, COMPATIBILITY, ARCHITECTURE, GAP_ASSESSMENT,
+  PORTING y AGENTS actualizados con el formato `.rw`, la ISO, los artefactos de
+  release y los resultados reales.
+
+**Comandos**
+
+```bash
+sh scripts/build.sh                                  # 0 warnings (host + MIPS + initramfs)
+python3 tests/test_host.py                           # 435 PASS
+python3 tests/dhcp_selftest.py                       # 64 checks, 0 failed
+python3 tests/dns_selftest.py                        # 66 checks, 0 failed
+python3 tests/ipv6_selftest.py                       # 68 checks, 0 failed, 1 skipped
+python3 tests/ipv6_phase2_selftest.py                # 131 checks, 0 failed, 1 skipped
+python3 tests/snmp_selftest.py                       # 15 checks, 0 failed
+python3 tools/license.py selftest                    # selftest ok
+RW_NO_INITRAMFS=1 sh scripts/build-arch.sh           # 7 binarios + 7 .rw
+python3 tests/arch_selftest.py                       # 48 checks, 0 failed
+sh scripts/mkimage-x86.sh                            # out/routerwr-x86_64.iso
+python3 tests/image_selftest.py                      # 8 PASS / 0 FAIL (BIOS + UEFI)
+python3 scripts/qemu-demo.py > out/qemu-demo-run.log 2>&1   # 306 PASS / 0 FAIL
+node --check web/app.js                              # OK (sin cambios web en 0.28.0)
+```
+
+**Resultado host y multiarquitectura**
+
+- `Host license/update tests: 435 PASS` sin fallos. Incluye el constructor
+  `.rw` real (`scripts/mkpackage.py`), las comprobaciones de manifiesto
+  firmado, el rechazo de paquetes mal formados o con identidad incorrecta, el
+  staging `upgrade/routerwr-<ver>.rw`, la extracción del binario idéntico al
+  aplicar en el arranque y que un paquete staged manipulado no se aplica.
+- `tests/arch_selftest.py`: **48 PASS / 0 FAIL** en 7 arquitecturas
+  (`routerwr-<arch>.rw` como asset de update en cada una).
+- `tests/dhcp_selftest.py` 64/0, `tests/dns_selftest.py` 66/0,
+  `tests/ipv6_selftest.py` 68/0/1, `tests/ipv6_phase2_selftest.py` 131/0/1,
+  `tests/snmp_selftest.py` 15/0, `tools/license.py selftest` ok.
+- `scripts/build.sh`: 0 errores (solo el aviso conocido `getaddrinfo` de MIPS);
+  `out/routerwr-x86_64` (3277712 B) y `out/routerwr-x86_64.rw` (3277856 B)
+  con el build de test.
+
+**Resultado ISO live (`tests/image_selftest.py`: 8 PASS / 0 FAIL)**
+
+- BIOS (SeaBIOS) y UEFI (`/usr/share/ovmf/OVMF.fd`): la ISO arranca, RouterWR
+  sirve `/login` (HTTP 200 con la marca), el login `admin` sin contraseña
+  funciona, `/api/state` devuelve `identity: RouterWR` y `version: 0.28.0` con
+  `ether1` presente, el cliente DHCP preconfigurado obtiene `10.0.2.15` y
+  `/api/exec` ejecuta `/system identity print` → `name: RouterWR`.
+- La ISO release se construyó con `out/routerwr-x86_64.iso` = 45 434 880 B y
+  `out/initramfs-x86_64.cpio.gz` = 6 864 887 B (kernel Alpine
+  `7.3.9-0-virt`, initramfs con módulos de red). `out/image-cache/` conserva
+  los ficheros descargados. No queda ningún proceso QEMU vivo al terminar.
+
+**Resultado QEMU MIPS (`out/qemu-demo-run.log`: 306 PASS, 0 FAIL)**
+
+- Suite completa en verde con la actualización `.rw`: `update detail` muestra
+  `download-url: .../routerwr-mips.rw`, el staging es
+  `upgrade/routerwr-<ver>.rw` con el SHA-256 del paquete, se rechazan
+  checksum mismatch, payload manipulado, identidad incorrecta, asset no `.rw`,
+  release sin firma y firma incorrecta, y el router sigue funcionando con el
+  binario actual. El resto de checks (licencias/niveles/trial, IPv6, DNS/NTP,
+  DHCP opciones/option sets/relay, firewall/NAT, multi-WAN, web) siguen en
+  verde.
+
 ## 2026-12-17 — v0.17.0: sin revocación, login y logo nuevos, Inter incrustada y fix de carrera de licencia
 
 **Cambios probados**

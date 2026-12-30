@@ -4,8 +4,9 @@
 
 RouterWR es C11 + POSIX sin dependencias externas (solo la libc y pthreads), así
 que el mismo código compila para cualquier arquitectura con un toolchain de
-Linux. `scripts/build-arch.sh` genera los binarios estáticos y los nombra igual
-que los assets que busca el auto-actualizador (`src/update.c`):
+Linux. `scripts/build-arch.sh` genera los binarios estáticos y, junto a cada
+uno, su paquete `.rw` (`scripts/mkpackage.py`); el auto-actualizador
+(`src/update.c`) busca `routerwr-<arch>.rw` en el release:
 
 | Binario            | Compilador                     | `uname -m` típico     |
 |--------------------|--------------------------------|-----------------------|
@@ -17,11 +18,17 @@ que los assets que busca el auto-actualizador (`src/update.c`):
 | `routerwr-riscv64` | `riscv64-linux-gnu-gcc`        | `riscv64`             |
 | `routerwr-powerpc` | `powerpc-linux-gnu-gcc`        | `ppc` / `ppc64`       |
 
+Cada binario `routerwr-<arch>` viaja en el release junto a
+`routerwr-<arch>.rw` (cabecera `RWRW1` + binario) y, para x86_64, la ISO live
+`routerwr-x86_64.iso` generada por `scripts/mkimage-x86.sh` (BIOS+UEFI).
+
 ```bash
-sh scripts/build-arch.sh                 # compila todas las toolchains disponibles
+sh scripts/build-arch.sh                 # compila todas las toolchains disponibles + .rw
 sh scripts/build-arch.sh routerwr-arm64  # solo una
 RW_RELEASE=1 RW_NO_INITRAMFS=1 sh scripts/build-arch.sh   # release, clave de producción
 python3 tests/arch_selftest.py           # ejecuta cada binario con qemu-user
+sh scripts/mkimage-x86.sh                # ISO live x86_64 (requiere busybox-static, xorriso, GRUB)
+python3 tests/image_selftest.py          # arranca la ISO en QEMU BIOS/UEFI
 ```
 
 Si falta una toolchain, el script la omite con `[skip]` y sigue; la CI instala

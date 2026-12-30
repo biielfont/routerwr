@@ -14,8 +14,8 @@ typedef struct {
     char binary_url[384];
     char sha256_url[384];
     char sha256_sig_url[384]; /* detached signature of SHA256SUMS */
-    char sha256[65];         /* checksum of the published binary asset */
-    char asset_sha256[65];   /* checksum of the staged binary */
+    char sha256[65];         /* checksum of the published .rw asset */
+    char asset_sha256[65];   /* checksum of the staged .rw package */
     int available;           /* latest is newer than current */
     int checked;             /* at least one successful check this boot */
     int64_t last_check;

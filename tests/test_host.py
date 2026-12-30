@@ -175,19 +175,42 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
+PKG_ASSET = "routerwr-mips.rw"
+
+
+def make_package(binary, version, asset=PKG_ASSET, arch="mips",
+                 payload_sha=None, magic="RWRW1"):
+    """Build a .rw package exactly like scripts/mkpackage.py."""
+    digest = payload_sha or hashlib.sha256(binary).hexdigest()
+    header = (
+        "%s\nasset=%s\nversion=%s\narch=%s\nsize=%d\nsha256=%s\n\n" %
+        (magic, asset, version, arch, len(binary), digest)
+    ).encode("ascii")
+    return header + binary
+
+
+def unpack_payload(package):
+    """Return the payload of a well-formed .rw package, or None."""
+    sep = package.find(b"\n\n")
+    if not package.startswith(b"RWRW1\n") or sep < 0:
+        return None
+    return package[sep + 2:]
+
+
 def serve_release(version, binary, base, sums_override=None, tag=None,
-                  signed=True, update_key=None):
+                  signed=True, update_key=None, pkg_override=None):
     """Publish a fixture release. The manifest is signed with the update test
     key unless signed=False (missing asset) or update_key is given."""
-    h = hashlib.sha256(binary).hexdigest()
-    sums = sums_override if sums_override is not None else "%s  routerwr-mips\n" % h
+    pkg = pkg_override if pkg_override is not None else make_package(binary, version)
+    h = hashlib.sha256(pkg).hexdigest()
+    sums = sums_override if sums_override is not None else "%s  %s\n" % (h, PKG_ASSET)
     notes = "What's new in %s (2026-12-16):\n\n*) update - fixture release;\n" % version
     assets = [
         {
-            "name": "routerwr-mips",
+            "name": PKG_ASSET,
             "content_type": "application/octet-stream",
-            "size": len(binary),
-            "browser_download_url": base + "/download/routerwr-mips",
+            "size": len(pkg),
+            "browser_download_url": base + "/download/" + PKG_ASSET,
         },
         {
             "name": "SHA256SUMS",
@@ -198,7 +221,7 @@ def serve_release(version, binary, base, sums_override=None, tag=None,
     ]
     payloads = {
         "/latest.json": b"",
-        "/download/routerwr-mips": binary,
+        "/download/" + PKG_ASSET: pkg,
         "/download/SHA256SUMS": sums.encode(),
     }
     if signed:
@@ -466,8 +489,9 @@ def main():
         base = "http://127.0.0.1:%d" % port
         env = {
             "ROUTERWR_UPDATE_URL": base + "/latest.json",
-            "ROUTERWR_UPDATE_ASSET": "routerwr-mips",
+            "ROUTERWR_UPDATE_ASSET": PKG_ASSET,
         }
+        package = make_package(binary, newer)
         serve_release(newer, binary, base)
 
         out = ok(root, "/system package update check-for-updates", extra=env)
@@ -478,7 +502,7 @@ def main():
                                      "upgradable: yes")), out)
         out = ok(root, "/system package update print detail", extra=env)
         check("update print detail",
-              all(x in out for x in ("download-url: %s/download/routerwr-mips" % base,
+              all(x in out for x in ("download-url: %s/download/%s" % (base, PKG_ASSET),
                                      "sha256-url: %s/download/SHA256SUMS" % base,
                                      "updates: free",
                                      "What's new in %s" % newer)), out)
@@ -494,10 +518,10 @@ def main():
               all(x in out for x in ("staged-update: yes",
                                      "staged-version: %s" % newer)), out)
         staged = os.path.join(root, "etc", "routerwr", "upgrade",
-                              "routerwr-%s" % newer)
-        check("binary staged without license",
-              os.path.exists(staged) and open(staged, "rb").read() == binary,
-              staged)
+                              "routerwr-%s.rw" % newer)
+        check("package staged without license",
+              os.path.exists(staged) and open(staged, "rb").read() == package and
+              unpack_payload(open(staged, "rb").read()) == binary, staged)
 
         # install with a valid license
         ok(root, "/system license import key=" + valid)
@@ -505,9 +529,9 @@ def main():
         check("update installed output",
               all(x in out for x in ("staged-update: yes",
                                      "staged-version: %s" % newer)), out)
-        digest = hashlib.sha256(binary).hexdigest()
-        check("staged binary present and identical",
-              os.path.exists(staged) and open(staged, "rb").read() == binary, staged)
+        digest = hashlib.sha256(package).hexdigest()
+        check("staged package present and identical",
+              os.path.exists(staged) and open(staged, "rb").read() == package, staged)
         out = ok(root, "/system package update print detail", extra=apply_env)
         check("staged details and boot apply",
               all(x in out for x in ("staged-file: " + staged,
@@ -516,8 +540,11 @@ def main():
                                      "staged-update: yes")), out)
         check("staged update applied on boot",
               os.path.exists(target) and open(target, "rb").read() == binary and
-              open(staged, "rb").read() == binary, out)
+              open(staged, "rb").read() == package, out)
         check("target is executable", os.access(target, os.X_OK), target)
+        check("staged .rw package is left for audit",
+              open(staged, "rb").read().startswith(b"RWRW1\nasset=routerwr-mips.rw\n"),
+              staged)
 
         # up to date feed
         serve_release(version, binary, base)
@@ -527,9 +554,30 @@ def main():
               "upgradable: no" in out, out)
 
         # newer feed with wrong checksum is rejected
-        serve_release(newer, binary, base, sums_override="%s  routerwr-mips\n" % ("0" * 64))
+        serve_release(newer, binary, base,
+                      sums_override="%s  %s\n" % ("0" * 64, PKG_ASSET))
         out = fail(root, "/system package update install", extra=apply_env)
         check("checksum mismatch rejected", "checksum mismatch" in out, out)
+
+        # A signed manifest covering a malformed package is still rejected:
+        # the outer hash is valid, but the package header/payload is not.
+        bad_pkg = make_package(binary, newer, payload_sha="0" * 64)
+        serve_release(newer, binary, base, pkg_override=bad_pkg)
+        out = fail(root, "/system package update install", extra=apply_env)
+        check("malformed .rw payload rejected",
+              "invalid update package %s" % PKG_ASSET in out and
+              "payload SHA-256 mismatch" in out, out)
+        bad_pkg = make_package(binary, newer, asset="routerwr-other.rw")
+        serve_release(newer, binary, base, pkg_override=bad_pkg)
+        out = fail(root, "/system package update install", extra=apply_env)
+        check("signed package with wrong identity rejected",
+              "invalid update package %s" % PKG_ASSET in out and
+              "does not match the release" in out, out)
+        bad_pkg = b"not a routerwr package"
+        serve_release(newer, binary, base, pkg_override=bad_pkg)
+        out = fail(root, "/system package update install", extra=apply_env)
+        check("signed non-package asset rejected",
+              "invalid update package %s" % PKG_ASSET in out, out)
 
         # absent feed reports error
         bad_env = dict(env)
@@ -550,7 +598,7 @@ def main():
         with open(target, "wb") as f:
             f.write(b"old-target")
         out = ok(root, "/system package update print", extra=apply_env)
-        check("tampered staged binary is not applied on boot",
+        check("tampered staged package is not applied on boot",
               open(target, "rb").read() == b"old-target", out)
         ok(root, "/system package update install", extra=apply_env)
         sums_file = os.path.join(root, "etc", "routerwr", "upgrade", "SHA256SUMS")
@@ -1089,6 +1137,42 @@ def main():
         out = ok(root, "/export")
         check("snmp reset to defaults not exported",
               "/snmp set" not in out and "/tool netwatch add" not in out, out)
+
+        # --- .rw package builder -------------------------------------------
+        pkgdir = os.path.join(tmp, "pkgtest")
+        os.makedirs(pkgdir, exist_ok=True)
+        raw = os.path.join(pkgdir, "fake-binary")
+        payload = b"\x7fELF\x02\x01\x01" + bytes(range(256)) * 3
+        with open(raw, "wb") as f:
+            f.write(payload)
+        pkgout = os.path.join(pkgdir, "routerwr-mips.rw")
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "scripts", "mkpackage.py"),
+             "--version", "9.9.9", "--arch", "mips", "--binary", raw,
+             "--out", pkgout],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+        expected = make_package(payload, "9.9.9", asset="routerwr-mips.rw",
+                                arch="mips")
+        got = open(pkgout, "rb").read() if os.path.exists(pkgout) else b""
+        check("mkpackage builds the expected .rw container",
+              r.returncode == 0 and got == expected and
+              unpack_payload(got) == payload and
+              b"RWRW1\nasset=routerwr-mips.rw\nversion=9.9.9\narch=mips\n" in got,
+              r.stdout + repr(got[:160]))
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "scripts", "mkpackage.py"),
+             "--version", "9.9.9", "--arch", "mips", "--binary", raw,
+             "--out", os.path.join(pkgdir, "routerwr-mips.raw")],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+        check("mkpackage rejects a non-.rw asset name",
+              r.returncode != 0 and "plain .rw filename" in r.stdout, r.stdout)
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "scripts", "mkpackage.py"),
+             "--version", "9.9/9", "--arch", "mips", "--binary", raw,
+             "--out", os.path.join(pkgdir, "routerwr-mips.rw")],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+        check("mkpackage rejects an invalid version",
+              r.returncode != 0 and "invalid version" in r.stdout, r.stdout)
 
         print("\nHost license/update tests: %d PASS" % PASSES)
         return 0
