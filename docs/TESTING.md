@@ -38,6 +38,18 @@
   destino en un sistema x86_64 instalado cuando `/routerwr` es un fichero
   regular en otro dispositivo que `/` (el binario persistente montado por el
   initramfs del sistema), en vez de registrar "no persistent boot target".
+- **GRUB BIOS sin root (`scripts/mkimage-x86.sh`)**: el paso 7 del CI
+  (`ubuntu-24.04`, usuario sin privilegios) fallaba en `grub-bios-setup`
+  (`guessing the root device failed`, necesita abrir el disco del host). Ahora
+  `mkimage-x86.sh` embebe `core.img` en el hueco del MBR con un paso Python
+  determinista: `boot.img` recibe BPB y tabla de particiones del MBR sintético,
+  `kernel_sector=1`, `boot_drive=0xff` y los dos NOP del chequeo de unidad;
+  `core.img` se escribe en LBA 1 con su blocklist contiguo (inicio 2, longitud
+  sectores del core − 1, segmento 0x820) y redundancia Reed-Solomon 0 (el
+  código de arranque la omite con redundancia 0). Verificado construyendo la
+  ISO como usuario sin privilegios en un chroot Ubuntu 24.04 (rc=0, ISO
+  55 695 360 B, `bios-grub.bin` 148 480 B) y ejecutando
+  `ROUTERWR_IMAGE=... python3 tests/image_selftest.py` → **28 PASS / 0 FAIL**.
 - **Release e CI (`.github/workflows/build.yml`)**: `dist/` y el release
   publican solo los 7 `routerwr-<arch>.rw`, `routerwr-x86_64.iso`,
   `SHA256SUMS` y `SHA256SUMS.sig`; los binarios crudos duplicados ya no se
@@ -68,7 +80,7 @@ python3 tests/dns_selftest.py                        # 66 checks, 0 failed
 python3 tests/ipv6_selftest.py                       # 68 checks, 0 failed, 1 skipped
 python3 tests/ipv6_phase2_selftest.py                # 131 checks, 0 failed, 1 skipped
 RW_NO_INITRAMFS=1 sh scripts/build-arch.sh           # 7 binarios + 7 .rw
-sh scripts/mkimage-x86.sh                            # out/routerwr-x86_64.iso
+sh scripts/mkimage-x86.sh                            # out/routerwr-x86_64.iso (también sin root)
 python3 tests/image_selftest.py                      # 28 PASS / 0 FAIL (BIOS + UEFI)
 python3 scripts/qemu-demo.py > out/qemu-demo-run.log 2>&1   # 309 PASS / 0 FAIL
 node --check web/app.js                              # OK

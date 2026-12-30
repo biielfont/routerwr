@@ -64,17 +64,6 @@ if [ ! -d "$GRUB_PC" ]; then
     echo "missing GRUB i386-pc modules in $GRUB_PC (install grub-pc-bin)" >&2
     exit 1
 fi
-GRUB_BIOS_SETUP=""
-for candidate in "$GRUB_PC/grub-bios-setup" "$(command -v grub-bios-setup 2>/dev/null || true)"; do
-    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
-        GRUB_BIOS_SETUP="$candidate"
-        break
-    fi
-done
-if [ -z "$GRUB_BIOS_SETUP" ]; then
-    echo "missing grub-bios-setup (install grub-pc-bin)" >&2
-    exit 1
-fi
 for applet in modprobe mkdosfs mount umount findfs partprobe dd; do
     if ! "$BUSYBOX" --list 2>/dev/null | grep -qx "$applet"; then
         echo "$BUSYBOX has no $applet applet" >&2
@@ -256,7 +245,7 @@ menuentry "RouterWR" {
 EOF
 
 echo "[image] preparing GRUB BIOS core"
-mkdir -p "$GTMP/gd" "$GTMP/gd2"
+mkdir -p "$GTMP/gd"
 for f in "$GRUB_PC"/*; do
     ln -sf "$f" "$GTMP/gd/$(basename "$f")"
 done
@@ -264,10 +253,15 @@ grub-mkimage -O i386-pc -d "$GTMP/gd" -p '(,msdos1)/boot/grub' \
     -o "$GTMP/core.img" \
     biosdisk part_msdos fat normal boot linux configfile search \
     search_fs_file search_fs_uuid echo test all_video
-ln -sf "$GRUB_PC/boot.img" "$GTMP/gd2/boot.img"
-cp "$GTMP/core.img" "$GTMP/gd2/core.img"
 # Synthetic MBR: one bootable 0x0c partition at sector 2048 (matches what the
-# installer writes), so grub-bios-setup can embed core.img in the gap.
+# installer writes).  core.img is embedded right after the MBR the same way
+# grub-bios-setup does it (boot.img takes the BPB and partition table of the
+# target disk, the kernel sector is set to 1 and the buggy-BIOS drive check
+# becomes two NOPs; core.img's first sector already carries the blocklist for
+# a contiguous core at LBA 1 with segment 0x820 and no Reed-Solomon
+# redundancy, which the boot code skips when the redundancy field is 0), but
+# without opening any host block device, so it also works as an unprivileged
+# user (CI runners cannot open /dev/sd* for grub-bios-setup's root guess).
 dd if=/dev/zero of="$GTMP/disk.img" bs=512 count=8192 2>/dev/null
 {
     printf '\200\376\377\377\014\376\377\377'
@@ -275,12 +269,40 @@ dd if=/dev/zero of="$GTMP/disk.img" bs=512 count=8192 2>/dev/null
     printf '\000\030\000\000'
 } | dd of="$GTMP/disk.img" bs=1 seek=446 conv=notrunc 2>/dev/null
 printf '\125\252' | dd of="$GTMP/disk.img" bs=1 seek=510 conv=notrunc 2>/dev/null
-"$GRUB_BIOS_SETUP" -d "$GTMP/gd2" -b boot.img -c core.img -s -f "$GTMP/disk.img" \
-    >"$OUT/grub-bios.log" 2>&1 || {
+if ! python3 - "$GRUB_PC/boot.img" "$GTMP/core.img" "$GTMP/disk.img" >"$OUT/grub-bios.log" 2>&1 <<'PY'
+import struct, sys
+boot_path, core_path, disk_path = sys.argv[1:4]
+boot = bytearray(open(boot_path, "rb").read())
+core = open(core_path, "rb").read()
+disk = bytearray(open(disk_path, "rb").read())
+if len(boot) != 512:
+    raise SystemExit("boot.img is not 512 bytes")
+if len(core) < 1024:
+    raise SystemExit("core.img is too small")
+nsec = (len(core) + 511) // 512
+# include/grub/i386/pc/boot.h offsets in boot.img.
+boot[0x3:0x5a] = disk[0x3:0x5a]            # copy the possible DOS BPB
+boot[0x5c:0x64] = struct.pack("<Q", 1)      # kernel_sector: core starts at LBA 1
+boot[0x64] = 0xff                           # boot_drive: use the BIOS drive
+boot[0x66:0x68] = b"\x90\x90"               # hard-disk drive check workaround
+boot[0x1b8:0x1fe] = disk[0x1b8:0x1fe]       # NT magic, disk signature, MBR
+boot[0x1fe:0x200] = b"\x55\xaa"
+# core.img sector 0: blocklist at the end of the sector, entry at offset 500
+# and terminator at 488; data sectors follow contiguously from LBA 2.
+core0 = bytearray(core[:512])
+core0[488:500] = b"\0" * 12
+core0[500:512] = struct.pack("<QHH", 2, nsec - 1, 0x820)
+body = bytes(core0) + core[512:] + b"\0" * (nsec * 512 - len(core))
+disk[0:512] = boot
+disk[512:512 + len(body)] = body
+open(disk_path, "wb").write(disk)
+print("BIOS GRUB embedded: boot sector + %d core sectors" % nsec)
+PY
+then
     cat "$OUT/grub-bios.log" >&2
-    echo "grub-bios-setup failed" >&2
+    echo "BIOS GRUB embedding failed" >&2
     exit 1
-}
+fi
 CORE_BYTES=$(wc -c < "$GTMP/core.img")
 BIOS_SECTORS=$((1 + (CORE_BYTES + 511) / 512 + 4))
 dd if="$GTMP/disk.img" of="$OUT/bios-grub.bin" bs=512 count="$BIOS_SECTORS" 2>/dev/null

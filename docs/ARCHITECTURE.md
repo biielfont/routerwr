@@ -286,8 +286,10 @@ depuración) y deja RouterWR instalado en disco con persistencia:
 2. **Initramfs instalador** (BusyBox estático; `/init` → `/installer`): lista
    los discos de `/sys/block/*` de 64 MiB o más, pide el destino por `tty0`
    (la pregunta se ecoa a `ttyS0`), confirma `[y/N]`, escribe el MBR con el
-   core de GRUB BIOS (`out/bios-grub.bin`, 295 sectores, generado con
-   `grub-bios-setup` sobre un MBR sintético), crea la partición 0x0c FAT32
+   core de GRUB BIOS (`out/bios-grub.bin`, 295 sectores: `boot.img` con la
+   tabla de particiones del MBR sintético y `core.img` en LBA 1, embebido por
+   un paso Python determinista sin `grub-bios-setup` para no necesitar root),
+   crea la partición 0x0c FAT32
    `ROUTERWR` (2 MiB de hueco BIOS, resto del disco), copia `vmlinuz`,
    `initramfs.cpio.gz`, `routerwr`, `BOOTX64.EFI` (`grub-mkstandalone`),
    `grub-pc/*`, `grub.cfg` y `/etc/routerwr.conf` (identidad `RouterWR`,
