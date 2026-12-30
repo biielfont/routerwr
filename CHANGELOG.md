@@ -1,5 +1,21 @@
 # RouterWR Changelog
 
+## RouterWR 0.27.0 build (2026-12-30)
+
+RouterWR 0.27.0 build
+
+Architectures: mipsbe, x86_64, arm64, armhf, i686, riscv64, powerpc (all static).
+
+What's new in 0.27.0 (2026-12-30):
+
+*) dhcp-option - new /ip dhcp-server option menu (name, code 1..254, value as literal text up to 255 bytes or 0x hex pairs 1..255, comment, disabled) with add/set/remove/enable/disable/print/print detail/print where/export; renaming an option updates every option set that references it and an option used by a set cannot be removed;
+*) dhcp-option-sets - new /ip dhcp-server option sets menu (name, options CSV list of existing option names, comment, disabled); /ip dhcp-server and /ip dhcp-server network accept dhcp-option-set=; the server appends the option set of the server and then the one of the network to Offer and Ack replies after the standard options, skipping standard codes (1,3,6,12,15,28,42,51,53,54,58,59), disabled options and duplicates, up to 312 bytes; renaming updates references, a set used by a server or network cannot be removed, empty options= clears the list and export always writes options="";
+*) dhcp-relay - new /ip dhcp-relay menu (name, interface, dhcp-server IPv4, local-address optional IPv4, comment, disabled) with a real relay thread per entry: client->server forwarding with giaddr set to local-address (or the interface IPv4 when empty) and hops incremented up to 16, server->client replies broadcast when the broadcast flag is set or ciaddr is 0 and unicast to ciaddr:68 otherwise; sockets are rebuilt when the configuration or the interface address changes and the service is gated by the dhcp-server feature;
+*) cli - two-word menu tokens (option sets) are merged for absolute paths, export/import and autocompletion; print detail of options, option sets and relay includes comment; empty options= on an option set is accepted;
+*) web - DHCP Server gains Option, Option Sets and Relay tabs with forms and enable/disable/remove actions, dhcp-option-set field on the DHCP and Networks forms; /api/state adds dhcpOptions, dhcpOptionSets, dhcpRelays and optionSet on servers and networks;
+*) tests - new tests/dhcp_selftest.py (64 checks in network namespaces: CLI validation, print/detail, delete protections, export/import, rename and clear, real DHCP Offer/Ack with custom literal/hex options and skipped standard/disabled options, real relay client->server->client with giaddr/hops and local-address fallback, web state/actions) passing 3 consecutive runs; tests/test_host.py 425 PASS; scripts/qemu-demo.py adds web checks for DHCP options, option sets and relay (303 PASS / 0 FAIL);
+*) docs - docs/GAP_ASSESSMENT.md rewritten with the real done/not-done state of every subsystem and the ordered roadmap; README, COMPATIBILITY, ARCHITECTURE and TESTING updated;
+
 ## RouterWR 0.26.0 build (2026-12-23)
 
 RouterWR 0.26.0 build

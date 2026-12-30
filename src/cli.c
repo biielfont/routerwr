@@ -40,6 +40,10 @@ Menu g_menus[M_COUNT] = {
     [M_IP_DHCP_SERVER] = { M_IP_DHCP_SERVER, "dhcp-server", M_IP },
     [M_IP_DHCP_SERVER_LEASE] = { M_IP_DHCP_SERVER_LEASE, "lease", M_IP_DHCP_SERVER },
     [M_IP_DHCP_SERVER_NETWORK] = { M_IP_DHCP_SERVER_NETWORK, "network", M_IP_DHCP_SERVER },
+    [M_IP_DHCP_SERVER_OPTION] = { M_IP_DHCP_SERVER_OPTION, "option", M_IP_DHCP_SERVER },
+    [M_IP_DHCP_SERVER_OPTION_SET] = { M_IP_DHCP_SERVER_OPTION_SET, "option sets",
+                                      M_IP_DHCP_SERVER },
+    [M_IP_DHCP_RELAY] = { M_IP_DHCP_RELAY, "dhcp-relay", M_IP },
     [M_IP_DHCP_CLIENT] = { M_IP_DHCP_CLIENT, "dhcp-client", M_IP },
     [M_IP_DNS] = { M_IP_DNS, "dns", M_IP },
     [M_IP_DNS_CACHE] = { M_IP_DNS_CACHE, "cache", M_IP_DNS },
@@ -488,6 +492,22 @@ static int resolve_find(Menu *m, const char *expr)
                 !strcmp(g_cfg.dhcp_networks[i].address, val))
                 return i;
         }
+    } else if (m->id == M_IP_DHCP_SERVER_OPTION) {
+        for (i = 0; i < g_cfg.ndhcp_options; i++) {
+            if (!strcmp(key, "name") && !strcmp(g_cfg.dhcp_options[i].name, val))
+                return i;
+        }
+    } else if (m->id == M_IP_DHCP_SERVER_OPTION_SET) {
+        for (i = 0; i < g_cfg.ndhcp_option_sets; i++) {
+            if (!strcmp(key, "name") &&
+                !strcmp(g_cfg.dhcp_option_sets[i].name, val))
+                return i;
+        }
+    } else if (m->id == M_IP_DHCP_RELAY) {
+        for (i = 0; i < g_cfg.ndhcp_relays; i++) {
+            if (!strcmp(key, "name") && !strcmp(g_cfg.dhcp_relays[i].name, val))
+                return i;
+        }
     } else if (m->id == M_TOOL_NETWATCH) {
         for (i = 0; i < g_cfg.nnetwatch; i++) {
             if (!strcmp(key, "host") && !strcmp(g_cfg.netwatch[i].host, val))
@@ -656,6 +676,24 @@ static int exec_pasted_license(const char *key)
     return 0;
 }
 
+/* "option sets" is a two-word menu under /ip dhcp-server. Merge it into a
+ * single path token so absolute paths, exports and imports can spell it
+ * naturally. */
+static int merge_two_word_menus(char **tok, int nt)
+{
+    int i, j;
+
+    for (i = 0; i + 1 < nt; i++) {
+        if (!strcmp(tok[i], "option") && !strcmp(tok[i + 1], "sets")) {
+            tok[i] = (char *)"option sets";
+            for (j = i + 1; j + 1 < nt; j++)
+                tok[j] = tok[j + 1];
+            nt--;
+        }
+    }
+    return nt;
+}
+
 static int exec_line_internal(const char *line, int interactive)
 {
     char buf[2048];
@@ -680,6 +718,7 @@ static int exec_line_internal(const char *line, int interactive)
     nt = tokenize(buf, tok, 32);
     if (nt == 0)
         return 0;
+    nt = merge_two_word_menus(tok, nt);
 
     if (!strcmp(tok[0], "/")) {
         m = &g_menus[M_ROOT];
@@ -1199,6 +1238,9 @@ static const char *term_menu_desc(int id)
     case M_IP_DHCP_SERVER: return "DHCP server";
     case M_IP_DHCP_SERVER_LEASE: return "DHCP server leases";
     case M_IP_DHCP_SERVER_NETWORK: return "DHCP server networks";
+    case M_IP_DHCP_SERVER_OPTION: return "DHCP server options";
+    case M_IP_DHCP_SERVER_OPTION_SET: return "DHCP server option sets";
+    case M_IP_DHCP_RELAY: return "DHCP relay";
     case M_IP_DHCP_CLIENT: return "DHCP client";
     case M_IP_DNS: return "DNS client and server";
     case M_IP_DNS_CACHE: return "DNS cache";
@@ -1524,12 +1566,28 @@ static void term_collect_params(Menu *m, const char *cmd, char **toks, int nt,
         case M_IP_DHCP_SERVER:
             params[np++] = "name="; params[np++] = "interface=";
             params[np++] = "address-pool="; params[np++] = "lease-time=";
-            params[np++] = "disabled=";
+            params[np++] = "gateway="; params[np++] = "dns-server=";
+            params[np++] = "dhcp-option-set="; params[np++] = "disabled=";
             break;
         case M_IP_DHCP_SERVER_NETWORK:
             params[np++] = "address="; params[np++] = "gateway=";
             params[np++] = "dns-server="; params[np++] = "domain=";
-            params[np++] = "ntp-server="; params[np++] = "comment=";
+            params[np++] = "ntp-server="; params[np++] = "dhcp-option-set=";
+            params[np++] = "comment="; params[np++] = "disabled=";
+            break;
+        case M_IP_DHCP_SERVER_OPTION:
+            params[np++] = "name="; params[np++] = "code=";
+            params[np++] = "value="; params[np++] = "comment=";
+            params[np++] = "disabled=";
+            break;
+        case M_IP_DHCP_SERVER_OPTION_SET:
+            params[np++] = "name="; params[np++] = "options=";
+            params[np++] = "comment="; params[np++] = "disabled=";
+            break;
+        case M_IP_DHCP_RELAY:
+            params[np++] = "name="; params[np++] = "interface=";
+            params[np++] = "dhcp-server="; params[np++] = "local-address=";
+            params[np++] = "comment="; params[np++] = "disabled=";
             break;
         case M_IP_DHCP_SERVER_LEASE:
             params[np++] = "address="; params[np++] = "mac-address=";
@@ -1651,6 +1709,7 @@ static int term_collect_candidates(cli_term_t *t, char *prefix_out, size_t prefi
             if (*p)
                 *p++ = '\0';
         }
+        nt = merge_two_word_menus(toks, nt);
     }
     if (!trailing_space && nt > 0) {
         pfx = toks[nt - 1];

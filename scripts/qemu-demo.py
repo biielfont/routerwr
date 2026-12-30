@@ -953,6 +953,45 @@ def run_web_tests(port, version, newer):
                  all(d.get("name") != "web6.lan" for d in state.get("dnsStatic", [])))
     check("web dns static add/remove AAAA", static_ok, str(static))
 
+    r1 = exec_cmd("/ip dhcp-server option add name=webopt code=66 value=tftp.lan comment=webpxe")
+    r2 = exec_cmd("/ip dhcp-server option sets add name=webset options=webopt comment=webpxe")
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    dopts = [o for o in state.get("dhcpOptions", []) if o.get("name") == "webopt"]
+    dsets = [s for s in state.get("dhcpOptionSets", []) if s.get("name") == "webset"]
+    oi = dopts[0].get("i") if dopts else None
+    si = dsets[0].get("i") if dsets else None
+    r3 = exec_cmd("/ip dhcp-server option sets remove %d" % si) if si is not None else {"ok": False}
+    r4 = exec_cmd("/ip dhcp-server option remove %d" % oi) if oi is not None else {"ok": False}
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    check("web dhcp option and option set add/remove",
+          r1.get("ok") is True and r2.get("ok") is True and len(dopts) == 1 and
+          dopts[0].get("code") == 66 and dopts[0].get("value") == "tftp.lan" and
+          len(dsets) == 1 and dsets[0].get("options") == "webopt" and
+          r3.get("ok") is True and r4.get("ok") is True and
+          all(o.get("name") != "webopt" for o in state.get("dhcpOptions", [])) and
+          all(s.get("name") != "webset" for s in state.get("dhcpOptionSets", [])),
+          "%s %s %s %s / %s / %s" % (r1, r2, r3, r4, dopts, dsets))
+
+    r1 = exec_cmd("/ip dhcp-relay add name=webrelay interface=ether2 dhcp-server=192.0.2.2 local-address=192.0.2.1 comment=web")
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    rels = [x for x in state.get("dhcpRelays", []) if x.get("name") == "webrelay"]
+    ri = rels[0].get("i") if rels else None
+    rel_fields = (len(rels) == 1 and rels[0].get("interface") == "ether2" and
+                  rels[0].get("dhcpServer") == "192.0.2.2" and
+                  rels[0].get("localAddress") == "192.0.2.1" and
+                  rels[0].get("disabled") is False)
+    r2 = exec_cmd("/ip dhcp-relay disable %d" % ri) if ri is not None else {"ok": False}
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    rels2 = [x for x in state.get("dhcpRelays", []) if x.get("name") == "webrelay"]
+    dis_ok = len(rels2) == 1 and rels2[0].get("disabled") is True
+    r3 = exec_cmd("/ip dhcp-relay remove %d" % ri) if ri is not None else {"ok": False}
+    state = json.loads(opener.open(base + "/api/state", timeout=5).read())
+    check("web dhcp relay add/disable/remove",
+          r1.get("ok") is True and r2.get("ok") is True and r3.get("ok") is True and
+          rel_fields and dis_ok and
+          all(x.get("name") != "webrelay" for x in state.get("dhcpRelays", [])),
+          "%s %s %s / %s / %s" % (r1, r2, r3, rels, rels2))
+
     r1 = exec_cmd("/ipv6 address add address=2001:db8:88::1/64 interface=ether1 comment=web6")
     r2 = exec_cmd("/ipv6 route add dst-address=2001:db8:88:1::/64 gateway=2001:db8:88::2 distance=7 comment=web6rt")
     r3 = exec_cmd("/ipv6 firewall filter add chain=forward action=drop protocol=tcp dst-port=23 src-address=2001:db8:dead::/48 comment=web6fw")

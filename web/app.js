@@ -142,6 +142,13 @@ function bridgeOptions(selected) {
     (i.name === selected ? " selected" : "") + ">" + esc(i.name) + "</option>").join("");
 }
 
+function optionSetSelect(name) {
+  const sets = (S.dhcpOptionSets || []).filter((o) => !o.disabled);
+  return '<select name="' + esc(name) + '"><option value="">(none)</option>' +
+    sets.map((o) => '<option value="' + esc(o.name) + '">' + esc(o.name) + "</option>").join("") +
+    "</select>";
+}
+
 function netmaskFromCidr(addr) {
   const m = String(addr || "").match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)\/(\d+)$/);
   if (!m) return "-";
@@ -1067,9 +1074,13 @@ function renderDhcpServer(tab) {
   const servers = S.dhcpServers || [];
   const leases = S.leases || [];
   const networks = S.dhcpNetworks || [];
+  const options = S.dhcpOptions || [];
+  const optionSets = S.dhcpOptionSets || [];
+  const relays = S.dhcpRelays || [];
   const tabs = [
     { id: "server", label: "DHCP" }, { id: "networks", label: "Networks" },
-    { id: "leases", label: "Leases" }
+    { id: "options", label: "Options" }, { id: "option-sets", label: "Option Sets" },
+    { id: "leases", label: "Leases" }, { id: "relay", label: "Relay" }
   ];
   let activeTab = tab || "server";
   if (!tabs.some((t) => t.id === activeTab)) activeTab = "server";
@@ -1077,17 +1088,18 @@ function renderDhcpServer(tab) {
   let newOptions = [{ key: "dhcp-server", label: "DHCP Server" }];
   let status = servers.length + " items", actions;
   if (activeTab === "server") {
-    headers = ["Select", "Status", "Interface", "Lease Time", "Address Pool", ""];
+    headers = ["Select", "Status", "Interface", "Lease Time", "Address Pool", "Option Set", ""];
     rowsHtml = servers.map((s, n) => rowHtml([
-      esc(s.interface), esc(s.leaseTime || "") + "s", esc(s.pool)
+      esc(s.interface), esc(s.leaseTime || "") + "s", esc(s.pool), esc(s.optionSet || "")
     ], {
       index: s.i !== undefined ? s.i : n, disabled: !!s.disabled, noComment: true,
       flags: s.disabled ? "X" : "", flagsTitle: s.disabled ? "disabled" : ""
     })).join("");
   } else if (activeTab === "networks") {
-    headers = ["Select", "Status", "Comment", "Address", "Gateway", "DNS Server", "Domain", "NTP Server", ""];
+    headers = ["Select", "Status", "Comment", "Address", "Gateway", "DNS Server", "Domain", "NTP Server", "Option Set", ""];
     rowsHtml = networks.map((nw, n) => rowHtml([
-      esc(nw.address), esc(nw.gateway || ""), esc(nw.dns || ""), esc(nw.domain || ""), esc(nw.ntp || "")
+      esc(nw.address), esc(nw.gateway || ""), esc(nw.dns || ""), esc(nw.domain || ""), esc(nw.ntp || ""),
+      esc(nw.optionSet || "")
     ], {
       index: nw.i !== undefined ? nw.i : n, disabled: !!nw.disabled,
       flags: nw.disabled ? "X" : "", flagsTitle: nw.disabled ? "disabled" : "",
@@ -1096,6 +1108,42 @@ function renderDhcpServer(tab) {
     base = "/ip dhcp-server network";
     newOptions = [{ key: "dhcp-network", label: "Network" }];
     status = networks.length + " items";
+  } else if (activeTab === "options") {
+    headers = ["Select", "Status", "Comment", "Name", "Code", "Value", ""];
+    rowsHtml = options.map((o, n) => rowHtml([
+      esc(o.name), esc(o.code), esc(o.value || "")
+    ], {
+      index: o.i !== undefined ? o.i : n, disabled: !!o.disabled,
+      flags: o.disabled ? "X" : "", flagsTitle: o.disabled ? "disabled" : "",
+      comment: o.comment || ""
+    })).join("");
+    base = "/ip dhcp-server option";
+    newOptions = [{ key: "dhcp-option", label: "Option" }];
+    status = options.length + " items";
+  } else if (activeTab === "option-sets") {
+    headers = ["Select", "Status", "Comment", "Name", "Options", ""];
+    rowsHtml = optionSets.map((o, n) => rowHtml([
+      esc(o.name), esc(o.options || "")
+    ], {
+      index: o.i !== undefined ? o.i : n, disabled: !!o.disabled,
+      flags: o.disabled ? "X" : "", flagsTitle: o.disabled ? "disabled" : "",
+      comment: o.comment || ""
+    })).join("");
+    base = "/ip dhcp-server option sets";
+    newOptions = [{ key: "dhcp-option-set", label: "Option Set" }];
+    status = optionSets.length + " items";
+  } else if (activeTab === "relay") {
+    headers = ["Select", "Status", "Comment", "Name", "Interface", "DHCP Server", "Local Address", ""];
+    rowsHtml = relays.map((r, n) => rowHtml([
+      esc(r.name), esc(r.interface), esc(r.dhcpServer || ""), esc(r.localAddress || "")
+    ], {
+      index: r.i !== undefined ? r.i : n, disabled: !!r.disabled,
+      flags: r.disabled ? "X" : "", flagsTitle: r.disabled ? "disabled" : "",
+      comment: r.comment || ""
+    })).join("");
+    base = "/ip dhcp-relay";
+    newOptions = [{ key: "dhcp-relay", label: "DHCP Relay" }];
+    status = relays.length + " items";
   } else {
     headers = ["Select", "Status", "Address", "MAC Address", "Host Name", "Status", "Expires After", ""];
     rowsHtml = leases.map((l, n) => rowHtml([
@@ -1749,7 +1797,7 @@ const SEARCH_INDEX = [
   { title: "Pool", route: "pools", menu: "IP", desc: "IP address pools used by DHCP servers", keywords: "pool pools dhcp range ranges address" },
   { title: "ARP", route: "arp", menu: "IP", desc: "Kernel ARP table: IP, MAC, interface and complete flag", keywords: "arp neighbour neighbor mac" },
   { title: "DNS", route: "dns/settings", menu: "IP", desc: "DNS server settings (IPv4/IPv6), allow-remote-requests, static records (A, AAAA, CNAME, NS, MX, TXT, PTR, SRV), upstream servers and cache", keywords: "dns cache resolver server static ipv6 ptr srv allow-remote-requests" },
-  { title: "DHCP Server", route: "dhcp-server/server", menu: "IP", desc: "DHCP servers, networks, leases and static leases", keywords: "dhcp server network lease pool gateway dns domain" },
+  { title: "DHCP Server", route: "dhcp-server/server", menu: "IP", desc: "DHCP servers, networks, options, option sets, relays and leases", keywords: "dhcp server network option option set relay lease pool gateway dns domain bootfile pxe" },
   { title: "DHCP Client", route: "dhcp-client/list", menu: "IP", desc: "DHCP clients and received address, gateway and DNS", keywords: "dhcp client" },
   { title: "Firewall", route: "firewall/filter", menu: "IP", desc: "Filter rules: chain, action, protocol, addresses, address lists, ports and interfaces", keywords: "firewall filter rules nat masquerade dst-nat address-list" },
   { title: "NAT", route: "firewall/nat", menu: "IP", desc: "NAT rules: chain, action, addresses, address lists, protocol, ports, interfaces, to-addresses and to-ports", keywords: "nat masquerade src-nat dst-nat port forwarding firewall" },
@@ -1927,13 +1975,30 @@ function addFormDef(key) {
     "dhcp-server": { title: "New DHCP Server", icon: "IP", action: "dhcp-server-add", fields:
       fItem("Interface", '<select name="iface">' + ifaceOptions("") + "</select>") +
       fItem("Address Pool", '<input type="text" name="pool" placeholder="lanpool" required>') +
-      fItem("Lease Time", '<input type="text" name="lease" value="10m">') },
+      fItem("Lease Time", '<input type="text" name="lease" value="10m">') +
+      fItem("Option Set", optionSetSelect("optSet")) },
     "dhcp-network": { title: "New DHCP Network", icon: "IP", action: "dhcp-network-add", fields:
       fItem("Address", '<input type="text" name="address" placeholder="192.168.88.0/24" required>') +
       fItem("Gateway", '<input type="text" name="gateway" placeholder="192.168.88.1">') +
       fItem("DNS Server", '<input type="text" name="dns" placeholder="192.168.88.1">') +
       fItem("Domain", '<input type="text" name="domain" placeholder="lan">') +
-      fItem("NTP Server", '<input type="text" name="ntp" placeholder="192.168.88.1">') },
+      fItem("NTP Server", '<input type="text" name="ntp" placeholder="192.168.88.1">') +
+      fItem("Option Set", optionSetSelect("optSet")) },
+    "dhcp-option": { title: "New DHCP Option", icon: "IP", action: "dhcp-option-add", fields:
+      fItem("Name", '<input type="text" name="name" placeholder="bootfile-url" required>') +
+      fItem("Code", '<input type="number" name="code" min="1" max="254" placeholder="66" required>') +
+      fItem("Value", '<input type="text" name="value" placeholder="tftp.lan or 0x0104c0a85801" required>') +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') },
+    "dhcp-option-set": { title: "New DHCP Option Set", icon: "IP", action: "dhcp-option-set-add", fields:
+      fItem("Name", '<input type="text" name="name" placeholder="pxe-boot" required>') +
+      fItem("Options", '<input type="text" name="options" placeholder="bootfile-url,bootfile-name" required>') +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') },
+    "dhcp-relay": { title: "New DHCP Relay", icon: "IP", action: "dhcp-relay-add", fields:
+      fItem("Name", '<input type="text" name="name" placeholder="relay-lan" required>') +
+      fItem("Interface", '<select name="iface">' + ifaceOptions("") + "</select>") +
+      fItem("DHCP Server", '<input type="text" name="server" placeholder="10.0.0.2" required>') +
+      fItem("Local Address", '<input type="text" name="local" placeholder="10.0.0.1">') +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') },
     "dhcp-lease": { title: "New Static Lease", icon: "IP", action: "dhcp-lease-add", fields:
       fItem("Address", '<input type="text" name="address" placeholder="192.168.88.100" required>') +
       fItem("MAC Address", '<input type="text" name="mac" placeholder="52:54:00:aa:bb:cc" required>') +
@@ -2364,13 +2429,25 @@ async function handleForm(form) {
   } else if (action === "dhcp-server-add") {
     cmd = "/ip dhcp-server add interface=" + q(d.iface) + " pool=" + q(d.pool) +
       " gateway=" + q(d.gateway || "") + " dns-server=" + q(d.dns || "") +
+      (d.optSet ? " dhcp-option-set=" + q(d.optSet) : "") +
       " lease-time=" + q(d.lease || "10m");
   } else if (action === "dhcp-network-add") {
     cmd = "/ip dhcp-server network add address=" + q(d.address) +
       (d.gateway ? " gateway=" + q(d.gateway) : "") +
       (d.dns ? " dns-server=" + q(d.dns) : "") +
       (d.domain ? " domain=" + q(d.domain) : "") +
-      (d.ntp ? " ntp-server=" + q(d.ntp) : "");
+      (d.ntp ? " ntp-server=" + q(d.ntp) : "") +
+      (d.optSet ? " dhcp-option-set=" + q(d.optSet) : "");
+  } else if (action === "dhcp-option-add") {
+    cmd = "/ip dhcp-server option add name=" + q(d.name) + " code=" + q(d.code) +
+      " value=" + q(d.value) + (d.comment ? " comment=" + q(d.comment) : "");
+  } else if (action === "dhcp-option-set-add") {
+    cmd = "/ip dhcp-server option sets add name=" + q(d.name) + " options=" + q(d.options) +
+      (d.comment ? " comment=" + q(d.comment) : "");
+  } else if (action === "dhcp-relay-add") {
+    cmd = "/ip dhcp-relay add name=" + q(d.name) + " interface=" + q(d.iface) +
+      " dhcp-server=" + q(d.server) + (d.local ? " local-address=" + q(d.local) : "") +
+      (d.comment ? " comment=" + q(d.comment) : "");
   } else if (action === "dhcp-lease-add") {
     cmd = "/ip dhcp-server lease add address=" + q(d.address) + " mac-address=" + q(d.mac) +
       (d.hostname ? " hostname=" + q(d.hostname) : "");

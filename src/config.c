@@ -162,6 +162,15 @@ static void cleanup_iface_refs(const char *name)
             i++;
         }
     }
+    for (i = 0; i < g_cfg.ndhcp_relays; ) {
+        if (!strcmp(g_cfg.dhcp_relays[i].interface, name)) {
+            for (j = i; j + 1 < g_cfg.ndhcp_relays; j++)
+                g_cfg.dhcp_relays[j] = g_cfg.dhcp_relays[j + 1];
+            g_cfg.ndhcp_relays--;
+        } else {
+            i++;
+        }
+    }
 }
 
 void config_del_if(rw_iface *ifp)
@@ -393,6 +402,12 @@ static void reset_keep_physical(void)
     g_cfg.naddr_list = 0;
     g_cfg.ndhcp_servers = 0;
     g_cfg.ndhcp_networks = 0;
+    g_cfg.ndhcp_options = 0;
+    g_cfg.ndhcp_option_sets = 0;
+    g_cfg.ndhcp_relays = 0;
+    memset(g_cfg.dhcp_options, 0, sizeof(g_cfg.dhcp_options));
+    memset(g_cfg.dhcp_option_sets, 0, sizeof(g_cfg.dhcp_option_sets));
+    memset(g_cfg.dhcp_relays, 0, sizeof(g_cfg.dhcp_relays));
     g_cfg.ndhcp_clients = 0;
     g_cfg.nleases = 0;
     g_cfg.npools = 0;
@@ -1367,12 +1382,32 @@ void config_export(FILE *out)
         export_comment(out, p->comment);
         fprintf(out, "\n");
     }
+    for (i = 0; i < g_cfg.ndhcp_options; i++) {
+        rw_dhcp_option *o = &g_cfg.dhcp_options[i];
+        fprintf(out, "/ip dhcp-server option add name=\"%s\" code=%d",
+                o->name, o->code);
+        export_kv(out, "value", o->value);
+        if (o->disabled)
+            fprintf(out, " disabled=yes");
+        export_comment(out, o->comment);
+        fprintf(out, "\n");
+    }
+    for (i = 0; i < g_cfg.ndhcp_option_sets; i++) {
+        rw_dhcp_option_set *os = &g_cfg.dhcp_option_sets[i];
+        fprintf(out, "/ip dhcp-server option sets add name=\"%s\" options=\"%s\"",
+                os->name, os->options);
+        if (os->disabled)
+            fprintf(out, " disabled=yes");
+        export_comment(out, os->comment);
+        fprintf(out, "\n");
+    }
     for (i = 0; i < g_cfg.ndhcp_servers; i++) {
         rw_dhcp_server *s = &g_cfg.dhcp_servers[i];
         fprintf(out, "/ip dhcp-server add interface=\"%s\" pool=\"%s\"",
                 s->interface, s->pool);
         export_kv(out, "gateway", s->gateway);
         export_kv(out, "dns-server", s->dns_server);
+        export_kv(out, "dhcp-option-set", s->dhcp_option_set);
         fprintf(out, " lease-time=%d", s->lease_time);
         if (s->disabled)
             fprintf(out, " disabled=yes");
@@ -1385,9 +1420,21 @@ void config_export(FILE *out)
         export_kv(out, "dns-server", n->dns_server);
         export_kv(out, "domain", n->domain);
         export_kv(out, "ntp-server", n->ntp_server);
+        export_kv(out, "dhcp-option-set", n->dhcp_option_set);
         if (n->disabled)
             fprintf(out, " disabled=yes");
         export_comment(out, n->comment);
+        fprintf(out, "\n");
+    }
+    for (i = 0; i < g_cfg.ndhcp_relays; i++) {
+        rw_dhcp_relay *r = &g_cfg.dhcp_relays[i];
+        fprintf(out, "/ip dhcp-relay add name=\"%s\" interface=\"%s\"",
+                r->name, r->interface);
+        export_kv(out, "dhcp-server", r->dhcp_server);
+        export_kv(out, "local-address", r->local_address);
+        if (r->disabled)
+            fprintf(out, " disabled=yes");
+        export_comment(out, r->comment);
         fprintf(out, "\n");
     }
     for (i = 0; i < g_cfg.nleases; i++) {

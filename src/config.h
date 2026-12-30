@@ -20,6 +20,9 @@
 #define RW_MAX_DHCP_SERVER 8
 #define RW_MAX_DHCP_NETWORK 16
 #define RW_MAX_DHCP_CLIENT 8
+#define RW_MAX_DHCP_OPTION 32
+#define RW_MAX_DHCP_OPTION_SET 16
+#define RW_MAX_DHCP_RELAY 8
 #define RW_MAX_LEASE 128
 #define RW_MAX_DNS_SERVERS 4
 #define RW_MAX_DNS_CACHE 128
@@ -232,6 +235,7 @@ typedef struct {
     char pool[64];
     char gateway[64];
     char dns_server[64];
+    char dhcp_option_set[256];
     int lease_time;
     int disabled;
 } rw_dhcp_server;
@@ -242,9 +246,38 @@ typedef struct {
     char dns_server[128];
     char domain[64];
     char ntp_server[64];
+    char dhcp_option_set[256];
     int disabled;
     char comment[128];
 } rw_dhcp_network;
+
+/* /ip dhcp-server option: custom DHCP option (code 1..254).
+ * value is either literal text or 0x-prefixed hex bytes. */
+typedef struct {
+    char name[64];
+    int code;
+    char value[520];
+    int disabled;
+    char comment[128];
+} rw_dhcp_option;
+
+/* /ip dhcp-server option sets: comma-separated option names. */
+typedef struct {
+    char name[64];
+    char options[256];
+    int disabled;
+    char comment[128];
+} rw_dhcp_option_set;
+
+/* /ip dhcp-relay: forwarding agent between clients and a DHCP server. */
+typedef struct {
+    char name[64];
+    char interface[64];
+    char dhcp_server[64];
+    char local_address[64];
+    int disabled;
+    char comment[128];
+} rw_dhcp_relay;
 
 typedef struct {
     char interface[64];
@@ -375,6 +408,12 @@ typedef struct {
     int ndhcp_servers;
     rw_dhcp_network dhcp_networks[RW_MAX_DHCP_NETWORK];
     int ndhcp_networks;
+    rw_dhcp_option dhcp_options[RW_MAX_DHCP_OPTION];
+    int ndhcp_options;
+    rw_dhcp_option_set dhcp_option_sets[RW_MAX_DHCP_OPTION_SET];
+    int ndhcp_option_sets;
+    rw_dhcp_relay dhcp_relays[RW_MAX_DHCP_RELAY];
+    int ndhcp_relays;
     rw_dhcp_client dhcp_clients[RW_MAX_DHCP_CLIENT];
     int ndhcp_clients;
     rw_lease leases[RW_MAX_LEASE];

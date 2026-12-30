@@ -38,8 +38,11 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 | Herramientas | `/tool traceroute`, `/tool dns-lookup`, `/tool wol` | Funciona: traceroute UDP+ICMP por saltos (errores ICMP leídos por `IP_RECVERR`, no requiere root), consultas DNS A/AAAA/CNAME/MX/NS/PTR/SRV/TXT/ANY contra los servidores configurados o `server=IP[:puerto]`, y Wake-on-LAN por interfaz/dirección |
 | Scheduler | `/system scheduler add/set/remove/enable/disable/print` | Funciona: intervalo compuesto (`1m30s`, `1d2h`, `w`), `on-event` ejecutado cada segundo por un hilo en segundo plano (log topic `scheduler`, `runs`/`last-run`/`next-run`), `export`/`import` |
 | Pools | `/ip pool add/set/remove/enable/disable/print` | Funciona; el servidor DHCP los usa por nombre |
-| DHCP servidor | `/ip dhcp-server add/set/remove/enable/disable/print` | Funciona (UDP 67/68 real); `address-pool` y `pool` aceptados |
-| Redes DHCP | `/ip dhcp-server network add/set/remove/enable/disable/print` | Funciona; gateway, DNS múltiple, dominio y NTP por subred |
+| DHCP servidor | `/ip dhcp-server add/set/remove/enable/disable/print` | Funciona (UDP 67/68 real); `address-pool` y `pool` aceptados, `dhcp-option-set=` |
+| Redes DHCP | `/ip dhcp-server network add/set/remove/enable/disable/print` | Funciona; gateway, DNS múltiple, dominio y NTP por subred, `dhcp-option-set=` |
+| Opciones DHCP | `/ip dhcp-server option add/set/remove/enable/disable/print` | Funciona (v0.27.0): `name`, `code` 1..254, `value` texto (≤255) o `0x` hex de bytes pares, `comment`, `disabled`; se emiten en Offer/Ack tras las estándar (sin códigos estándar, deshabilitadas ni duplicados, máx. 312 bytes) |
+| Option sets DHCP | `/ip dhcp-server option sets add/set/remove/enable/disable/print` | Funciona (v0.27.0): `name`, `options` lista CSV de opciones existentes, `comment`, `disabled`; referenciables desde `/ip dhcp-server` y `/ip dhcp-server network` con `dhcp-option-set=`; renombrar actualiza referencias y no se borra si está en uso |
+| Relay DHCP | `/ip dhcp-relay add/set/remove/enable/disable/print` | Funciona (v0.27.0): `name`, `interface` (lado cliente), `dhcp-server` IPv4, `local-address` opcional (si falta, IPv4 de la interfaz), `comment`, `disabled`; reenvía cliente→servidor con `giaddr`/`hops+1` y servidor→cliente (broadcast si flag o `ciaddr` 0, si no unicast); feature `dhcp-server` |
 | Leases DHCP | `/ip dhcp-server lease add/remove/print` | Funciona; acepta `mac-address=`. Una lease añadida a mano es una **reserva estática** que no caduca (`expires=0` = nunca, flag `S`, `status="static"`, `expires-after="never"`, se exporta sin `expires=`) y el servidor la entrega siempre, incluso fuera del pool; con `expires=<unix>` explícito se comporta como lease dinámica (`D`/`X`, `bound`/`expired`) |
 | Salida | `print detail`, `print where clave=valor`, `print where clave~texto` | Funciona en menús con tabla; una condición por consulta |
 | DHCP cliente | `/ip dhcp-client add/set/remove/enable/disable/print` | Funciona; aplica IP, ruta y DNS |
@@ -47,7 +50,7 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 | DNS estático | `/ip dns static add/set/remove/enable/disable/print` | Funciona (v0.26.0) en UDP/TCP IPv4 e IPv6; tipos A, AAAA, CNAME, NS, MX, TXT, PTR (nombre inverso → host) y SRV (`address="<prioridad> <peso> <puerto> <target>"`), ANY devuelve todo, wildcard `*.` simple y NODATA si el nombre existe sin ese tipo |
 | NTP | `/system ntp client set/print`, `/system ntp server set/print/enable/disable`, `/system clock` | Funciona (v0.26.0): cliente SNTP UDP 123 (servidores IPv4 o IPv6) que fija el reloj y servidor NTPv4 real en UDP 123 IPv4+IPv6 (respuesta modo 4 de 48 bytes, stratum del cliente sincronizado o 3 local con `LOCL`, originate ecoado, contador de peticiones en `/api/state` y web System → NTP Server) |
 | ARP | `/ip arp print` | Funciona (tabla del kernel, solo lectura) |
-| Gestión web | login, menú, tablas, formularios y terminal en TCP 80 | Funciona; **copia visual exacta de WebFig 7.17** y solo con funciones reales (shell, sidebar reducida a Search/Interfaces/Bridge/IP/System/Log/Tools, login real, Quick Set 900 px, tablas `.wndw`/`.table`, formularios y panel derecho). Backend real en Interfaces (Interface/Ethernet/VLAN), Bridge (Bridge/Ports), Addresses, Route List (Comment, Dst. Address, Gateway, Distance, Check Gateway, Interface; alta con Blackhole), IPv6 (Addresses/Routes/Neighbors/Firewall), IP Pool, ARP, DHCP Server (DHCP/Networks/Leases), DHCP Client, DNS (Settings/Static/Cache), Firewall (Filter Rules/NAT/Address Lists), Users, Log, Tools → Ping, System (Backup, Export, Identity, License, Logging, NTP Client, NTP Server, Password, Resources, Scheduler, SNMP, Update, Users) y Terminal. Sin menús ni pestañas vacías |
+| Gestión web | login, menú, tablas, formularios y terminal en TCP 80 | Funciona; **copia visual exacta de WebFig 7.17** y solo con funciones reales (shell, sidebar reducida a Search/Interfaces/Bridge/IP/System/Log/Tools, login real, Quick Set 900 px, tablas `.wndw`/`.table`, formularios y panel derecho). Backend real en Interfaces (Interface/Ethernet/VLAN), Bridge (Bridge/Ports), Addresses, Route List (Comment, Dst. Address, Gateway, Distance, Check Gateway, Interface; alta con Blackhole), IPv6 (Addresses/Routes/Neighbors/Firewall), IP Pool, ARP, DHCP Server (DHCP/Networks/Option/Option Sets/Relay/Leases), DHCP Client, DNS (Settings/Static/Cache), Firewall (Filter Rules/NAT/Address Lists), Users, Log, Tools → Ping, System (Backup, Export, Identity, License, Logging, NTP Client, NTP Server, Password, Resources, Scheduler, SNMP, Update, Users) y Terminal. Sin menús ni pestañas vacías |
 | API HTTP | `/api/state`, `/api/exec`, `/api/export` | Funciona con sesión por cookie; `/api/exec` devuelve `output`; estado completo sin secretos |
 
 ## Parcial o limitado
@@ -100,7 +103,10 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
   `full` aún se comportan igual (sin permisos por comando).
 - **DHCP servidor**: una red por subred (gana la habilitada de prefijo más
   específico), DNS múltiple/dominio/NTP vía opciones 6/15/42, un pool por
-  servidor; sin relay, sin option sets ni bootfile/PXE.
+  servidor. Opciones personalizadas y option sets (v0.27.0) permiten PXE/bootfile
+  (66/67) y otras opciones; el relay DHCP es una entrada independiente
+  (`/ip dhcp-relay`) con sockets propios por entrada. Sin detección de conflictos
+  ni estados `offered`/`waiting`, y los leases no persisten entre reinicios.
 - **DHCP cliente**: un cliente por interfaz en la práctica; no negocia NTP ni
   otros options; el DNS estático tiene prioridad sobre el dinámico.
 - **Salida CLI**: `print where` acepta una sola condición (`clave=valor` o

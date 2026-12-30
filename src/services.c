@@ -1421,11 +1421,58 @@ static int dhcp_pack_ip_list(const char *list, uint8_t *out, int max)
     return count;
 }
 
+static int dhcp_std_opt_code(int code)
+{
+    switch (code) {
+    case 1: case 3: case 6: case 12: case 15: case 28:
+    case 42: case 51: case 53: case 54: case 58: case 59:
+        return 1;
+    }
+    return 0;
+}
+
+/* Decode a configured option value: 0x-prefixed hex bytes or literal text. */
+static int dhcp_option_bytes(const char *value, uint8_t *out, int *outn)
+{
+    size_t len;
+
+    if (value == NULL || value[0] == '\0')
+        return -1;
+    len = strlen(value);
+    if (value[0] == '0' && (value[1] == 'x' || value[1] == 'X')) {
+        size_t i, hex = len - 2;
+        if (hex < 2 || hex % 2 != 0 || hex / 2 > 255)
+            return -1;
+        for (i = 0; i < hex; i++) {
+            unsigned char c = (unsigned char)value[2 + i];
+            if (!isxdigit(c))
+                return -1;
+        }
+        for (i = 0; i < hex / 2; i++) {
+            unsigned int b = 0;
+            char pair[3];
+            pair[0] = value[2 + i * 2];
+            pair[1] = value[3 + i * 2];
+            pair[2] = '\0';
+            sscanf(pair, "%2x", &b);
+            out[i] = (uint8_t)b;
+        }
+        *outn = (int)(hex / 2);
+        return 0;
+    }
+    if (len > 255)
+        return -1;
+    memcpy(out, value, len);
+    *outn = (int)len;
+    return 0;
+}
+
 static int dhcp_send_reply(int fd, const struct dhcp_msg *req, int reqlen,
                            uint8_t type, uint32_t yiaddr, uint32_t server,
                            uint32_t mask, uint32_t gateway, const char *dns_list,
                            const char *domain, const char *ntp_list,
-                           int lease_time, const char *hostname)
+                           int lease_time, const char *hostname,
+                           const rw_dhcp_option *opts, int nopts)
 {
     struct dhcp_msg rep;
     struct sockaddr_in dst;
@@ -1473,6 +1520,32 @@ static int dhcp_send_reply(int fd, const struct dhcp_msg *req, int reqlen,
         if (hostname != NULL && hostname[0] != '\0')
             n = opt_put_bytes(rep.options, n, 12, hostname,
                               (uint8_t)strlen(hostname));
+        if (opts != NULL) {
+            int oi, oj;
+            for (oi = 0; oi < nopts; oi++) {
+                uint8_t bytes[256];
+                int blen = 0, dup = 0;
+
+                if (opts[oi].disabled || opts[oi].code < 1 || opts[oi].code > 254)
+                    continue;
+                if (dhcp_std_opt_code(opts[oi].code))
+                    continue;
+                for (oj = 0; oj < oi; oj++) {
+                    if (!opts[oj].disabled && opts[oj].code == opts[oi].code) {
+                        dup = 1;
+                        break;
+                    }
+                }
+                if (dup)
+                    continue;
+                if (dhcp_option_bytes(opts[oi].value, bytes, &blen) != 0 || blen <= 0)
+                    continue;
+                if (n + 2 + blen + 1 > 312)
+                    break;
+                n = opt_put_bytes(rep.options, n, (uint8_t)opts[oi].code,
+                                  bytes, (uint8_t)blen);
+            }
+        }
     }
     if (n + 1 <= 312)
         rep.options[n++] = 255;
@@ -1643,6 +1716,65 @@ static void lease_release(const unsigned char mac[6])
     config_unlock();
 }
 
+/* Resolve option set names (comma separated) into option copies. Must be
+ * called with config_lock held. */
+static int dhcp_collect_options(const char *setnames, rw_dhcp_option *out,
+                                int nout)
+{
+    char tmp[256];
+    char *p, *save = NULL;
+    int n = 0;
+
+    if (setnames == NULL || setnames[0] == '\0')
+        return 0;
+    rw_strlcpy(tmp, setnames, sizeof(tmp));
+    for (p = strtok_r(tmp, ",", &save); p != NULL;
+         p = strtok_r(NULL, ",", &save)) {
+        char tmp2[256];
+        char *q, *save2 = NULL;
+        rw_dhcp_option_set *os = NULL;
+        int si;
+
+        rw_trim(p);
+        if (!p[0])
+            continue;
+        for (si = 0; si < g_cfg.ndhcp_option_sets; si++) {
+            if (!strcmp(g_cfg.dhcp_option_sets[si].name, p)) {
+                if (!g_cfg.dhcp_option_sets[si].disabled)
+                    os = &g_cfg.dhcp_option_sets[si];
+                break;
+            }
+        }
+        if (os == NULL)
+            continue;
+        rw_strlcpy(tmp2, os->options, sizeof(tmp2));
+        for (q = strtok_r(tmp2, ",", &save2); q != NULL;
+             q = strtok_r(NULL, ",", &save2)) {
+            int oi, dup = 0;
+            rw_trim(q);
+            if (!q[0])
+                continue;
+            for (oi = 0; oi < g_cfg.ndhcp_options; oi++) {
+                if (!strcmp(g_cfg.dhcp_options[oi].name, q)) {
+                    int k;
+                    if (g_cfg.dhcp_options[oi].disabled)
+                        break;
+                    for (k = 0; k < n; k++) {
+                        if (!strcmp(out[k].name, q)) {
+                            dup = 1;
+                            break;
+                        }
+                    }
+                    if (!dup && n < nout)
+                        out[n++] = g_cfg.dhcp_options[oi];
+                    break;
+                }
+            }
+        }
+    }
+    return n;
+}
+
 static void dhcp_handle_server(int fd, const rw_dhcp_server *srv,
                                const char *osname, uint32_t server_ip,
                                int prefix, const struct dhcp_msg *req,
@@ -1661,6 +1793,8 @@ static void dhcp_handle_server(int fd, const rw_dhcp_server *srv,
     rw_dhcp_network net;
     int have_net = 0, best_prefix = -1, ni;
     int lease_time = srv->lease_time > 0 ? srv->lease_time : 3600;
+    rw_dhcp_option opts[RW_MAX_DHCP_OPTION];
+    int nopts = 0;
 
     if (type == 0 || req->op != 1 || req->hlen != 6)
         return;
@@ -1693,6 +1827,11 @@ static void dhcp_handle_server(int fd, const rw_dhcp_server *srv,
             have_net = 1;
         }
     }
+    nopts = dhcp_collect_options(srv->dhcp_option_set, opts,
+                                 RW_MAX_DHCP_OPTION);
+    if (have_net)
+        nopts += dhcp_collect_options(net.dhcp_option_set, opts + nopts,
+                                      RW_MAX_DHCP_OPTION - nopts);
     config_unlock();
     fmt_ip(server_ip, server_str, sizeof(server_str));
     gateway = server_ip;
@@ -1727,7 +1866,8 @@ static void dhcp_handle_server(int fd, const rw_dhcp_server *srv,
         ip = pick_lease(mac, requested, start, end, server_ip, prefix);
         if (ip != 0)
             dhcp_send_reply(fd, req, reqlen, 2, ip, server_ip, mask, gateway,
-                            dns_buf, domain_buf, ntp_buf, lease_time, hostname);
+                            dns_buf, domain_buf, ntp_buf, lease_time, hostname,
+                            opts, nopts);
         return;
     }
     if (type == 3) {
@@ -1740,11 +1880,13 @@ static void dhcp_handle_server(int fd, const rw_dhcp_server *srv,
         ip = pick_lease(mac, requested, start, end, server_ip, prefix);
         if (ip == 0 || (requested != 0 && requested != ip)) {
             dhcp_send_reply(fd, req, reqlen, 6, 0, server_ip, mask, gateway,
-                            dns_buf, domain_buf, ntp_buf, lease_time, hostname);
+                            dns_buf, domain_buf, ntp_buf, lease_time, hostname,
+                            opts, nopts);
             return;
         }
         dhcp_send_reply(fd, req, reqlen, 5, ip, server_ip, mask, gateway,
-                        dns_buf, domain_buf, ntp_buf, lease_time, hostname);
+                        dns_buf, domain_buf, ntp_buf, lease_time, hostname,
+                        opts, nopts);
         {
             char ipstr[32], err[128];
             fmt_ip(ip, ipstr, sizeof(ipstr));
@@ -1896,6 +2038,242 @@ static void *dhcp_server_thread(void *arg)
                 continue;
             dhcp_handle_server(pfds[i].fd, &srvs[s], osnames[s], server_ip,
                                prefix, &req, (int)r);
+        }
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* DHCP relay                                                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int cfd; /* client-facing socket bound to <iface>:67 */
+    int sfd; /* server-facing socket bound to <giaddr>:67 */
+    char key[256];
+} relay_sock;
+
+typedef struct {
+    char name[64];
+    char osname[64];
+    char server_str[32];
+    struct in_addr server_be;
+    uint32_t giaddr; /* host order */
+    char key[256];
+} relay_rt;
+
+static relay_sock g_relay_socks[RW_MAX_DHCP_RELAY];
+
+static int relay_open_sockets(const relay_rt *rc, int *cfd_out, int *sfd_out)
+{
+    struct sockaddr_in addr;
+    int cfd, sfd, one = 1;
+
+    cfd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (cfd < 0)
+        return -1;
+    setsockopt(cfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(cfd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+    if (net_socket_bind_device(cfd, rc->osname) != 0) {
+        close(cfd);
+        return -1;
+    }
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(DHCP_SERVER_PORT);
+    if (bind(cfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(cfd);
+        return -1;
+    }
+
+    sfd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sfd < 0) {
+        close(cfd);
+        return -1;
+    }
+    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(sfd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(rc->giaddr);
+    addr.sin_port = htons(DHCP_SERVER_PORT);
+    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(sfd);
+        close(cfd);
+        return -1;
+    }
+    *cfd_out = cfd;
+    *sfd_out = sfd;
+    return 0;
+}
+
+static void *dhcp_relay_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        relay_rt rts[RW_MAX_DHCP_RELAY];
+        int n = 0, i, j;
+        int used[RW_MAX_DHCP_RELAY] = { 0 };
+        struct pollfd pfds[RW_MAX_DHCP_RELAY * 2];
+        int pslot[RW_MAX_DHCP_RELAY * 2];
+        int pkind[RW_MAX_DHCP_RELAY * 2];
+        int prt[RW_MAX_DHCP_RELAY * 2];
+        int nfds = 0;
+
+        config_lock();
+        if (license_has_feature("dhcp-server")) {
+            for (i = 0; i < g_cfg.ndhcp_relays && n < RW_MAX_DHCP_RELAY; i++) {
+                rw_dhcp_relay *r = &g_cfg.dhcp_relays[i];
+                rw_iface *ifp;
+                uint32_t la = 0;
+
+                if (r->disabled)
+                    continue;
+                ifp = config_find_if(r->interface);
+                if (ifp == NULL)
+                    continue;
+                memset(&rts[n], 0, sizeof(rts[n]));
+                rw_strlcpy(rts[n].name, r->name, sizeof(rts[n].name));
+                rw_strlcpy(rts[n].osname, ifp->osname, sizeof(rts[n].osname));
+                rw_strlcpy(rts[n].server_str, r->dhcp_server,
+                           sizeof(rts[n].server_str));
+                if (inet_pton(AF_INET, r->dhcp_server, &rts[n].server_be) != 1)
+                    continue;
+                if (r->local_address[0] &&
+                    rw_parse_ipv4(r->local_address, &la) == 0)
+                    rts[n].giaddr = la;
+                n++;
+            }
+        }
+        config_unlock();
+
+        /* Resolve giaddr from the relay interface when no local-address is set. */
+        for (i = 0; i < n; ) {
+            uint32_t ip;
+            int prefix;
+            char gi[32], key[256];
+
+            if (rts[i].giaddr == 0) {
+                if (net_iface_ipv4(rts[i].osname, &ip, &prefix) != 0) {
+                    memmove(&rts[i], &rts[i + 1],
+                            sizeof(rts[i]) * (size_t)(n - i - 1));
+                    n--;
+                    continue;
+                }
+                rts[i].giaddr = ip;
+            }
+            fmt_ip(rts[i].giaddr, gi, sizeof(gi));
+            snprintf(key, sizeof(key), "%s|%s|%s", rts[i].osname, gi,
+                     rts[i].server_str);
+            rw_strlcpy(rts[i].key, key, sizeof(rts[i].key));
+            i++;
+        }
+
+        for (i = 0; i < n; i++) {
+            int found = -1;
+
+            for (j = 0; j < RW_MAX_DHCP_RELAY; j++) {
+                if (g_relay_socks[j].cfd >= 0 &&
+                    !strcmp(g_relay_socks[j].key, rts[i].key)) {
+                    found = j;
+                    break;
+                }
+            }
+            if (found < 0) {
+                for (j = 0; j < RW_MAX_DHCP_RELAY; j++) {
+                    if (g_relay_socks[j].cfd < 0) {
+                        int cfd, sfd;
+                        if (relay_open_sockets(&rts[i], &cfd, &sfd) == 0) {
+                            g_relay_socks[j].cfd = cfd;
+                            g_relay_socks[j].sfd = sfd;
+                            rw_strlcpy(g_relay_socks[j].key, rts[i].key,
+                                       sizeof(g_relay_socks[j].key));
+                            found = j;
+                            rw_log(0, "dhcp",
+                                   "relay %s listening on %s -> %s",
+                                   rts[i].name, rts[i].osname,
+                                   rts[i].server_str);
+                        }
+                        break;
+                    }
+                }
+            }
+            if (found >= 0) {
+                used[found] = 1;
+                pslot[nfds] = found;
+                prt[nfds] = i;
+                pkind[nfds] = 0;
+                pfds[nfds].fd = g_relay_socks[found].cfd;
+                pfds[nfds].events = POLLIN;
+                nfds++;
+                pslot[nfds] = found;
+                prt[nfds] = i;
+                pkind[nfds] = 1;
+                pfds[nfds].fd = g_relay_socks[found].sfd;
+                pfds[nfds].events = POLLIN;
+                nfds++;
+            }
+        }
+        for (j = 0; j < RW_MAX_DHCP_RELAY; j++) {
+            if (g_relay_socks[j].cfd >= 0 && !used[j]) {
+                close(g_relay_socks[j].cfd);
+                close(g_relay_socks[j].sfd);
+                g_relay_socks[j].cfd = -1;
+                g_relay_socks[j].sfd = -1;
+                g_relay_socks[j].key[0] = '\0';
+            }
+        }
+        if (nfds == 0) {
+            sleep(1);
+            continue;
+        }
+        if (poll(pfds, (nfds_t)nfds, 1000) <= 0)
+            continue;
+        for (i = 0; i < nfds; i++) {
+            relay_rt *rc;
+            relay_sock *rs;
+            struct dhcp_msg msg;
+            struct sockaddr_in from, dst;
+            socklen_t fl;
+            ssize_t r;
+
+            if (!(pfds[i].revents & POLLIN))
+                continue;
+            rc = &rts[prt[i]];
+            rs = &g_relay_socks[pslot[i]];
+            for (;;) {
+                fl = sizeof(from);
+                r = recvfrom(pfds[i].fd, &msg, sizeof(msg), MSG_DONTWAIT,
+                             (struct sockaddr *)&from, &fl);
+                if (r < 240)
+                    break;
+                memset(&dst, 0, sizeof(dst));
+                dst.sin_family = AF_INET;
+                if (pkind[i] == 0) {
+                    if (msg.op != 1 || msg.giaddr != 0)
+                        continue;
+                    msg.giaddr = htonl(rc->giaddr);
+                    if (msg.hops < 16)
+                        msg.hops++;
+                    dst.sin_port = htons(DHCP_SERVER_PORT);
+                    dst.sin_addr = rc->server_be;
+                    sendto(rs->sfd, &msg, (size_t)r, 0,
+                           (struct sockaddr *)&dst, sizeof(dst));
+                } else {
+                    if (msg.op != 2)
+                        continue;
+                    if (ntohl(msg.giaddr) != rc->giaddr)
+                        continue;
+                    dst.sin_port = htons(DHCP_CLIENT_PORT);
+                    if ((ntohs(msg.flags) & 0x8000) || msg.ciaddr == 0)
+                        dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+                    else
+                        dst.sin_addr.s_addr = msg.ciaddr;
+                    sendto(rs->cfd, &msg, (size_t)r, 0,
+                           (struct sockaddr *)&dst, sizeof(dst));
+                }
+            }
         }
     }
     return NULL;
@@ -4531,7 +4909,13 @@ void services_start(void)
         g_srv_socks[i].fd = -1;
     for (int i = 0; i < RW_MAX_DHCP6_SERVER; i++)
         g_v6srv_socks[i].fd = -1;
+    for (int i = 0; i < RW_MAX_DHCP_RELAY; i++) {
+        g_relay_socks[i].cfd = -1;
+        g_relay_socks[i].sfd = -1;
+    }
     if (pthread_create(&t, NULL, dhcp_server_thread, NULL) == 0)
+        pthread_detach(t);
+    if (pthread_create(&t, NULL, dhcp_relay_thread, NULL) == 0)
         pthread_detach(t);
     if (pthread_create(&t, NULL, dhcp_client_thread, NULL) == 0)
         pthread_detach(t);

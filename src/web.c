@@ -772,6 +772,7 @@ static void state_dhcp(jbuf *b)
         json_key(b, "pool"); json_str(b, s->pool); jbuf_add(b, ",", 1);
         json_key(b, "gateway"); json_str(b, s->gateway); jbuf_add(b, ",", 1);
         json_key(b, "dns"); json_str(b, s->dns_server); jbuf_add(b, ",", 1);
+        json_key(b, "optionSet"); json_str(b, s->dhcp_option_set); jbuf_add(b, ",", 1);
         json_key(b, "leaseTime"); jbuf_printf(b, "%d", s->lease_time); jbuf_add(b, ",", 1);
         json_key(b, "disabled"); jbuf_add(b, s->disabled ? "true" : "false", s->disabled ? 4 : 5);
         jbuf_add(b, "}", 1);
@@ -790,8 +791,57 @@ static void state_dhcp(jbuf *b)
         json_key(b, "dns"); json_str(b, n->dns_server); jbuf_add(b, ",", 1);
         json_key(b, "domain"); json_str(b, n->domain); jbuf_add(b, ",", 1);
         json_key(b, "ntp"); json_str(b, n->ntp_server); jbuf_add(b, ",", 1);
+        json_key(b, "optionSet"); json_str(b, n->dhcp_option_set); jbuf_add(b, ",", 1);
         json_key(b, "comment"); json_str(b, n->comment); jbuf_add(b, ",", 1);
         json_key(b, "disabled"); jbuf_add(b, n->disabled ? "true" : "false", n->disabled ? 4 : 5);
+        jbuf_add(b, "}", 1);
+    }
+    jbuf_add(b, "],", 2);
+
+    jbuf_add(b, "\"dhcpOptions\":[", 15);
+    for (i = 0; i < g_cfg.ndhcp_options; i++) {
+        rw_dhcp_option *o = &g_cfg.dhcp_options[i];
+        if (i)
+            jbuf_add(b, ",", 1);
+        jbuf_add(b, "{", 1);
+        json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+        json_key(b, "name"); json_str(b, o->name); jbuf_add(b, ",", 1);
+        json_key(b, "code"); jbuf_printf(b, "%d", o->code); jbuf_add(b, ",", 1);
+        json_key(b, "value"); json_str(b, o->value); jbuf_add(b, ",", 1);
+        json_key(b, "comment"); json_str(b, o->comment); jbuf_add(b, ",", 1);
+        json_key(b, "disabled"); jbuf_add(b, o->disabled ? "true" : "false", o->disabled ? 4 : 5);
+        jbuf_add(b, "}", 1);
+    }
+    jbuf_add(b, "],", 2);
+
+    jbuf_add(b, "\"dhcpOptionSets\":[", 18);
+    for (i = 0; i < g_cfg.ndhcp_option_sets; i++) {
+        rw_dhcp_option_set *os = &g_cfg.dhcp_option_sets[i];
+        if (i)
+            jbuf_add(b, ",", 1);
+        jbuf_add(b, "{", 1);
+        json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+        json_key(b, "name"); json_str(b, os->name); jbuf_add(b, ",", 1);
+        json_key(b, "options"); json_str(b, os->options); jbuf_add(b, ",", 1);
+        json_key(b, "comment"); json_str(b, os->comment); jbuf_add(b, ",", 1);
+        json_key(b, "disabled"); jbuf_add(b, os->disabled ? "true" : "false", os->disabled ? 4 : 5);
+        jbuf_add(b, "}", 1);
+    }
+    jbuf_add(b, "],", 2);
+
+    jbuf_add(b, "\"dhcpRelays\":[", 14);
+    for (i = 0; i < g_cfg.ndhcp_relays; i++) {
+        rw_dhcp_relay *r = &g_cfg.dhcp_relays[i];
+        if (i)
+            jbuf_add(b, ",", 1);
+        jbuf_add(b, "{", 1);
+        json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+        json_key(b, "name"); json_str(b, r->name); jbuf_add(b, ",", 1);
+        json_key(b, "interface"); json_str(b, r->interface); jbuf_add(b, ",", 1);
+        json_key(b, "dhcpServer"); json_str(b, r->dhcp_server); jbuf_add(b, ",", 1);
+        json_key(b, "localAddress"); json_str(b, r->local_address); jbuf_add(b, ",", 1);
+        json_key(b, "comment"); json_str(b, r->comment); jbuf_add(b, ",", 1);
+        json_key(b, "disabled"); jbuf_add(b, r->disabled ? "true" : "false", r->disabled ? 4 : 5);
         jbuf_add(b, "}", 1);
     }
     jbuf_add(b, "],", 2);

@@ -2132,8 +2132,9 @@ static void print_dhcp_server_table(void)
 
         rw_fmt_duration((uint64_t)s->lease_time, lt, sizeof(lt));
         snprintf(det, sizeof(det),
-                 "interface=\"%s\" address-pool=\"%s\" lease-time=\"%s\" disabled=%s",
-                 s->interface, s->pool, lt, s->disabled ? "yes" : "no");
+                 "interface=\"%s\" address-pool=\"%s\" dhcp-option-set=\"%s\" lease-time=\"%s\" disabled=%s",
+                 s->interface, s->pool, s->dhcp_option_set, lt,
+                 s->disabled ? "yes" : "no");
         if (!detail_match(det))
             continue;
         if (g_print_detail) {
@@ -2160,9 +2161,10 @@ static void print_dhcp_network_table(void)
         char det[640];
 
         snprintf(det, sizeof(det),
-                 "address=\"%s\" gateway=\"%s\" dns-server=\"%s\" domain=\"%s\" ntp-server=\"%s\" disabled=%s",
+                 "address=\"%s\" gateway=\"%s\" dns-server=\"%s\" domain=\"%s\" ntp-server=\"%s\" dhcp-option-set=\"%s\" disabled=%s",
                  n->address, n->gateway, n->dns_server, n->domain,
-                 n->ntp_server, n->disabled ? "yes" : "no");
+                 n->ntp_server, n->dhcp_option_set,
+                 n->disabled ? "yes" : "no");
         if (!detail_match(det))
             continue;
         if (g_print_detail) {
@@ -2175,6 +2177,92 @@ static void print_dhcp_network_table(void)
                n->dns_server[0] ? n->dns_server : "-",
                n->domain[0] ? n->domain : "-",
                n->ntp_server[0] ? n->ntp_server : "-");
+    }
+}
+
+static void print_dhcp_option_table(void)
+{
+    int i;
+
+    printf("Flags: X - disabled\n");
+    if (!g_print_detail) {
+        printf("Columns: NAME, CODE, VALUE\n");
+        printf("%-3s %-3s %-16s %-5s %s\n", "#", "", "NAME", "CODE", "VALUE");
+    }
+    for (i = 0; i < g_cfg.ndhcp_options; i++) {
+        rw_dhcp_option *o = &g_cfg.dhcp_options[i];
+        char det[768];
+
+        snprintf(det, sizeof(det),
+                 "name=\"%s\" code=%d value=\"%s\" comment=\"%s\" disabled=%s",
+                 o->name, o->code, o->value, o->comment,
+                 o->disabled ? "yes" : "no");
+        if (!detail_match(det))
+            continue;
+        if (g_print_detail) {
+            printf("%-3d %-3s %s\n", i, o->disabled ? "X" : " ", det);
+            continue;
+        }
+        printf("%-3d %-3s %-16s %-5d %s\n", i,
+               o->disabled ? "X" : " ", o->name, o->code, o->value);
+    }
+}
+
+static void print_dhcp_option_set_table(void)
+{
+    int i;
+
+    printf("Flags: X - disabled\n");
+    if (!g_print_detail) {
+        printf("Columns: NAME, OPTIONS\n");
+        printf("%-3s %-3s %-16s %s\n", "#", "", "NAME", "OPTIONS");
+    }
+    for (i = 0; i < g_cfg.ndhcp_option_sets; i++) {
+        rw_dhcp_option_set *os = &g_cfg.dhcp_option_sets[i];
+        char det[512];
+
+        snprintf(det, sizeof(det),
+                 "name=\"%s\" options=\"%s\" comment=\"%s\" disabled=%s",
+                 os->name, os->options, os->comment,
+                 os->disabled ? "yes" : "no");
+        if (!detail_match(det))
+            continue;
+        if (g_print_detail) {
+            printf("%-3d %-3s %s\n", i, os->disabled ? "X" : " ", det);
+            continue;
+        }
+        printf("%-3d %-3s %-16s %s\n", i, os->disabled ? "X" : " ",
+               os->name, os->options);
+    }
+}
+
+static void print_dhcp_relay_table(void)
+{
+    int i;
+
+    printf("Flags: X - disabled\n");
+    if (!g_print_detail) {
+        printf("Columns: NAME, INTERFACE, DHCP-SERVER, LOCAL-ADDRESS\n");
+        printf("%-3s %-3s %-12s %-12s %-16s %s\n", "#", "", "NAME",
+               "INTERFACE", "DHCP-SERVER", "LOCAL-ADDRESS");
+    }
+    for (i = 0; i < g_cfg.ndhcp_relays; i++) {
+        rw_dhcp_relay *r = &g_cfg.dhcp_relays[i];
+        char det[512];
+
+        snprintf(det, sizeof(det),
+                 "name=\"%s\" interface=\"%s\" dhcp-server=\"%s\" local-address=\"%s\" comment=\"%s\" disabled=%s",
+                 r->name, r->interface, r->dhcp_server, r->local_address,
+                 r->comment, r->disabled ? "yes" : "no");
+        if (!detail_match(det))
+            continue;
+        if (g_print_detail) {
+            printf("%-3d %-3s %s\n", i, r->disabled ? "X" : " ", det);
+            continue;
+        }
+        printf("%-3d %-3s %-12s %-12s %-16s %s\n", i,
+               r->disabled ? "X" : " ", r->name, r->interface, r->dhcp_server,
+               r->local_address[0] ? r->local_address : "-");
     }
 }
 
@@ -2480,6 +2568,15 @@ int cmd_print(Menu *m, Args *a)
         return 0;
     case M_IP_DHCP_SERVER_NETWORK:
         print_dhcp_network_table();
+        return 0;
+    case M_IP_DHCP_SERVER_OPTION:
+        print_dhcp_option_table();
+        return 0;
+    case M_IP_DHCP_SERVER_OPTION_SET:
+        print_dhcp_option_set_table();
+        return 0;
+    case M_IP_DHCP_RELAY:
+        print_dhcp_relay_table();
         return 0;
     case M_IP_DHCP_CLIENT:
         print_dhcp_client_table();
@@ -4781,6 +4878,316 @@ static int parse_dns_list(const char *s, char out[][64], int *n)
     return 0;
 }
 
+static int dhcp_option_find(const char *name)
+{
+    int i;
+
+    for (i = 0; i < g_cfg.ndhcp_options; i++) {
+        if (!strcmp(g_cfg.dhcp_options[i].name, name))
+            return i;
+    }
+    return -1;
+}
+
+static int dhcp_option_set_find(const char *name)
+{
+    int i;
+
+    for (i = 0; i < g_cfg.ndhcp_option_sets; i++) {
+        if (!strcmp(g_cfg.dhcp_option_sets[i].name, name))
+            return i;
+    }
+    return -1;
+}
+
+static int dhcp_relay_find(const char *name)
+{
+    int i;
+
+    for (i = 0; i < g_cfg.ndhcp_relays; i++) {
+        if (!strcmp(g_cfg.dhcp_relays[i].name, name))
+            return i;
+    }
+    return -1;
+}
+
+/* A DHCP option value is literal text (1..255 bytes) or 0x-prefixed hex
+ * bytes (1..255 bytes). */
+static int dhcp_option_value_ok(const char *v)
+{
+    size_t len, i;
+
+    if (v == NULL || v[0] == '\0')
+        return 0;
+    len = strlen(v);
+    if (v[0] == '0' && (v[1] == 'x' || v[1] == 'X')) {
+        size_t hex = len - 2;
+        if (hex < 2 || hex % 2 != 0 || hex / 2 > 255)
+            return 0;
+        for (i = 2; i < len; i++) {
+            if (!isxdigit((unsigned char)v[i]))
+                return 0;
+        }
+        return 1;
+    }
+    return len <= 255;
+}
+
+static int name_in_csv(const char *list, const char *name)
+{
+    size_t nlen = strlen(name);
+
+    while (list != NULL && *list) {
+        const char *comma = strchr(list, ',');
+        size_t len = comma ? (size_t)(comma - list) : strlen(list);
+        while (len > 0 && isspace((unsigned char)*list)) {
+            list++;
+            len--;
+        }
+        while (len > 0 && isspace((unsigned char)list[len - 1]))
+            len--;
+        if (len == nlen && strncmp(list, name, nlen) == 0)
+            return 1;
+        list = comma ? comma + 1 : NULL;
+    }
+    return 0;
+}
+
+static void dhcp_list_replace(char *list, size_t cap, const char *oldn,
+                              const char *newn)
+{
+    char tmp[256], out[256];
+    char *p, *save = NULL;
+    size_t used = 0;
+
+    rw_strlcpy(tmp, list, sizeof(tmp));
+    out[0] = '\0';
+    for (p = strtok_r(tmp, ",", &save); p != NULL;
+         p = strtok_r(NULL, ",", &save)) {
+        const char *use;
+        rw_trim(p);
+        if (!p[0])
+            continue;
+        use = !strcmp(p, oldn) ? newn : p;
+        if (used + strlen(use) + 2 > sizeof(out))
+            break;
+        if (used)
+            out[used++] = ',';
+        strcpy(out + used, use);
+        used += strlen(use);
+    }
+    rw_strlcpy(list, out, cap);
+}
+
+/* Validate and normalize a comma-separated option name list. */
+static int dhcp_option_list_build(const char *s, char *out, size_t outn)
+{
+    char tmp[256];
+    char *p, *save = NULL;
+    size_t used = 0;
+
+    if (s == NULL || strlen(s) >= sizeof(tmp)) {
+        cli_fail("bad options list");
+        return -1;
+    }
+    rw_strlcpy(tmp, s, sizeof(tmp));
+    out[0] = '\0';
+    for (p = strtok_r(tmp, ",", &save); p != NULL;
+         p = strtok_r(NULL, ",", &save)) {
+        rw_trim(p);
+        if (p[0] == '\0') {
+            cli_fail("empty option name in options list");
+            return -1;
+        }
+        if (!is_valid_name(p, 63)) {
+            cli_fail("bad option name: %s", p);
+            return -1;
+        }
+        if (dhcp_option_find(p) < 0) {
+            cli_fail("no such DHCP option: %s", p);
+            return -1;
+        }
+        if (used + strlen(p) + 2 > outn) {
+            cli_fail("options list is too long");
+            return -1;
+        }
+        if (used)
+            out[used++] = ',';
+        strcpy(out + used, p);
+        used += strlen(p);
+    }
+    if (used == 0) {
+        cli_fail("options is required");
+        return -1;
+    }
+    return 0;
+}
+
+static int dhcp_option_set_ref_ok(const char *name)
+{
+    if (name == NULL || name[0] == '\0')
+        return 1;
+    if (dhcp_option_set_find(name) < 0) {
+        cli_fail("no such DHCP option set: %s", name);
+        return 0;
+    }
+    return 1;
+}
+
+static int add_dhcp_option(Args *a)
+{
+    const char *name = arg_get(a, "name");
+    const char *code_s = arg_get(a, "code");
+    const char *value = arg_get(a, "value");
+    const char *comment = arg_get(a, "comment");
+    char *end = NULL;
+    long code;
+    int ok, disabled;
+    rw_dhcp_option *o;
+
+    if (!is_valid_name(name, 63)) {
+        cli_fail("valid name is required (letters, digits, _ - .)");
+        return -1;
+    }
+    if (dhcp_option_find(name) >= 0) {
+        cli_fail("DHCP option %s already exists", name);
+        return -1;
+    }
+    if (code_s == NULL || code_s[0] == '\0') {
+        cli_fail("code is required");
+        return -1;
+    }
+    code = strtol(code_s, &end, 10);
+    if (end == code_s || *end != '\0' || code < 1 || code > 254) {
+        cli_fail("code must be an integer 1..254");
+        return -1;
+    }
+    if (value == NULL || value[0] == '\0') {
+        cli_fail("value is required");
+        return -1;
+    }
+    if (!dhcp_option_value_ok(value)) {
+        cli_fail("bad value: use literal text (max 255) or 0x-prefixed hex bytes");
+        return -1;
+    }
+    disabled = bool_value(a, "disabled", 0, &ok);
+    if (!ok)
+        return -1;
+    if (g_cfg.ndhcp_options >= RW_MAX_DHCP_OPTION) {
+        cli_fail("too many DHCP options");
+        return -1;
+    }
+    o = &g_cfg.dhcp_options[g_cfg.ndhcp_options++];
+    memset(o, 0, sizeof(*o));
+    rw_strlcpy(o->name, name, sizeof(o->name));
+    o->code = (int)code;
+    rw_strlcpy(o->value, value, sizeof(o->value));
+    if (comment)
+        rw_strlcpy(o->comment, comment, sizeof(o->comment));
+    o->disabled = disabled;
+    maybe_save();
+    return 0;
+}
+
+static int add_dhcp_option_set(Args *a)
+{
+    const char *name = arg_get(a, "name");
+    const char *options = arg_get(a, "options");
+    const char *comment = arg_get(a, "comment");
+    char norm[256];
+    int ok, disabled;
+    rw_dhcp_option_set *os;
+
+    if (!is_valid_name(name, 63)) {
+        cli_fail("valid name is required (letters, digits, _ - .)");
+        return -1;
+    }
+    if (dhcp_option_set_find(name) >= 0) {
+        cli_fail("DHCP option set %s already exists", name);
+        return -1;
+    }
+    if (options == NULL) {
+        cli_fail("options is required");
+        return -1;
+    }
+    if (options[0] == '\0') {
+        norm[0] = '\0';
+    } else if (dhcp_option_list_build(options, norm, sizeof(norm)) != 0) {
+        return -1;
+    }
+    disabled = bool_value(a, "disabled", 0, &ok);
+    if (!ok)
+        return -1;
+    if (g_cfg.ndhcp_option_sets >= RW_MAX_DHCP_OPTION_SET) {
+        cli_fail("too many DHCP option sets");
+        return -1;
+    }
+    os = &g_cfg.dhcp_option_sets[g_cfg.ndhcp_option_sets++];
+    memset(os, 0, sizeof(*os));
+    rw_strlcpy(os->name, name, sizeof(os->name));
+    rw_strlcpy(os->options, norm, sizeof(os->options));
+    if (comment)
+        rw_strlcpy(os->comment, comment, sizeof(os->comment));
+    os->disabled = disabled;
+    maybe_save();
+    return 0;
+}
+
+static int add_dhcp_relay(Args *a)
+{
+    const char *name = arg_get(a, "name");
+    const char *iface = arg_get(a, "interface");
+    const char *server = arg_get(a, "dhcp-server");
+    const char *local = arg_get(a, "local-address");
+    const char *comment = arg_get(a, "comment");
+    int ok, disabled;
+    rw_dhcp_relay *r;
+
+    if (!is_valid_name(name, 63)) {
+        cli_fail("valid name is required (letters, digits, _ - .)");
+        return -1;
+    }
+    if (dhcp_relay_find(name) >= 0) {
+        cli_fail("DHCP relay %s already exists", name);
+        return -1;
+    }
+    if (iface == NULL || iface[0] == '\0') {
+        cli_fail("interface is required");
+        return -1;
+    }
+    if (config_find_if(iface) == NULL) {
+        cli_fail("interface %s does not exist", iface);
+        return -1;
+    }
+    if (server == NULL || !is_ipv4(server)) {
+        cli_fail("dhcp-server must be an IPv4 address");
+        return -1;
+    }
+    if (local != NULL && local[0] && !is_ipv4(local)) {
+        cli_fail("bad local-address: %s", local);
+        return -1;
+    }
+    disabled = bool_value(a, "disabled", 0, &ok);
+    if (!ok)
+        return -1;
+    if (g_cfg.ndhcp_relays >= RW_MAX_DHCP_RELAY) {
+        cli_fail("too many DHCP relays");
+        return -1;
+    }
+    r = &g_cfg.dhcp_relays[g_cfg.ndhcp_relays++];
+    memset(r, 0, sizeof(*r));
+    rw_strlcpy(r->name, name, sizeof(r->name));
+    rw_strlcpy(r->interface, iface, sizeof(r->interface));
+    rw_strlcpy(r->dhcp_server, server, sizeof(r->dhcp_server));
+    if (local)
+        rw_strlcpy(r->local_address, local, sizeof(r->local_address));
+    if (comment)
+        rw_strlcpy(r->comment, comment, sizeof(r->comment));
+    r->disabled = disabled;
+    maybe_save();
+    return 0;
+}
+
 static int add_dhcp_server(Args *a)
 {
     const char *iface = arg_get(a, "interface");
@@ -4789,6 +5196,7 @@ static int add_dhcp_server(Args *a)
         pool = arg_get(a, "address-pool");
     const char *gateway = arg_get(a, "gateway");
     const char *dns = arg_get(a, "dns-server");
+    const char *optset = arg_get(a, "dhcp-option-set");
     const char *lt_s = arg_get(a, "lease-time");
     uint32_t start, end;
     int ok, disabled, lease_time = 3600, i;
@@ -4799,6 +5207,8 @@ static int add_dhcp_server(Args *a)
         cli_fail("interface and pool are required");
         return -1;
     }
+    if (!dhcp_option_set_ref_ok(optset))
+        return -1;
     if (config_find_if(iface) == NULL) {
         cli_fail("interface %s does not exist", iface);
         return -1;
@@ -4849,6 +5259,9 @@ static int add_dhcp_server(Args *a)
     if (dns)
         rw_strlcpy(g_cfg.dhcp_servers[g_cfg.ndhcp_servers].dns_server, dns,
                    sizeof(g_cfg.dhcp_servers[0].dns_server));
+    if (optset)
+        rw_strlcpy(g_cfg.dhcp_servers[g_cfg.ndhcp_servers].dhcp_option_set, optset,
+                   sizeof(g_cfg.dhcp_servers[0].dhcp_option_set));
     g_cfg.dhcp_servers[g_cfg.ndhcp_servers].lease_time = lease_time;
     g_cfg.dhcp_servers[g_cfg.ndhcp_servers].disabled = disabled;
     g_cfg.ndhcp_servers++;
@@ -4863,6 +5276,7 @@ static int add_dhcp_network(Args *a)
     const char *dns = arg_get(a, "dns-server");
     const char *domain = arg_get(a, "domain");
     const char *ntp = arg_get(a, "ntp-server");
+    const char *optset = arg_get(a, "dhcp-option-set");
     const char *comment = arg_get(a, "comment");
     int ok, disabled;
     rw_dhcp_network *net;
@@ -4871,6 +5285,8 @@ static int add_dhcp_network(Args *a)
         cli_fail("address is required (CIDR)");
         return -1;
     }
+    if (!dhcp_option_set_ref_ok(optset))
+        return -1;
     if (config_find_dhcp_network(address) != NULL) {
         cli_fail("DHCP network %s already exists", address);
         return -1;
@@ -4907,6 +5323,8 @@ static int add_dhcp_network(Args *a)
         rw_strlcpy(net->domain, domain, sizeof(net->domain));
     if (ntp)
         rw_strlcpy(net->ntp_server, ntp, sizeof(net->ntp_server));
+    if (optset)
+        rw_strlcpy(net->dhcp_option_set, optset, sizeof(net->dhcp_option_set));
     if (comment)
         rw_strlcpy(net->comment, comment, sizeof(net->comment));
     net->disabled = disabled;
@@ -5268,6 +5686,9 @@ int cmd_add(Menu *m, Args *a)
     case M_IP_DHCP_SERVER: return add_dhcp_server(a);
     case M_IP_DHCP_SERVER_LEASE: return add_lease(a);
     case M_IP_DHCP_SERVER_NETWORK: return add_dhcp_network(a);
+    case M_IP_DHCP_SERVER_OPTION: return add_dhcp_option(a);
+    case M_IP_DHCP_SERVER_OPTION_SET: return add_dhcp_option_set(a);
+    case M_IP_DHCP_RELAY: return add_dhcp_relay(a);
     case M_IP_DHCP_CLIENT: return add_dhcp_client(a);
     case M_USER: return add_user(a);
     case M_SYSTEM_LOGGING: return add_log_rule(a);
@@ -5842,6 +6263,214 @@ static int set_users(Args *a)
     return 0;
 }
 
+static int set_dhcp_option(Args *a)
+{
+    int nums[RW_MAX_DHCP_OPTION];
+    int n = parse_item_numbers(a, nums, RW_MAX_DHCP_OPTION);
+    int i, ok;
+
+    if (n <= 0) {
+        cli_fail("no DHCP option specified");
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        rw_dhcp_option *o;
+        const char *v;
+        char oldname[64];
+
+        if (nums[i] < 0 || nums[i] >= g_cfg.ndhcp_options) {
+            cli_fail("no such DHCP option %d", nums[i]);
+            return -1;
+        }
+        o = &g_cfg.dhcp_options[nums[i]];
+        rw_strlcpy(oldname, o->name, sizeof(oldname));
+        if ((v = arg_get(a, "name")) != NULL) {
+            int j;
+            if (!is_valid_name(v, 63)) {
+                cli_fail("bad option name: %s", v);
+                return -1;
+            }
+            for (j = 0; j < g_cfg.ndhcp_options; j++) {
+                if (j != nums[i] && !strcmp(g_cfg.dhcp_options[j].name, v)) {
+                    cli_fail("DHCP option %s already exists", v);
+                    return -1;
+                }
+            }
+        }
+        if ((v = arg_get(a, "code")) != NULL) {
+            char *end = NULL;
+            long code = strtol(v, &end, 10);
+            if (end == v || *end != '\0' || code < 1 || code > 254) {
+                cli_fail("code must be an integer 1..254");
+                return -1;
+            }
+            o->code = (int)code;
+        }
+        if ((v = arg_get(a, "value")) != NULL) {
+            if (v[0] == '\0' || !dhcp_option_value_ok(v)) {
+                cli_fail("bad value: use literal text (max 255) or 0x-prefixed hex bytes");
+                return -1;
+            }
+            rw_strlcpy(o->value, v, sizeof(o->value));
+        }
+        if ((v = arg_get(a, "comment")) != NULL)
+            rw_strlcpy(o->comment, v, sizeof(o->comment));
+        if (arg_get(a, "disabled") != NULL) {
+            o->disabled = bool_value(a, "disabled", 0, &ok);
+            if (!ok)
+                return -1;
+        }
+        v = arg_get(a, "name");
+        if (v != NULL && strcmp(v, oldname) != 0) {
+            int j;
+            for (j = 0; j < g_cfg.ndhcp_option_sets; j++)
+                dhcp_list_replace(g_cfg.dhcp_option_sets[j].options,
+                                  sizeof(g_cfg.dhcp_option_sets[j].options),
+                                  oldname, v);
+            rw_strlcpy(o->name, v, sizeof(o->name));
+        }
+    }
+    maybe_save();
+    return 0;
+}
+
+static int set_dhcp_option_set(Args *a)
+{
+    int nums[RW_MAX_DHCP_OPTION_SET];
+    int n = parse_item_numbers(a, nums, RW_MAX_DHCP_OPTION_SET);
+    int i, ok;
+
+    if (n <= 0) {
+        cli_fail("no DHCP option set specified");
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        rw_dhcp_option_set *os;
+        const char *v;
+        char oldname[64], norm[256];
+        int has_new_name = 0;
+
+        if (nums[i] < 0 || nums[i] >= g_cfg.ndhcp_option_sets) {
+            cli_fail("no such DHCP option set %d", nums[i]);
+            return -1;
+        }
+        os = &g_cfg.dhcp_option_sets[nums[i]];
+        rw_strlcpy(oldname, os->name, sizeof(oldname));
+        if ((v = arg_get(a, "name")) != NULL) {
+            int j;
+            if (!is_valid_name(v, 63)) {
+                cli_fail("bad option set name: %s", v);
+                return -1;
+            }
+            for (j = 0; j < g_cfg.ndhcp_option_sets; j++) {
+                if (j != nums[i] && !strcmp(g_cfg.dhcp_option_sets[j].name, v)) {
+                    cli_fail("DHCP option set %s already exists", v);
+                    return -1;
+                }
+            }
+            has_new_name = 1;
+        }
+        if ((v = arg_get(a, "options")) != NULL) {
+            if (v[0] == '\0') {
+                norm[0] = '\0';
+            } else if (dhcp_option_list_build(v, norm, sizeof(norm)) != 0) {
+                return -1;
+            }
+            rw_strlcpy(os->options, norm, sizeof(os->options));
+        }
+        if ((v = arg_get(a, "comment")) != NULL)
+            rw_strlcpy(os->comment, v, sizeof(os->comment));
+        if (arg_get(a, "disabled") != NULL) {
+            os->disabled = bool_value(a, "disabled", 0, &ok);
+            if (!ok)
+                return -1;
+        }
+        v = arg_get(a, "name");
+        if (has_new_name && strcmp(v, oldname) != 0) {
+            int j;
+            for (j = 0; j < g_cfg.ndhcp_servers; j++) {
+                if (!strcmp(g_cfg.dhcp_servers[j].dhcp_option_set, oldname))
+                    rw_strlcpy(g_cfg.dhcp_servers[j].dhcp_option_set, v,
+                               sizeof(g_cfg.dhcp_servers[j].dhcp_option_set));
+            }
+            for (j = 0; j < g_cfg.ndhcp_networks; j++) {
+                if (!strcmp(g_cfg.dhcp_networks[j].dhcp_option_set, oldname))
+                    rw_strlcpy(g_cfg.dhcp_networks[j].dhcp_option_set, v,
+                               sizeof(g_cfg.dhcp_networks[j].dhcp_option_set));
+            }
+            rw_strlcpy(os->name, v, sizeof(os->name));
+        }
+    }
+    maybe_save();
+    return 0;
+}
+
+static int set_dhcp_relay(Args *a)
+{
+    int nums[RW_MAX_DHCP_RELAY];
+    int n = parse_item_numbers(a, nums, RW_MAX_DHCP_RELAY);
+    int i, ok;
+
+    if (n <= 0) {
+        cli_fail("no DHCP relay specified");
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        rw_dhcp_relay *r;
+        const char *v;
+
+        if (nums[i] < 0 || nums[i] >= g_cfg.ndhcp_relays) {
+            cli_fail("no such DHCP relay %d", nums[i]);
+            return -1;
+        }
+        r = &g_cfg.dhcp_relays[nums[i]];
+        if ((v = arg_get(a, "name")) != NULL) {
+            int j;
+            if (!is_valid_name(v, 63)) {
+                cli_fail("bad relay name: %s", v);
+                return -1;
+            }
+            for (j = 0; j < g_cfg.ndhcp_relays; j++) {
+                if (j != nums[i] && !strcmp(g_cfg.dhcp_relays[j].name, v)) {
+                    cli_fail("DHCP relay %s already exists", v);
+                    return -1;
+                }
+            }
+            rw_strlcpy(r->name, v, sizeof(r->name));
+        }
+        if ((v = arg_get(a, "interface")) != NULL) {
+            if (config_find_if(v) == NULL) {
+                cli_fail("interface %s does not exist", v);
+                return -1;
+            }
+            rw_strlcpy(r->interface, v, sizeof(r->interface));
+        }
+        if ((v = arg_get(a, "dhcp-server")) != NULL) {
+            if (!is_ipv4(v)) {
+                cli_fail("dhcp-server must be an IPv4 address");
+                return -1;
+            }
+            rw_strlcpy(r->dhcp_server, v, sizeof(r->dhcp_server));
+        }
+        if ((v = arg_get(a, "local-address")) != NULL) {
+            if (v[0] && !is_ipv4(v)) {
+                cli_fail("bad local-address: %s", v);
+                return -1;
+            }
+            rw_strlcpy(r->local_address, v, sizeof(r->local_address));
+        }
+        if ((v = arg_get(a, "comment")) != NULL)
+            rw_strlcpy(r->comment, v, sizeof(r->comment));
+        if (arg_get(a, "disabled") != NULL) {
+            r->disabled = bool_value(a, "disabled", 0, &ok);
+            if (!ok)
+                return -1;
+        }
+    }
+    maybe_save();
+    return 0;
+}
+
 static int set_dhcp_network(Args *a)
 {
     int nums[RW_MAX_DHCP_NETWORK];
@@ -5893,6 +6522,11 @@ static int set_dhcp_network(Args *a)
             rw_strlcpy(net->domain, v, sizeof(net->domain));
         if ((v = arg_get(a, "ntp-server")) != NULL)
             rw_strlcpy(net->ntp_server, v, sizeof(net->ntp_server));
+        if ((v = arg_get(a, "dhcp-option-set")) != NULL) {
+            if (!dhcp_option_set_ref_ok(v))
+                return -1;
+            rw_strlcpy(net->dhcp_option_set, v, sizeof(net->dhcp_option_set));
+        }
         if ((v = arg_get(a, "comment")) != NULL)
             rw_strlcpy(net->comment, v, sizeof(net->comment));
         if (arg_get(a, "disabled") != NULL) {
@@ -5970,6 +6604,11 @@ static int set_dhcp_servers(Args *a)
                 return -1;
             }
             s->lease_time = lt;
+        }
+        if ((v = arg_get(a, "dhcp-option-set")) != NULL) {
+            if (!dhcp_option_set_ref_ok(v))
+                return -1;
+            rw_strlcpy(s->dhcp_option_set, v, sizeof(s->dhcp_option_set));
         }
         if (arg_get(a, "disabled") != NULL) {
             s->disabled = bool_value(a, "disabled", 0, &ok);
@@ -6336,6 +6975,12 @@ int cmd_set(Menu *m, Args *a)
         return set_dhcp_servers(a);
     case M_IP_DHCP_SERVER_NETWORK:
         return set_dhcp_network(a);
+    case M_IP_DHCP_SERVER_OPTION:
+        return set_dhcp_option(a);
+    case M_IP_DHCP_SERVER_OPTION_SET:
+        return set_dhcp_option_set(a);
+    case M_IP_DHCP_RELAY:
+        return set_dhcp_relay(a);
     case M_IP_DHCP_CLIENT:
         return set_dhcp_clients(a);
     case M_IP_DNS:
@@ -6797,6 +7442,80 @@ int cmd_remove(Menu *m, Args *a)
         maybe_save();
         return 0;
     }
+    if (m->id == M_IP_DHCP_SERVER_OPTION) {
+        for (i = n - 1; i >= 0; i--) {
+            int j;
+            if (nums[i] < 0 || nums[i] >= g_cfg.ndhcp_options) {
+                cli_fail("no such DHCP option %d", nums[i]);
+                return -1;
+            }
+            for (j = 0; j < g_cfg.ndhcp_option_sets; j++) {
+                if (name_in_csv(g_cfg.dhcp_option_sets[j].options,
+                                g_cfg.dhcp_options[nums[i]].name)) {
+                    cli_fail("DHCP option %s is used by option set %s",
+                             g_cfg.dhcp_options[nums[i]].name,
+                             g_cfg.dhcp_option_sets[j].name);
+                    return -1;
+                }
+            }
+            memmove(&g_cfg.dhcp_options[nums[i]],
+                    &g_cfg.dhcp_options[nums[i] + 1],
+                    sizeof(g_cfg.dhcp_options[0]) *
+                    (size_t)(g_cfg.ndhcp_options - nums[i] - 1));
+            g_cfg.ndhcp_options--;
+        }
+        maybe_save();
+        return 0;
+    }
+    if (m->id == M_IP_DHCP_SERVER_OPTION_SET) {
+        for (i = n - 1; i >= 0; i--) {
+            int j;
+            if (nums[i] < 0 || nums[i] >= g_cfg.ndhcp_option_sets) {
+                cli_fail("no such DHCP option set %d", nums[i]);
+                return -1;
+            }
+            for (j = 0; j < g_cfg.ndhcp_servers; j++) {
+                if (!strcmp(g_cfg.dhcp_servers[j].dhcp_option_set,
+                            g_cfg.dhcp_option_sets[nums[i]].name)) {
+                    cli_fail("DHCP option set %s is used by DHCP server on %s",
+                             g_cfg.dhcp_option_sets[nums[i]].name,
+                             g_cfg.dhcp_servers[j].interface);
+                    return -1;
+                }
+            }
+            for (j = 0; j < g_cfg.ndhcp_networks; j++) {
+                if (!strcmp(g_cfg.dhcp_networks[j].dhcp_option_set,
+                            g_cfg.dhcp_option_sets[nums[i]].name)) {
+                    cli_fail("DHCP option set %s is used by DHCP network %s",
+                             g_cfg.dhcp_option_sets[nums[i]].name,
+                             g_cfg.dhcp_networks[j].address);
+                    return -1;
+                }
+            }
+            memmove(&g_cfg.dhcp_option_sets[nums[i]],
+                    &g_cfg.dhcp_option_sets[nums[i] + 1],
+                    sizeof(g_cfg.dhcp_option_sets[0]) *
+                    (size_t)(g_cfg.ndhcp_option_sets - nums[i] - 1));
+            g_cfg.ndhcp_option_sets--;
+        }
+        maybe_save();
+        return 0;
+    }
+    if (m->id == M_IP_DHCP_RELAY) {
+        for (i = n - 1; i >= 0; i--) {
+            if (nums[i] < 0 || nums[i] >= g_cfg.ndhcp_relays) {
+                cli_fail("no such DHCP relay %d", nums[i]);
+                return -1;
+            }
+            memmove(&g_cfg.dhcp_relays[nums[i]],
+                    &g_cfg.dhcp_relays[nums[i] + 1],
+                    sizeof(g_cfg.dhcp_relays[0]) *
+                    (size_t)(g_cfg.ndhcp_relays - nums[i] - 1));
+            g_cfg.ndhcp_relays--;
+        }
+        maybe_save();
+        return 0;
+    }
     if (m->id == M_IP_DHCP_CLIENT) {
         for (i = n - 1; i >= 0; i--) {
             rw_dhcp_client *c;
@@ -7204,6 +7923,39 @@ int cmd_toggle(Menu *m, Args *a, int enable)
                 return -1;
             }
             g_cfg.dhcp_networks[nums[i]].disabled = !enable;
+        }
+        maybe_save();
+        return 0;
+    }
+    if (m->id == M_IP_DHCP_SERVER_OPTION) {
+        for (i = 0; i < n; i++) {
+            if (nums[i] < 0 || nums[i] >= g_cfg.ndhcp_options) {
+                cli_fail("no such DHCP option %d", nums[i]);
+                return -1;
+            }
+            g_cfg.dhcp_options[nums[i]].disabled = !enable;
+        }
+        maybe_save();
+        return 0;
+    }
+    if (m->id == M_IP_DHCP_SERVER_OPTION_SET) {
+        for (i = 0; i < n; i++) {
+            if (nums[i] < 0 || nums[i] >= g_cfg.ndhcp_option_sets) {
+                cli_fail("no such DHCP option set %d", nums[i]);
+                return -1;
+            }
+            g_cfg.dhcp_option_sets[nums[i]].disabled = !enable;
+        }
+        maybe_save();
+        return 0;
+    }
+    if (m->id == M_IP_DHCP_RELAY) {
+        for (i = 0; i < n; i++) {
+            if (nums[i] < 0 || nums[i] >= g_cfg.ndhcp_relays) {
+                cli_fail("no such DHCP relay %d", nums[i]);
+                return -1;
+            }
+            g_cfg.dhcp_relays[nums[i]].disabled = !enable;
         }
         maybe_save();
         return 0;

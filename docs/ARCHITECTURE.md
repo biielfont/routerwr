@@ -138,7 +138,8 @@ añade las que faltan con `NLM_F_CREATE|NLM_F_REPLACE`; después marca `active`.
 
 ### Consola (`src/cli.c` y `src/commands.c`)
 
-- Árbol de menús estático.
+- Árbol de menús estático; `merge_two_word_menus()` une tokens de dos palabras
+  como `option sets` antes de resolver el menú y en el autocompletado.
 - Tokenizador con comillas, `\` y `[find ...]`.
 - Argumentos `clave=valor`, números de elemento y filtros `print where`.
 - `print detail` y `print where clave=valor|clave~texto` usan un formato de
@@ -160,7 +161,19 @@ configuración. Los hilos de servicios de red son:
 
 - `dhcp_server_thread`: abre UDP 67 en cada interfaz con servidor habilitado;
   responde DISCOVER/OFFER, REQUEST/ACK y NAK con pool, gateway, DNS y lease.
-  Guarda el lease, lo persiste y fija el vecino ARP del cliente.
+  Guarda el lease, lo persiste y fija el vecino ARP del cliente. Tras las
+  opciones estándar añade las personalizadas de `/ip dhcp-server option` y los
+  option sets referenciados por el servidor y por la red (`dhcp_collect_options()`,
+  `dhcp_option_bytes()`; omite códigos estándar 1/3/6/12/15/28/42/51/53/54/58/59,
+  opciones deshabilitadas y duplicados; límite 312 bytes).
+- `dhcp_relay_thread`: un hilo que mantiene por cada entrada `/ip dhcp-relay`
+  habilitada un socket cliente (`cfd`, UDP 67 con `SO_BINDTODEVICE` en la
+  interfaz) y uno servidor (`sfd`, UDP 67 ligado a `giaddr`, que es
+  `local-address` o la IPv4 de la interfaz). Reenvía cliente→servidor con
+  `giaddr`, `hops+1` (máx. 16), y servidor→cliente con broadcast
+  (`255.255.255.255:68`) si el flag 0x8000 está puesto o `ciaddr==0`, o unicast
+  a `ciaddr:68`. Los sockets se reconstruyen cuando cambia la configuración o la
+  IPv4 de la interfaz; requires la feature `dhcp-server`.
 - `dhcp_client_thread`: abre UDP 68 en cada interfaz con cliente habilitado;
   hace DISCOVER/OFFER/REQUEST/ACK, aplica dirección, ruta y DNS dinámicos, y
   renueva antes de que expire el lease.
@@ -208,7 +221,8 @@ y escritura.
 - **API**: `/api/state` devuelve usuario, identidad, placa, versión, uptime,
   recursos, logs, interfaces (con tráfico, velocidad y dúplex), direcciones,
   rutas (con `iface`, `checkGateway`, `blackhole`, `active`, `reachable` y
-  `comment`), bridge ports, DHCP, leases, DNS y caché DNS, pools, DNS estático,
+  `comment`), bridge ports, DHCP (servidores, redes, opciones, option sets,
+  relays y leases), DNS y caché DNS, pools, DNS estático,
     estado NTP, addrLists, firewall, NAT, usuarios sin secretos y ARP; `/api/exec` ejecuta
   una línea de la consola con el mutex de configuración y captura su salida en
   un `memfd` para devolverla en `output`; `/api/export` devuelve la configuración

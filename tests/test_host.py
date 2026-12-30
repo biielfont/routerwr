@@ -727,6 +727,70 @@ def main():
                          "mac-address=52:54:00:aa:bb:cc")
         check("static lease reserves its address", "already used" in out, out)
 
+        # --- DHCP options, option sets and DHCP relay ----------------------
+        out = ok(root, "/ip dhcp-server option add name=pxe-url code=66 "
+                       "value=tftp.lan comment=boot")
+        out = ok(root, "/ip dhcp-server option add name=tftp-ip code=150 "
+                       "value=0x0a000001")
+        out = ok(root, "/ip dhcp-server option print detail")
+        check("dhcp option print detail shows name, code, value and comment",
+              'name="pxe-url" code=66 value="tftp.lan" comment="boot"' in out and
+              'name="tftp-ip" code=150 value="0x0a000001"' in out, out)
+        out = fail(root, "/ip dhcp-server option add name=bad code=0 value=x")
+        check("dhcp option rejects code 0", "code must be" in out, out)
+        out = fail(root, "/ip dhcp-server option add name=bad code=66 value=0x1")
+        check("dhcp option rejects odd hex value", "bad value" in out, out)
+        out = fail(root, "/ip dhcp-server option add name=pxe-url code=66 value=x")
+        check("dhcp option duplicate name rejected", "already exists" in out, out)
+        out = ok(root, "/ip dhcp-server option sets add name=pxe "
+                       "options=pxe-url,tftp-ip comment=netboot")
+        out = ok(root, "/ip dhcp-server option sets print detail")
+        check("dhcp option set print detail lists options",
+              'name="pxe" options="pxe-url,tftp-ip" comment="netboot"' in out, out)
+        out = fail(root, "/ip dhcp-server option sets add name=broken options=missing")
+        check("dhcp option set rejects unknown option", "no such DHCP option" in out, out)
+        out = fail(root, "/ip dhcp-server option remove 0")
+        check("dhcp option used by a set cannot be removed",
+              "used by option set pxe" in out, out)
+        out = ok(root, "/ip dhcp-server option set 0 name=boot-url")
+        out = ok(root, "/ip dhcp-server option sets print detail")
+        check("renaming a dhcp option updates option sets",
+              'options="boot-url,tftp-ip"' in out, out)
+        out = ok(root, "/ip pool add name=dhcpoptpool ranges=10.0.0.100-10.0.0.110")
+        out = ok(root, "/ip dhcp-server add interface=loopback pool=dhcpoptpool "
+                       "dhcp-option-set=pxe lease-time=1h")
+        out = ok(root, "/ip dhcp-server network add address=10.0.0.0/24 "
+                       "gateway=10.0.0.1 dhcp-option-set=pxe")
+        out = fail(root, "/ip dhcp-server option sets remove 0")
+        check("dhcp option set used by server/network cannot be removed",
+              "is used by" in out, out)
+        out = ok(root, "/ip dhcp-relay add name=relay1 interface=loopback "
+                       "dhcp-server=10.0.0.2 local-address=10.0.0.1")
+        out = ok(root, "/ip dhcp-relay print detail")
+        check("dhcp relay print detail shows fields",
+              'name="relay1" interface="loopback" dhcp-server="10.0.0.2" '
+              'local-address="10.0.0.1"' in out, out)
+        out = fail(root, "/ip dhcp-relay add name=relay2 interface=loopback "
+                         "dhcp-server=not-an-ip")
+        check("dhcp relay rejects bad server address", "IPv4 address" in out, out)
+        out = ok(root, "/ip dhcp-relay disable 0")
+        out = ok(root, "/ip dhcp-relay print")
+        check("dhcp relay disable", "relay1" in out and " X " in out, out)
+        out = ok(root, "/export")
+        check("export writes dhcp options, option sets and relay",
+              all(x in out for x in (
+                  '/ip dhcp-server option add name="boot-url" code=66 value="tftp.lan" comment="boot"',
+                  '/ip dhcp-server option sets add name="pxe" options="boot-url,tftp-ip" comment="netboot"',
+                  'dhcp-option-set="pxe"',
+                  '/ip dhcp-relay add name="relay1" interface="loopback" dhcp-server="10.0.0.2" local-address="10.0.0.1" disabled=yes')),
+              out)
+        out = ok(root, "/ip dhcp-server option sets print detail")
+        check("dhcp option sets persist across processes",
+              'name="pxe" options="boot-url,tftp-ip"' in out, out)
+        out = ok(root, "/ip dhcp-relay print detail")
+        check("dhcp relay persists across processes",
+              'name="relay1"' in out and "disabled=yes" in out, out)
+
         # --- hardened credentials, export branding -------------------------
         out = ok(root, "/user add name=kdfuser password=Secret123")
         out = ok(root, "/export")

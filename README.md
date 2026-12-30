@@ -7,7 +7,7 @@ RouterWR es un sistema de router **propio**, con una consola y un modelo de
 configuración inspirados en RouterOS. No contiene código de MikroTik y no
 necesita licencia de MikroTik.
 
-> **Estado real:** es una **base funcional v0.25**, no un clon completo de
+> **Estado real:** es una **base funcional v0.27**, no un clon completo de
 > RouterOS. La consola, la configuración, las interfaces, las direcciones IPv4
 > e **IPv6 dual-stack real** (fase 1: direcciones y rutas IPv6 en el kernel por
 > netlink, vecinos NDP y firewall IPv6; fase 2: `ping` IPv6,
@@ -18,8 +18,9 @@ necesita licencia de MikroTik.
 > multi-WAN y failover automático
 > (`check-gateway=ping`), los puentes, las VLAN, los usuarios, el firewall con
 > filtrado real, el NAT real (masquerade, src-nat y dst-nat con port
-> forwarding), el servidor y el cliente DHCP, los pools nombrados, el DNS con
-> caché y registros estáticos, el cliente NTP, el logging configurable con
+> forwarding), el servidor y el cliente DHCP (con opciones personalizadas,
+> option sets y relay DHCP), los pools nombrados, el DNS con
+> caché y registros estáticos, el cliente y el servidor NTP (IPv4/IPv6), el logging configurable con
 > syslog UDP, el scheduler, el backup/restore real, Netwatch, el agente SNMP
 > v2c, las **licencias firmadas con RSA-2048 ligadas al hardware**, las
 > **actualizaciones desde los releases de GitHub con verificación SHA-256** y
@@ -133,6 +134,18 @@ sudo sh scripts/install.sh --from dist --uninstall
 - `/ip dhcp-server network`: red por subred con gateway, DNS, dominio y servidor
   NTP; el servidor DHCP elige la red más específica habilitada y entrega las
   opciones 6 (varios DNS), 15 (dominio) y 42 (NTP).
+- `/ip dhcp-server option`: opciones DHCP personalizadas (`name`, `code` 1..254,
+  `value` texto o `0x` hex, `comment`, `disabled`). `/ip dhcp-server option sets`
+  agrupa opciones por nombre (`options=a,b,c`); `/ip dhcp-server` y
+  `/ip dhcp-server network` las referencian con `dhcp-option-set=`. El servidor
+  envía primero el set del servidor y luego el de la red, omitiendo códigos
+  estándar, opciones deshabilitadas y duplicados (máx. 312 bytes). Renombrar
+  actualiza las referencias y no se puede borrar una opción o set en uso.
+- `/ip dhcp-relay`: relay DHCP real (`name`, `interface` lado cliente,
+  `dhcp-server` IPv4, `local-address` opcional, `comment`, `disabled`);
+  reenvía cliente→servidor con `giaddr` (`local-address` o IPv4 de la interfaz)
+  y `hops+1`, y devuelve la respuesta al cliente (broadcast o unicast según flags
+  y `ciaddr`). Requiere la feature `dhcp-server`.
 - `print detail` y `print where clave=valor` / `clave~texto` en los menús con
   tabla: interfaces, direcciones, rutas, firewall, NAT, address lists, pools,
   leases, DHCP, DNS estático y usuarios.
@@ -190,7 +203,7 @@ sudo sh scripts/install.sh --from dist --uninstall
   muestra **solo lo que RouterWR tiene y usa**, sin menús ni pestañas inventadas:
   Quick Set, Search, Interfaces (Interface/Ethernet/VLAN), Bridge
   (Bridge/Ports), IP (ARP, Addresses, DHCP Client, DHCP Server con
-  DHCP/Networks/Leases, DNS con Settings/Static/Cache, Firewall con Filter
+  DHCP/Networks/Option/Option Sets/Relay/Leases, DNS con Settings/Static/Cache, Firewall con Filter
   Rules/NAT/Address Lists, Pool, Routes), System (Backup, Export, Identity,
   License, Logging con Rules/Actions, NTP Client, NTP Server, Password, Resources,
   Scheduler, SNMP, Update, Users), Log, Tools → Ping, Traceroute, DNS Lookup,
@@ -198,7 +211,7 @@ sudo sh scripts/install.sh --from dist --uninstall
 - **API HTTP mínima**: `/api/state`, `/api/exec`, `/api/export`, `/login` y
   `/logout`. La misma sesión web protege la API. `/api/state` incluye user,
   resources, logs, arp, users, nat, addrLists, bridgePorts, dnsCache, pools,
-  dnsStatic, dhcpNetworks, ntp, logging, scheduler, backups, snmp y netwatch, además de
+  dnsStatic, dhcpNetworks, dhcpOptions, dhcpOptionSets, dhcpRelays, ntp, logging, scheduler, backups, snmp y netwatch, además de
   interfaces con tráfico, velocidad, dúplex y
   estado. `/api/exec`
   devuelve `ok` y `output` con lo que imprime la consola.
@@ -323,11 +336,12 @@ python3 scripts/qemu-demo.py
 
 El registro de la consola queda en `out/qemu-demo.log`; las pruebas de red
 escriben `out/qemu-net-demo-tap.log`, `out/qemu-net-demo-socket.log` y
-`out/qemu-multiwan-demo.log`. Resultado actual: **301 PASS, 0 FAIL**
-(v0.26.0, 2026-12-23), incluyendo `connection-state` en filtros, reserva DHCP
+`out/qemu-multiwan-demo.log`. Resultado actual: **303 PASS, 0 FAIL**
+(v0.27.0, 2026-12-30), incluyendo `connection-state` en filtros, reserva DHCP
 estática entregada a un cliente real fuera del pool, registros DNS estáticos
 A/AAAA/CNAME/NS/MX/TXT/PTR/SRV, `allow-remote-requests` y upstreams DNS IPv6,
-servidor NTP (`/system ntp server`) por la API web, alta/baja IPv6 (dirección,
+servidor NTP (`/system ntp server`) por la API web, opciones DHCP, option sets
+y relay por la API web, alta/baja IPv6 (dirección,
 ruta, regla de firewall, `/ipv6 nd`, `/ipv6 dhcp-client`, NAT66 y
 `/ipv6 dhcp-server`), cabeceras de
 seguridad, POST cross-origin rechazado, usuario `read` sin permiso de
@@ -337,7 +351,9 @@ Las pruebas de host incluyen `tests/ipv6_selftest.py` (68 checks en
 (131 checks en `unshare -n`: ping IPv6, RA real capturado con RDNSS/DNSSL,
 DHCPv6 cliente y servidor, `check-gateway=ping` y NAT66) y
 `tests/dns_selftest.py` (66 checks: DNS IPv4/IPv6 UDP/TCP, PTR/SRV, upstream
-IPv6, `allow-remote-requests` con cliente en otro netns y servidor NTPv4).
+IPv6, `allow-remote-requests` con cliente en otro netns y servidor NTPv4) y
+`tests/dhcp_selftest.py` (64 checks en `unshare -n`: opciones personalizadas,
+option sets, emisión en Offer/Ack, relay cliente→servidor y vuelta, web).
 
 La prueba de red crea un puente temporal en el host con dos TAP y conecta dos
 QEMU Malta: RouterWR y un cliente BusyBox real (`udhcpc`, `ping`, `nslookup`,

@@ -1,309 +1,403 @@
 # RouterWR — Gap Assessment vs MikroTik RouterOS / OPNsense / OpenWrt
 
-Date: 2026-12-22. Version assessed: v0.25.0 (IPv6 phase 3: RDNSS/DNSSL in RA and DHCPv6 server stateful/stateless with leases).
+Date: 2026-12-30. Version assessed: **v0.27.0** (advanced DHCP: custom options,
+option sets and DHCP relay, on top of v0.26.0).
+
+Legend: **[x] done** (implemented with real backend and reproducible test) ·
+**[~] partial** · **[ ] not done**.
 
 ## 1. Codebase structure
 
-- **Platform:** v0.21.0 adds multi-architecture static builds and `--service` mode (run on any Linux boot without PID 1).
-- **Source:** `src/` — 16 modules (board, cli, commands, config, main, net, services, sha256, util, web, web_assets).
-- **Web UI:** `web/app.js` (1,662 lines) + `web/login.html` + `web/app.css` (embedded via `mkweb.py`).
-- **Scripts:** `scripts/` — build, QEMU demo, multi-WAN demo, net demo, initramfs builders.
-- **Docs:** `docs/` — ARCHITECTURE, COMPATIBILITY, TESTING, PORTING, GAP_ASSESSMENT.
-- **Binary:** static binaries for seven architectures built from the same code (`scripts/build-arch.sh`): `routerwr-x86_64`, `routerwr-mips` (MIPS BE), `routerwr-arm64`, `routerwr-armhf`, `routerwr-i686`, `routerwr-riscv64`, `routerwr-powerpc` (v0.21.0). Runs as PID 1 inside an initramfs or as a service (`--service`, `scripts/install.sh`) on any normal Linux (systemd/OpenRC/container/VM).
-- **Target hardware:** ED500 (MIPS) + QEMU Malta for validation; any Linux host via service mode.
+- **Platform:** static single binaries for seven architectures built from the
+  same C11 source (`scripts/build-arch.sh`): `routerwr-x86_64`, `routerwr-mips`
+  (BE), `routerwr-arm64`, `routerwr-armhf`, `routerwr-i686`,
+  `routerwr-riscv64`, `routerwr-powerpc`. Runs as PID 1 in an initramfs or as
+  a service (`--service`, `scripts/install.sh`) on any Linux.
+- **Source (`src/`):** `board`, `cli`, `commands`, `config`, `license`, `main`,
+  `net`, `rsa`, `services`, `sha256`, `snmp`, `update`, `util`, `web`,
+  `web_assets` (C modules) plus embedded production/test keys headers.
+- **Web UI (`web/`):** `app.js`, `app.css`, `login.html`, `index.html`,
+  embedded into `src/web_assets.c` by `scripts/mkweb.py`.
+- **Tests:** `tests/test_host.py`, `tests/dhcp_selftest.py`,
+  `tests/dns_selftest.py`, `tests/ipv6_selftest.py`,
+  `tests/ipv6_phase2_selftest.py`, `tests/snmp_selftest.py`,
+  `tests/arch_selftest.py`, `scripts/qemu-demo.py`,
+  `scripts/qemu-multiwan-demo.py`, `scripts/qemu-net-demo.py`.
+- **Target hardware:** ED500 (MIPS) and QEMU Malta for validation; any Linux
+  host via service mode.
 
-## 2. Implemented subsystems
+## 2. Implemented subsystems — done and not done
 
 ### 2.1 Console / CLI
-- Menu tree: interface, ip, system, user, log. Sub-menus for ethernet, bridge, bridge port, vlan, address, route, pool, arp, firewall (filter/nat/address-list), dhcp-server (lease/network), dhcp-client, dns (cache/static), system (identity/resource/clock/routerboard/logging/ntp/client/backup).
-- Tokenizer with quotes, backslash, `[find ...]`.
-- Arguments `key=value`, item numbers, `print where key=value` or `key~text`.
-- `print detail`, `export`, `import`, `move` (firewall filter + nat only).
-- Login with iterated SHA-256 (2000 rounds, `p2` salt; legacy single-round hashes accepted) and constant-time compare. Web login locks for 60 s after 5 failures; console login has no lockout. Missing: PBKDF2/Argon2 and console lockout.
-- History, line editing, `?` help.
+- [x] Menu tree: `/interface`, `/ip` (address, route, pool, arp, dhcp-server
+  (lease, network, option, option sets, relay), dhcp-client, dns
+  (cache, static), firewall (filter, nat, address-list)), `/ipv6` (address,
+  route, neighbor, nd, dhcp-client, dhcp-server, firewall filter/nat),
+  `/system` (identity, resource, clock, routerboard, logging, ntp, backup,
+  license, package update, scheduler, snmp), `/user`, `/log`, `/snmp`,
+  `/tool` (ping, traceroute, dns-lookup, wol, netwatch), `/export`, `/import`.
+- [x] Tokenizer with quotes, backslash escaping, `[find ...]`.
+- [x] `key=value` args, item numbers/ranges, `print where key=value` and
+  `key~text`, `print detail`, `export`, `import`, `move` (firewall filter/nat,
+  IPv6 filter/nat).
+- [x] Two-word menu items (`/ip dhcp-server option sets ...`) resolved for
+  absolute paths, export/import and autocompletion.
+- [x] History, line editing, `?` help, ANSI/VT100 interactive terminal shared
+  by serial console and web terminal.
+- [ ] `find` with combined `and`/`or` conditions.
+- [ ] Column customization in `print`.
+- [ ] Safe mode / undo/redo of configuration changes.
 
 ### 2.2 Interfaces
-- Ethernet: name, MTU, admin state, monitor.
-- Bridge: software bridge (Linux), bridge ports.
-- VLAN: SIOCSIFVLAN, interface rename.
-- No STP config, no VLAN filtering, no hardware offload, no DSA.
+- [x] Ethernet: name, MTU, admin state, MAC, monitor; board-detected names
+  (generic scan, Malta, ED500 `lan1..lan4` profile).
+- [x] Bridge (software bridge via Linux), bridge ports.
+- [x] VLAN on physical interface (8021Q ioctl), interface rename.
+- [ ] STP / RSTP / MSTP.
+- [ ] VLAN filtering / VLAN on bridge / hardware offload / DSA.
+- [ ] Interface bonding / teaming.
+- [ ] Wireless (not applicable to ED500; expected on a general router).
 
-### 2.3 IPv4 addressing
-- Multiple IPv4 per interface via netlink RTM_NEWADDR/DELADDR.
-- ARP table read-only (kernel neighbor table).
+### 2.3 IPv4 addressing and ARP
+- [x] Multiple IPv4 addresses per interface via netlink `RTM_NEWADDR/DELADDR`.
+- [x] ARP table read-only (kernel neighbour table), `print`/detail/where.
+- [ ] Editable ARP entries, gratuitous ARP, ARP modes (proxy, reply-only).
 
-### 2.4 Routing
-- IPv4 real routes in main table via netlink RTM_NEWROUTE/DELROUTE.
-- Fields: dst-address, gateway, interface, distance (metric), check-gateway=ping, blackhole, comment, disabled.
-- Connected routes and DHCP client dynamic routes.
-- Reconciliation without orphaned routes (`config_apply_routes()`).
-- Multi-WAN failover: multiple default routes with different distance; health monitor pings gateway every 500 ms (2 failures → inactive, 1 success → recovered); traffic switches automatically.
-- No alternate routing tables, no VRF, no policy routing, no recursive routes, no ECMP, no dynamic routing (OSPF/BGP/RIP).
+### 2.4 Routing (IPv4)
+- [x] Real routes in the main table via netlink `RTM_NEWROUTE/DELROUTE`:
+  `dst-address`, `gateway`, `interface`, `distance` (metric),
+  `check-gateway=ping`, `blackhole`, `comment`, `disabled`; connected and
+  DHCP-client dynamic routes; stateless reconciliation without orphans.
+- [x] Multi-WAN failover: health monitor pings gateway every 500 ms (2
+  failures → inactive, 1 success → recovered); traffic switches and returns.
+- [ ] Alternate routing tables, policy routing (PBR), rules, marks.
+- [ ] VRF, ECMP, recursive routes.
+- [ ] Dynamic routing: OSPF, BGP, RIP, BFD.
+- [ ] VRRP / HA.
+- [ ] Multicast (IGMP/PIM).
 
 ### 2.4b IPv6
-- `/ipv6 address add/set/remove/enable/disable/print/export` with netlink AF_INET6 (RTM_NEWADDR/DELADDR).
-- `/ipv6 route add/set/remove/enable/disable/print/export` with netlink AF_INET6 (RTM_NEWROUTE/DELROUTE), including `::/0` and interface-only routes.
-- Stateless reconciliation (`config_apply_ipv6()`): one-shot CLI invocations, the serial console and the web service all read the live kernel tables and add/remove addresses and static routes accordingly; `active` flag per route; IPv6 forwarding enabled while IPv6 is configured and the router is not locked.
-- `/ipv6 neighbor print` (read-only NDP cache via RTM_GETNEIGH AF_INET6).
-- `/ipv6 firewall filter` add/set/remove/enable/disable/print/move/export (input/forward/output, accept/drop/reject, IPv6 CIDR src/dst, tcp/udp/icmpv6, dst-port, in/out-interface, connection-state) applied with `ip6tables` when available (same multi-call binary as iptables), warning once and keeping the rules saved when there is no legacy backend.
-- `/ipv6 nd` — real Router Advertisements (PIO, MTU, SLLA, M/O flags, preference, lifetimes) with RDNSS (option 25) and DNSSL (option 31).
-- `/ipv6 dhcp-client` — DHCPv6 client with IA_NA/IA_PD, Rapid Commit, DNS and dynamic kernel addresses.
-- `/ipv6 dhcp-server` — stateful IA_NA and stateless Information-Request server (UDP 547, Rapid Commit, DNS, FQDN, range, T1/T2, status codes) with in-memory leases and `lease print`.
-- `/ipv6 firewall nat` (NAT66), IPv6 firewall filter, ICMPv6 ping and `check-gateway=ping`.
-- Web: IPv6 Addresses/Routes/Neighbors/Firewall/ND/DHCP Client/DHCP Server pages; `/api/state` (`ipv6Addrs`, `ipv6Routes`, `ipv6Filters`, `ipv6Neighbors`, `ipv6Nd`, `ipv6DhcpClients`, `ipv6DhcpServers`, `ipv6DhcpLeases`, `ipv6Nats`).
+- [x] `/ipv6 address` and `/ipv6 route` with netlink AF_INET6, stateless
+  reconciliation, IPv6 forwarding management, `active` flag.
+- [x] `/ipv6 neighbor print` (NDP cache, read-only).
+- [x] `/ipv6 firewall filter` (ip6tables backend, add/set/remove/enable/
+  disable/print/move/export) and `/ipv6 firewall nat` (NAT66: masquerade,
+  src-nat, dst-nat) with graceful degradation when no legacy backend exists.
+- [x] `/ipv6 nd`: real Router Advertisements (PIO, MTU, SLLA, M/O, preference,
+  lifetimes, interval) + RDNSS (option 25) and DNSSL (option 31).
+- [x] `/ipv6 dhcp-client`: IA_NA/IA_PD, Rapid Commit, DNS, dynamic addresses.
+- [x] `/ipv6 dhcp-server`: stateful IA_NA and stateless Information-Request,
+  Rapid Commit, DNS, FQDN, range, T1/T2, status codes, leases, export/import.
+- [x] ICMPv6 ping and `check-gateway=ping` for IPv6 routes.
+- [x] DNS server over IPv6 UDP/TCP, IPv6 DNS/NTP upstreams (v0.26.0).
+- [ ] NPTv6.
+- [ ] Editable neighbour discovery entries (static NDP).
+- [ ] Per-prefix route preference.
+- [ ] Prefix delegation (IA_PD) from `/ipv6 dhcp-server`.
+- [ ] DHCPv6 lease persistence across reboots.
+- [ ] NAT66 verified with real `ip6tables` legacy backend in QEMU/TAP.
 
 ### 2.5 Firewall
-- Filter rules: persistent, real filtering via external `iptables` binary.
-- src-address, dst-address, src-address-list, dst-address-list (expanded up to 32 entries per side with CIDR intersection).
-- protocol, src-port, dst-port, in-interface, out-interface.
-- `move` to reorder rules; reapplies firewall.
-- No stateful tracking config, no raw table, no connection tracking helpers, no mangle.
+- [x] Filter rules persisted and applied via external `iptables` binary
+  (input/forward/output, accept/drop/reject, protocol, src/dst, ports,
+  in/out-interface, connection-state new/established/related/invalid/
+  untracked, src/dst address lists expanded with CIDR intersection, `move`).
+- [x] Address lists (`/ip firewall address-list` and IPv6 equivalent).
+- [ ] Own firewall backend via netlink/nftables (remove `iptables`/`ip6tables`
+  dependency).
+- [ ] Raw/prerouting table, mangle, connection tracking helpers (FTP/SIP/PPTP).
+- [ ] Layer-7 matching, time-based rules, DNS-based address lists.
+- [ ] NAT: redirect, netmap, to-addresses ranges, hairpin/NAT reflection,
+  TCP flags, UPnP/NAT-PMP.
 
-### 2.6 NAT
-- masquerade (POSTROUTING), src-nat (SNAT), dst-nat (DNAT with to-ports for port forwarding).
-- Matches: src-address, dst-address, address lists, protocol, dst-port, in-interface, out-interface.
-- Real backend: iptables + kernel NAT modules (nf_conntrack, nf_nat, iptable_nat, xt_nat, xt_MASQUERADE) compiled and loaded.
-- No redirect, netmap, to-addresses ranges, TCP flags, conntrack helpers (FTP/SIP/PPTP).
+### 2.6 NAT (IPv4)
+- [x] masquerade (POSTROUTING), src-nat (SNAT), dst-nat (DNAT with
+  `to-ports`); matches on addresses, address lists, protocol, dst-port,
+  in/out-interface; real kernel NAT modules for Malta.
+- [ ] Advanced NAT features listed in 2.5.
 
 ### 2.7 DHCP server
-- Real UDP 67/68 server. DISCOVER/OFFER, REQUEST/ACK, NAK.
-- address-pool, lease-time, dynamic leases visible in print.
-- Networks per subnet: gateway, DNS (multiple), domain, NTP server (options 6/15/42).
-- Named pools (`/ip pool`). DHCP chooses most specific enabled network.
-- Leases exported with expires=epoch. No relay, no option sets, no PXE/bootfile.
-- One network per subnet (most specific wins). One pool per server.
+- [x] Real UDP 67/68 server: DISCOVER/OFFER, REQUEST/ACK, NAK; pools
+  (`/ip pool`), lease-time, dynamic leases, `print`/`detail`/`where`.
+- [x] Networks per subnet: gateway, DNS (multiple), domain, NTP server
+  (options 3/6/15/42); most specific enabled network wins.
+- [x] Static reservations by MAC (manual lease without `expires` → static
+  never expires, outside-pool allowed); leases export with `expires=`.
+- [x] Custom options `/ip dhcp-server option` (name, code 1..254, literal
+  text ≤255 or `0x` hex bytes, comment, disabled) and `/ip dhcp-server option
+  sets` (CSV list of existing option names), referenced from `/ip dhcp-server`
+  and `/ip dhcp-server network` with `dhcp-option-set=`; emitted after the
+  standard options in `dhcp_send_reply` (server set first, then network set,
+  deduplicated, standard codes 1/3/6/12/15/28/42/51/53/54/58/59 skipped,
+  ≤312 bytes), rename updates references, removal blocked while in use,
+  export/import, web tabs.
+- [x] DHCP relay `/ip dhcp-relay` (name, interface, dhcp-server IPv4,
+  local-address optional, comment, disabled): client→server forwarding
+  (giaddr = local-address or interface IPv4, hops+1, UDP 67), server→client
+  reply (broadcast if flag 0x8000 or ciaddr 0, else unicast), per-entry
+  sockets rebuilt when config/interface address changes, gated by the
+  `dhcp-server` feature.
+- [ ] Lease persistence across reboots / disk storage.
+- [ ] Conflict detection (ICMP/ARP probe before offer).
+- [ ] Offered/waiting lease states, lease table UI actions beyond remove.
+- [ ] Per-server multiple pools / client-class matching / vendor classes.
 
 ### 2.8 DHCP client
-- Real DISCOVER/OFFER/REQUEST/ACK. Applies address, mask, gateway, DNS.
-- Dynamic routes and DNS marked as dynamic (not exported).
-- One client per interface in practice. No NTP option negotiation.
+- [x] Real DISCOVER/OFFER/REQUEST/ACK; applies address, mask, gateway, DNS;
+  dynamic routes/DNS marked dynamic (not exported); one client per interface.
+- [ ] DHCP option 42 (NTP) negotiation, client identifier/hostname options
+  beyond current, route-metric per client.
 
 ### 2.9 DNS
-- UDP + TCP port 53 on IPv4 and IPv6 (`::` with `IPV6_V6ONLY`). Forwarding to IPv4/IPv6 upstreams. Cache with TTL.
-- Static A, AAAA, CNAME, NS, MX, TXT, PTR and SRV records (v0.26.0), wildcard `*.`, ANY returns all, NODATA when the name exists without the type.
-- allow-remote-requests enforced (v0.26.0): loopback and directly connected subnets are served, other sources get REFUSED until `yes`.
-- No DoH/DoT, no DNSSEC.
+- [x] UDP + TCP port 53 on IPv4 and IPv6 (`::`, `IPV6_V6ONLY`), IPv4/IPv6
+  upstreams, cache with TTL, `allow-remote-requests` enforced for directly
+  connected subnets and loopback.
+- [x] Static records: A, AAAA, CNAME, NS, MX, TXT, PTR, SRV; wildcard `*.`,
+  ANY returns all, NODATA when name exists without type.
+- [ ] DNS over HTTPS / TLS upstream and DNSSEC.
+- [ ] Local DNS zones/forwarders per domain, conditional forwarding.
 
 ### 2.10 NTP
-- SNTP client (UDP 123, IPv4 or IPv6 servers). enabled, servers, synced/status/server/stratum/last-sync.
-- Sets system clock via settimeofday.
-- NTPv4 server (v0.26.0): `/system ntp server` on UDP 123 IPv4+IPv6, 48-byte mode 4 replies, stratum from the synced client (else 3 local clock, refid `LOCL`), echoed originate timestamp, request counter. No broadcast, no authentication. Tested against BusyBox ntpd (client) and raw UDP queries.
+- [x] SNTP client (UDP 123, IPv4/IPv6 servers), sets system clock, sync state.
+- [x] NTPv4 server `/system ntp server` on UDP 123 IPv4+IPv6 (48-byte mode 4
+  replies, stratum from synced client or 3 local, refid upstream/`LOCL`, echo
+  originate, request counter).
+- [ ] NTP authentication (symmetric keys), multicast/broadcast server.
 
-### 2.11 Users
-- add, set, remove, enable, disable, print. Groups: full, read, write.
-- Iterated SHA-256 (2000 rounds) with `p2` salt; legacy hashes still verify. Web brute-force lockout (5 failures -> 60 s, HTTP 429 + log).
-- `read` group enforced (web `/api/exec` 403; CLI restricted to print/monitor/export/ping/info/help/quit). `write` and `full` still behave the same; no per-command permissions beyond read-only.
+### 2.11 Users / AAA
+- [x] `add/set/remove/enable/disable/print`; groups `full`, `read`, `write`;
+  iterated SHA-256 (2000 rounds, `p2` salt) with constant-time compare; legacy
+  hashes verify and migrate; `read` enforced (web `/api/exec` 403, CLI limited
+  to print/monitor/export/ping/info/help/quit); web login lockout (5 failures
+  → 60 s, HTTP 429 + log).
+- [ ] Argon2/PBKDF2 KDF.
+- [ ] Console login lockout.
+- [ ] Per-command permissions for `write` group (currently `write` == `full`).
+- [ ] RADIUS / TACACS+ client, 802.1X.
 
 ### 2.12 System
-- Identity, resource, clock, routerboard, logging, backup save.
-- reboot, shutdown, reset-configuration (as PID 1).
-- No scheduler, no packages, no updates, no SNMP.
+- [x] Identity, resource, clock, routerboard, logging (rules + actions:
+  memory/disk/remote syslog, rotating file, topic matching, prefix),
+  backup save/load/list/restore, scheduler (interval, on-event, runs, last run),
+  SNMP settings, `/system license` (RSA-2048, levels free/basic/pro, 24 h trial
+  then locked, no revocation, free updates), `/system package update`
+  (GitHub release check, signed `SHA256SUMS`, staging and boot apply),
+  reboot/shutdown/reset-configuration as PID 1.
+- [ ] Persistent configuration and leases on disk/NAND (config is saved
+  atomically to `<dir conf>/routerwr.conf` when a writable root is mounted,
+  but initramfs is RAM-only and QEMU resets lose state; no persistence test).
+- [ ] Encrypted/scheduled backups.
+- [ ] Certificates management, watchdogs, LCD/LED/fan/PoE (ED500 specific).
 
 ### 2.13 Web UI
-- Visual clone of WebFig 7.17 (CSS, fonts, icons from CHR; RouterWR logo/title). Security headers, same-origin POST check, web login lockout, read-only group and default-password warning added in 0.16.0.
-- Login with cookie session (rw_sid).
-- Pages: Search, Interfaces (Interface/Ethernet/VLAN), Bridge (Bridge/Ports), IP (ARP, Addresses, DHCP Client, DHCP Server (DHCP/Networks/Leases), DNS (Settings/Static/Cache), Firewall (Filter/NAT/Address Lists), Pool, Routes), System (Export, Identity, NTP Client, Password, Resources, Users), Log, Tools (Ping, Terminal), Quick Set.
-- Terminal web: real command execution with output.
-- Ping tool: IPv4 address + packet count.
-- No auto-refresh, no HTTPS, no WebSocket.
+- [x] WebFig 7.17 visual clone with RouterWR branding, header/sidebar/search,
+  pages: Interfaces, Bridge, IP (ARP, Addresses, DHCP Client, DHCP Server with
+  DHCP/Networks/Option/Option Sets/Relay/Leases tabs, DNS, Firewall, Pool,
+  Routes), IPv6 (Addresses/Routes/Neighbors/ND/DHCP Client/DHCP Server/
+  Firewall), System (Backup, Export, Identity, License, Logging, NTP Client,
+  NTP Server, Password, Resources, Scheduler, SNMP, Update, Users), Log,
+  Tools (Ping, Traceroute, DNS Lookup, Wake-on-LAN, Netwatch), Quick Set,
+  Terminal.
+- [x] Security headers (CSP, X-Frame-Options DENY, Referrer-Policy,
+  Permissions-Policy, nosniff), same-origin POST check, read-only group,
+  default-password warning, ETag/304, keep-alive, per-connection threads,
+  light state polling (1 s) and one-request-per-action `exec` with `state`.
+- [ ] HTTPS / TLS (HTTP only).
+- [ ] Authenticated REST CRUD API (only `/api/state`, `/api/exec`,
+  `/api/export`), WebSocket live updates, Winbox, mobile-specific layout.
 
-### 2.14 API HTTP
-- /api/state (full state without secrets), /api/exec (returns output), /api/export.
-- Session cookie auth. No REST CRUD, no binary API, no Winbox.
+### 2.14 Export / Import / Backup
+- [x] Atomic save (temp file, fsync, rename), config as console commands,
+  export/import of every subsystem including DHCP options/option sets/relay.
+- [x] Backup save/load/list/restore (conf snapshots in `<dir conf>`).
+- [ ] Dynamic leases/NTP/DNS cache persistence.
 
-### 2.15 Export/Import
-- Atomic save (temp file, fsync, rename). Config as text commands.
-- Dynamic DHCP entries not exported. Leases exported with expires=.
+### 2.15 Monitoring
+- [x] Interface traffic counters and rates; log with filters; SNMPv2c
+  read-only agent (system + ifTable GET/GETNEXT/GETBULK); Netwatch ICMP
+  probes with up/down scripts and counters.
+- [ ] SNMP v3, traps, write access, full MIBs.
+- [ ] Graphing/statistics, NetFlow/sFlow/IPFIX, email alerts.
+- [ ] Torch / live traffic monitor per IP/connection.
 
-### 2.16 Monitoring
-- Interface traffic (Rx/Tx bytes, rates). Log with filter.
-- No SNMP, no graphing, no alerting.
-
-## 3. Build and test results
+## 3. Build and test results (v0.27.0, 2026-12-30)
 
 ### Build
-- **Status:** SUCCESS
-- **Command:** `sh scripts/build.sh` (run in WSL2 Kali)
-- **Output:** `routerwr-host` (1.08 MB), `routerwr-mips` (2.09 MB), `routerwr-initramfs.cpio.gz` (11.7 MB), `routerwr-client.cpio.gz` (1.33 MB)
-- **Exit:** 0
+- `python3 scripts/mkweb.py` → regenerated `src/web_assets.c/.h`.
+- `sh scripts/build.sh`: SUCCESS, 0 errors (only the known static
+  `getaddrinfo` MIPS warning): `out/routerwr-host`, `out/routerwr-mips`,
+  initramfs images.
+- `RW_NO_INITRAMFS=1 sh scripts/build-arch.sh`: 7 static binaries, 0 warnings.
 
-### Tests (last full run: 2026-12-16)
-- **Command:** `python3 scripts/qemu-demo.py`
-- **Result:** 206 PASS, 0 FAIL
-  - 73 console/web checks
-  - 56 TAP network checks
-  - 19 multi-WAN checks
-  - 54 socket fallback checks
-  - 4 final checks
-- **Log:** `out/demo-v11-routes.log`
+### Tests
+- `tests/dhcp_selftest.py`: **64 checks / 0 failed** (3 runs).
+- `tests/test_host.py`: **425 PASS**.
+- `tests/dns_selftest.py`: **66 / 0**; `tests/ipv6_selftest.py`: **68 / 0 / 1
+  skipped**; `tests/ipv6_phase2_selftest.py`: **131 / 0 / 1 skipped**;
+  `tests/snmp_selftest.py`: **15 / 0**; `tests/arch_selftest.py`: **48 / 0**
+  (7 binaries via qemu-user); `tools/license.py selftest`: ok.
+- `scripts/qemu-demo.py`: **303 PASS / 0 FAIL** (Malta + TAP/socket + multi-WAN).
+- `node --check web/app.js`: OK.
 
-### Multi-WAN test (separate)
-- **Command:** `python3 scripts/qemu-multiwan-demo.py`
-- **Result:** 19 PASS, 0 FAIL
-- **Log:** `out/qemu-multiwan-demo.log`
+## 4. Gap table vs MikroTik / OPNsense / OpenWrt
 
-### Known test limitations
-- Socket fallback mode omits 2 TCP dst-nat checks (short frames in slirp).
-- Multi-WAN test requires TAP mode (not socket).
-- No persistence test (initramfs is RAM; config lost on reboot).
-- No physical ED500 test.
-- No HTTPS/session brute-force test.
+### 4.1 Critical gaps (block production use)
 
-## 4. Gap assessment vs MikroTik RouterOS / OPNsense / OpenWrt
-
-### 4.1 Critical gaps (blocks production use)
-
-| Capability | MikroTik | OPNsense | OpenWrt | RouterWR status |
+| Capability | MikroTik | OPNsense | OpenWrt | RouterWR v0.27.0 |
 |---|---|---|---|---|
-| IPv6 | Full | Full | Full | Mostly (v0.26.0): real dual-stack addresses/routes, NDP read, IPv6 firewall + NAT66, ICMPv6 ping, `check-gateway=ping`, RA/SLAAC (`/ipv6 nd` + RDNSS/DNSSL), DHCPv6 client (IA_NA + IA_PD + DNS), DHCPv6 server (stateful + stateless + leases), DNS over IPv6 UDP/TCP (static PTR/SRV included) and IPv6 DNS/NTP upstreams; missing NPTv6, editable NDP |
-| HTTPS / TLS | Yes | Yes | Yes | **Missing** (HTTP only) |
-| SSH | Yes | Yes | Yes | **Missing** |
-| VPN (any) | Full (IPsec, WG, L2TP, PPTP, OVPN, SSTP) | Full (IPsec, OVPN, WG) | Full (WG, OVPN, IPsec) | **Missing entirely** |
-| Dynamic routing (OSPF/BGP/RIP) | Full | Full (FRR) | Partial (Babel, OSPF, BGP) | **Missing entirely** |
-| Stateful firewall / conntrack | Full | Full (pf) | Full (nftables) | Partial (iptables external, no conntrack config) |
-| NAT advanced (redirect, netmap, helpers) | Full | Full | Full | Partial (masquerade/src-nat/dst-nat only) |
-| Persistent storage | Yes (flash) | Yes (disk) | Yes (overlay) | **Missing** (RAM only, no disk/NAND test) |
-| Wireless | Full | No | Full | **Missing** (not applicable to ED500 but expected for router) |
+| HTTPS / TLS | Yes | Yes | Yes | **[ ] Missing** (HTTP only) |
+| SSH | Yes | Yes | Yes | **[ ] Missing** |
+| VPN (WireGuard/IPsec/OVPN/L2TP) | Full | Full | Full | **[ ] Missing entirely** |
+| Persistent storage (config, leases) | Yes (flash) | Yes (disk) | Yes (overlay) | **[ ] Missing** (RAM only, no disk/NAND test) |
+| Own firewall backend (no iptables) | Yes | Yes (pf) | Yes (nftables) | **[ ] Missing** (external iptables/ip6tables) |
+| Dynamic routing (OSPF/BGP/RIP) | Full | Full (FRR) | Partial | **[ ] Missing entirely** |
+| IPv6 | Full | Full | Full | **[~] Mostly**: dual-stack, firewall, NAT66, RA+RDNSS/DNSSL, DHCPv6 client/server, IPv6 DNS/NTP; missing NPTv6, editable NDP, IA_PD server, NAT66 hardware verification |
+| Stateful firewall / conntrack | Full | Full (pf) | Full (nftables) | **[~] Partial**: conntrack states match works, config helpers/mangle/raw missing |
+| NAT advanced (redirect, netmap, helpers, hairpin) | Full | Full | Full | **[~] Partial**: masquerade/src-nat/dst-nat only |
+| Wireless | Full | No | Full | **[ ] Missing** (not applicable to ED500) |
+| Working persistence + disk images | Yes | Yes | Yes | **[ ] Missing** |
 
-### 4.2 High-value gaps (expected by users)
+### 4.2 High-value gaps (expected by users) — done ✅ / partial 🟡 / missing ❌
 
-| Capability | Status in RouterWR |
+| Capability | Status in RouterWR v0.27.0 |
 |---|---|
-| SNMP (monitoring) | Partial (read-only v2c agent, MIB-II basics; v0.20.0) |
-| NTP server | Implemented (v0.26.0): NTPv4 UDP 123 IPv4+IPv6, stratum from synced client or local clock, no authentication/broadcast |
-| Scheduler / cron | Missing |
-| Packages / updates | Missing |
-| Scripting engine | Missing |
-| Mangle / QoS / queues | Missing |
-| Raw table / prerouting | Missing |
-| Connection tracking helpers (FTP/SIP/PPTP) | Missing |
-| DHCP relay | Missing |
-| DHCP option sets / PXE / bootfile | Missing |
-| DNS: AAAA, MX, CNAME, TXT, NS, PTR, SRV records | Implemented for /ip dns static (v0.26.0); dynamic AAAA upstream answers in cache still partial |
-| DNS over HTTPS / TLS / DNSSEC | Missing |
-| DNS allow-remote-requests enforcement | Implemented (v0.26.0): loopback/connected subnets served, others REFUSED unless `yes` |
-| IPv6 DNS | UDP/TCP 53 on `::`, AAAA/PTR/SRV and IPv6 upstream transport (v0.26.0) |
-| Bridge: STP, VLAN filtering, hw offload | Missing |
-| Bridge: RSTP/MSTP | Missing |
-| Interface bonding / teaming | Missing |
-| VLAN on bridge (802.1Q) | Missing (VLAN on physical only) |
-| QoS / traffic shaping / queues | Missing |
-| Port forwarding UI helpers | Partial (dst-nat exists) |
-| UPnP / NAT-PMP | Missing |
-| DDNS (dynamic DNS client) | Missing |
-| Bandwidth test / speed test | Missing |
-| Graphing / statistics | Missing |
-| Email / alerts | Missing |
-| User manager / RADIUS | Missing |
-| Safe mode / undo | Missing |
-| Winbox | Missing |
-| REST API (CRUD) | Missing (only exec/state/export) |
-| WebSocket / live updates | Missing |
-| Auto-refresh in web UI | Missing |
-| KDF for passwords (PBKDF2/argon2) | Partial (2000-round iterated SHA-256 with p2 salt, not PBKDF2/argon2) |
-| Brute-force protection | Partial (web login lockout 5 failures / 60 s; console has none) |
-| Per-command permissions by group | Partial (read-only enforced; write == full) |
-| Security headers / CSRF origin check | Implemented (CSP, X-Frame-Options DENY, Referrer-Policy, Permissions-Policy; same-origin POST check) |
-| print where with and/or expressions | Missing (single condition only) |
-| move in menus other than firewall | Missing |
-| print detail for all menus (e.g. ARP) | Partial |
-| Leases state management (offered/waiting) | Missing |
-| DHCP client NTP option | Missing |
+| SNMP monitoring | ✅ read-only v2c agent (system + ifTable, v0.20.0) |
+| NTP server | ✅ NTPv4 UDP 123 IPv4+IPv6, no auth/broadcast (v0.26.0) |
+| Scheduler / cron | ✅ `/system scheduler` interval/on-event/runs (v0.19.0) |
+| Packages / signed updates | ✅ signed update check + boot apply (v0.12.0/v0.13.0) |
+| Scripting engine | ❌ (only scheduler running CLI lines) |
+| Logging: file + remote syslog | ✅ rules/actions, disk file rotation, remote syslog (v0.19.0) |
+| Backup: manual / scheduled / encrypted | 🟡 manual save/load/restore; scheduled+encrypted missing |
+| Mangle / QoS / queues | ❌ |
+| Raw/prerouting table, conntrack helpers | ❌ |
+| DHCP relay | ✅ v0.27.0 |
+| DHCP option sets / PXE / bootfile | ✅ v0.27.0 (`/ip dhcp-server option`, option sets, `dhcp-option-set=`) |
+| DNS static records A/AAAA/CNAME/NS/MX/TXT/PTR/SRV | ✅ v0.22.0/v0.26.0 |
+| DNS over HTTPS/TLS, DNSSEC | ❌ |
+| DNS allow-remote-requests enforcement | ✅ v0.26.0 |
+| IPv6 DNS (UDP/TCP 53 on `::`, IPv6 upstreams) | ✅ v0.26.0 |
+| Bridge: STP/RSTP/MSTP, VLAN filtering, hw offload | ❌ |
+| VLAN on bridge (802.1Q) | ❌ (physical interface only) |
+| Interface bonding / teaming | ❌ |
+| QoS / traffic shaping / queues | ❌ |
+| UPnP / NAT-PMP | ❌ |
+| DDNS (dynamic DNS client) | ❌ |
+| Bandwidth test / speed test | ❌ (traceroute, dns-lookup, wol, ping exist) |
+| Graphing / statistics | ❌ |
+| Email / alerting | ❌ |
+| RADIUS / 802.1X / TACACS+ | ❌ |
+| Safe mode / undo | ❌ |
+| Winbox | ❌ |
+| REST API (CRUD) | ❌ (only exec/state/export) |
+| WebSocket / live updates | ❌ |
+| Auto-refresh in web UI | ✅ light poll every 1 s for header/traffic |
+| PBKDF2/Argon2 KDF | 🟡 iterated SHA-256 (2000 rounds, p2 salt) |
+| Console brute-force lockout | ❌ (web has 5-failure/60 s lockout) |
+| Per-command permissions by group | 🟡 read-only enforced; write == full |
+| Security headers / CSRF origin check | ✅ |
+| `print where` with and/or expressions | ❌ (single condition) |
+| `move` outside firewall | ❌ |
+| Lease persistence / offered-waiting states | ❌ |
+| DHCP conflict detection | ❌ |
+| DHCP client NTP option | ❌ |
+| PPPoE client/server | ❌ |
 
-### 4.3 Medium-value gaps (nice to have)
+### 4.3 Medium/longer-term gaps
 
 | Capability | Status |
 |---|---|
-| Console: find with combined conditions | Missing |
-| Column customization in print | Missing |
-| Custom scripts / scheduler | Missing |
-| Netwatch (host monitoring) | Implemented (ICMP probes, up/down scripts, v0.20.0) |
-| Tool: traceroute, bandwidth test | Missing (ping only) |
-| Tool: torch (traffic monitor) | Missing |
-| Hotspot / captive portal | Missing |
-| Proxy / web proxy | Missing |
-| SOCKS proxy | Missing |
-| IP accounting | Missing |
-| IP settings (TTL, etc.) | Missing |
-| IPv4 settings (arp, route cache) | Missing |
-| Firewall: address lists from DNS | Missing |
-| Firewall: layer7 protocol | Missing |
-| Firewall: time-based rules | Missing |
-| NAT: hairpin / NAT reflection | Missing |
-| DHCP: static leases by MAC (exists but limited) | Partial |
-| DHCP: conflict detection | Missing |
-| DNS: DoH/DoT upstream | Missing |
-| NTP: multiple servers, fallback | Partial |
-| Logging: to file, remote syslog | Missing (console only) |
-| Backup: scheduled, encrypted | Missing (manual only) |
-| Users: SSH keys, certificates | Missing |
-| Certificates management | Missing |
-| IPsec / IKE policies | Missing |
-| WireGuard interface management | Missing |
-| OpenVPN server/client | Missing |
-| L2TP server/client | Missing |
-| PPTP | Missing |
-| GRE / IPIP / EoIP tunnels | Missing |
-| VPLS / MPLS | Missing |
-| BGP / OSPF / RIP | Missing |
-| Multicast (IGMP/PIM) | Missing |
-| IPv6 NPTv6 | Missing (DHCPv6 client/server, RA + RDNSS/DNSSL, NAT66, IPv6 ping and check-gateway exist since v0.25.0) |
-| PPPoE client/server | Missing |
-| LTE/modem support | Missing |
-| SNMP agent | Partial (v2c read-only, v0.20.0) |
-| NetFlow / sFlow / IPFIX | Missing |
-| RADIUS client/server | Missing |
-| TACACS+ | Missing |
-| 802.1X | Missing |
-| UPS monitoring | Missing |
-| Watchdog | Missing |
-| LCD / LED control | Missing (ED500 specific) |
-| Fan control | Missing (ED500 specific) |
-| PoE control | Missing (ED500 specific) |
+| Hotspot / captive portal | ❌ |
+| Web proxy / SOCKS proxy | ❌ |
+| IP accounting / torch | ❌ |
+| IP settings (TTL, rp-filter, ICMP options) | ❌ |
+| Firewall: layer7, time-based rules, DNS address lists | ❌ |
+| NTP authentication / broadcast | ❌ |
+| NTP multiple servers fallback | 🟡 list of servers, no health selection |
+| Certificates management | ❌ |
+| IPsec / IKE, WireGuard, OpenVPN, L2TP, PPTP, SSTP | ❌ |
+| GRE / IPIP / EoIP / VXLAN tunnels | ❌ |
+| VPLS / MPLS | ❌ |
+| OSPF / BGP / RIP / BFD / Babel | ❌ |
+| Multicast (IGMP/PIM) | ❌ |
+| LTE / USB modem, PPPoE | ❌ |
+| NetFlow / sFlow / IPFIX | ❌ |
+| Watchdog, UPS, LCD/LED/fan/PoE (ED500 specific) | ❌ |
+| VRRP / HA | ❌ |
+| IPv6 NPTv6, static NDP, per-prefix preference, DHCPv6 IA_PD server | ❌ |
+| NAT66 verified on real ip6tables in QEMU | ❌ (skipped on WSL host) |
+| ED500 profile in QEMU with `lan1..lan4` | ❌ |
+| Real NAND/disk persistence test | ❌ |
 
 ### 4.4 What RouterWR does well (competitive advantages)
 
-1. **Single binary, no dependencies** — the same C11 code builds static for seven architectures (x86_64, MIPS BE, ARM64, ARMhf, i686, RISC-V, PowerPC) and runs as PID 1 or as a systemd/OpenRC service.
-2. **Real kernel networking** — netlink/ioctl, not shell wrappers.
-3. **Visual fidelity** — WebFig 7.17 clone is pixel-accurate.
+1. **Single static binary, 7 architectures**, runs as PID 1 or `--service` on
+   any Linux; no runtime dependencies beyond optional iptables/ip6tables.
+2. **Real kernel networking** (netlink/ioctl/raw sockets), not shell wrappers:
+   routes, addresses, DHCP/DHCPv6, DNS, NTP, RA, relay, firewall backend.
+3. **Visual fidelity** — WebFig 7.17 clone with RouterWR branding.
 4. **Multi-WAN failover** — real, tested with TAP.
-5. **Real NAT** — masquerade, src-nat, dst-nat with port forwarding.
-6. **Real DHCP/DNS/NTP** — not stubs, tested end-to-end.
-7. **Config as code** — export/import as console commands, atomic save.
-8. **Portable** — `scripts/install.sh` deploys `/usr/sbin/routerwr --service` on any Linux; auto-update selects the asset for the running architecture.
-9. **No license** — free, no MikroTik license needed.
-10. **Tested** — 351 host checks, 68 IPv6 phase 1 namespace checks, 131 IPv6 phase 2/3 namespace checks, 29 DNS checks, 15 SNMP checks, 48 multi-architecture checks and 297 QEMU checks, 0 failures.
+5. **Real NAT** (masquerade/src-nat/dst-nat) with port forwarding.
+6. **Config as code** — export/import of every subsystem, atomic save,
+   backup/restore, scheduler, signed updates.
+7. **Licensing without revocation**, 24 h trial → locked, levels
+   free/basic/pro, offline RSA-2048 verification.
+8. **End-to-end tested** — see `docs/TESTING.md` v0.27.0 for real figures.
 
-## 5. Recommended next implementation target
+## 5. Roadmap (ordered priority) — done / pending
 
-### Recommendation: **HTTPS/TLS, `/ipv6 dhcp-server` and persistent configuration storage**
+### Phase A — production safety (bloqueantes)
+- [ ] HTTPS/TLS for the web UI (own TLS or cert + key files, self-signed
+  generator), HSTS-like headers, session expiration/idle timeout.
+- [ ] SSH server (password + public key, restricted CLI commands).
+- [ ] Persistent storage: config + leases + DNS cache on disk/NAND, tested
+  across reboot (QEMU persistent disk).
+- [ ] Own firewall backend by netlink (nftables rule set) removing the
+  external iptables/ip6tables binary; then add mangle/raw/helpers.
+- [ ] Console login lockout; Argon2/PBKDF2 KDF; per-command `write` perms.
 
-**Done in v0.25.0 (IPv6 phase 3):**
-- `/ipv6 nd` RDNSS (option 25) and DNSSL (option 31) records in the real Router Advertisements, configured with `dns-server` and `dns-domain`.
-- `/ipv6 dhcp-server` — stateful DHCPv6 (Solicit/Request/Renew/Rebind/Confirm/Release/Decline, IA_NA, Rapid Commit, T1/T2, DNS, FQDN) and stateless Information-Request, with in-memory leases, validation and export/import.
-- `/ipv6 dhcp-server lease print` and `/api/state` (`ipv6DhcpServers`, `ipv6DhcpLeases`); web page IP → IPv6 DHCP Server (DHCP Server/Leases tabs).
+### Phase B — connectivity
+- [ ] WireGuard (peer config, keys, UDP listen, real handshake/route tests).
+- [ ] VPN: IPsec/OVPN/L2TP later.
+- [ ] PPPoE client/server, DDNS, UPnP/NAT-PMP.
+- [ ] Policy routing / alternate tables / ECMP / VRF.
 
-**Done in v0.24.0 (IPv6 phase 2):**
-- `/ipv6 nd` — real Router Advertisements per interface (prefix PIO, MTU, SLLA, M/O flags, preference, lifetimes, interval), falling back to the /64 delegated by a bound DHCPv6 client.
-- `/ipv6 dhcp-client` — UDP 546/547 DHCPv6 client with DUID-LL, IA_NA, IA_PD, Rapid Commit, DNS and status handling; dynamic addresses in the kernel.
-- `/ipv6 firewall nat` — NAT66 (masquerade, src-nat, dst-nat) on the ip6tables nat table with graceful degradation.
-- `check-gateway=ping` for IPv6 routes (real ICMPv6 probing, 2-failure withdrawal) and ICMPv6 `/ping` in CLI and web UI.
-- Web UI: IPv6 ND, IPv6 DHCP Client, IPv6 Firewall Filter/NAT tabs, IPv6 route reachability; `/api/state` fields.
+### Phase C — switching & QoS
+- [ ] STP/RSTP, VLAN filtering, VLAN on bridge, bonding.
+- [ ] Queues (HTB/CAKE), mangle/marks, torch, IP accounting.
+- [ ] Dynamic routing (OSPF first, then BGP/RIP), VRRP.
 
-**Done in v0.23.0 (IPv6 phase 1):**
-- `/ipv6 address` and `/ipv6 route` with real netlink AF_INET6, stateless reconciliation with the kernel, IPv6 forwarding management.
-- `/ipv6 neighbor print` (read-only NDP cache).
-- `/ipv6 firewall filter` with ip6tables (add/set/remove/enable/disable/print/move/export).
+### Phase D — polish
+- [ ] DNS DoH/DoT + DNSSEC; NTP auth; SNMP v3/traps; NetFlow/sFlow;
+  graphing; email alerts; certificates; RADIUS/802.1X.
+- [ ] REST CRUD API, WebSocket live state, Safe Mode/undo, Winbox.
+- [ ] IPv6 phase 4: NPTv6, static NDP, IA_PD server, per-prefix preference,
+  NAT66 hardware verification.
+- [ ] ED500 profile QEMU test with `lan1..lan4`; real NAND persistence test.
 
-**Remaining IPv6 work (phase 4):**
-- NPTv6, per-prefix route preference, editable neighbor discovery.
-- DNS over IPv6 upstreams.
-- Prefix delegation from the DHCPv6 server (`/ipv6 dhcp-server` IA_PD) and lease persistence across reboots.
-- Real NAT66 verification on a host/image with legacy ip6tables and the `nat` table (the host WSL test skips it; QEMU MIPS needs the ip6tables modules).
+### Done in v0.27.0
+- [x] `/ip dhcp-server option`: custom DHCP options (literal or hex), max
+  `RW_MAX_DHCP_OPTION` 32.
+- [x] `/ip dhcp-server option sets`: named option lists, max 16; rename
+  updates references; removal blocked while used by server/network.
+- [x] `dhcp-option-set=` on `/ip dhcp-server` and `/ip dhcp-server network`;
+  options sent after standard ones, skip standard codes/hostname/disabled/
+  duplicates, 312-byte limit.
+- [x] `/ip dhcp-relay`: real relay thread forwarding client→server and
+  server→client with giaddr selection, hop limit, socket rebuild on config
+  changes; licensed `dhcp-server`; CLI/export/import/web/state.
+- [x] Tests: new `tests/dhcp_selftest.py` (64 checks, real DHCP/relay in
+  network namespaces), `tests/test_host.py` 425 PASS, `scripts/qemu-demo.py`
+  +2 web checks, docs updated.
 
-**Alternative candidates considered:**
-- **HTTPS/TLS:** HTTP-only management is the largest security gap; narrow, self-contained scope.
-- **Persistent storage (disk/NAND):** Needed for production but a porting task, not a feature gap.
-- **VPN (WireGuard):** High value; depends on a solid dual-stack (now in place).
-- **Dynamic routing (OSPF/BGP):** High value but complex.
-- **Stateful firewall / conntrack config:** iptables backend already provides basic conntrack; own netlink backend later.
+### Done in v0.26.0
+- [x] DNS over IPv6 UDP/TCP, IPv6 upstreams, `allow-remote-requests`
+  enforced, PTR/SRV records, NTPv4 server IPv4+IPv6.
+
+### Done in v0.25.0
+- [x] RDNSS/DNSSL in RA; stateful/stateless DHCPv6 server with leases;
+  web IPv6 DHCP Server/Leases pages.
+
+### Remaining IPv6 work (phase 4)
+- [ ] NPTv6, static/editable NDP, per-prefix route preference.
+- [ ] DHCPv6 server IA_PD delegation, lease persistence.
+- [ ] Real NAT66 verification with legacy ip6tables in QEMU/TAP.

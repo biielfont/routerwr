@@ -2663,11 +2663,91 @@ python3 scripts/qemu-demo.py
 - `scripts/qemu-demo.py`: **301 PASS / 0 FAIL**; sin QEMU, TAP ni netns
   residuales.
 
+## v0.27.0: DHCP avanzado — opciones personalizadas, option sets y DHCP relay (2026-12-30)
+
+**Qué se probó**
+
+- `src/config.h`/`.c`: `RW_MAX_DHCP_OPTION 32`, `RW_MAX_DHCP_OPTION_SET 16`,
+  `RW_MAX_DHCP_RELAY 8`; structs `rw_dhcp_option` (`name`, `code`, `value`,
+  `comment`, `disabled`), `rw_dhcp_option_set` (`name`, `options[256]` CSV,
+  `comment`, `disabled`) y `rw_dhcp_relay` (`name`, `interface`, `dhcp_server`,
+  `local_address`, `comment`, `disabled`); `dhcp_option_set[256]` en
+  `rw_dhcp_server` y `rw_dhcp_network`; limpieza en
+  `reset_keep_physical`/`cleanup_iface_refs`; export de option, option sets
+  (siempre `options="%s"`, incluso vacío), `dhcp-option-set=` y relay.
+- `src/cli.c`/`cli_internal.h`: menús `M_IP_DHCP_SERVER_OPTION`,
+  `M_IP_DHCP_SERVER_OPTION_SET`, `M_IP_DHCP_RELAY`, `resolve_find`,
+  descripciones/params y `merge_two_word_menus()` para unir `option` + `sets`
+  en `exec_line_internal` y en el autocompletado.
+- `src/commands.c`: add/set/remove/enable/disable/print/print detail/where/
+  export de los tres menús, validación (`code must be` 1..254, `bad value` para
+  hex impar, `options is required`, `bad options list`, `no such DHCP option
+  set`, IPv4 obligatoria en relay), renombrado que actualiza referencias
+  (option → option sets; option set → servidores y redes) y borrado bloqueado
+  si está en uso (`failure: ... is used by ...`); `add_dhcp_option_set`/
+  `set_dhcp_option_set` aceptan `options=""` (vacía la lista); `print detail`
+  incluye `comment`.
+- `src/services.c`: `dhcp_std_opt_code`, `dhcp_option_bytes`,
+  `dhcp_collect_options` y `dhcp_send_reply` añaden las opciones personalizadas
+  tras las estándar y el hostname (omiten códigos estándar
+  1/3/6/12/15/28/42/51/53/54/58/59, deshabilitadas y duplicados; límite 312
+  bytes; primero el set del servidor y luego el de la red). `dhcp_relay_thread`
+  mantiene por entrada un `cfd` UDP 67 (`SO_REUSEADDR|SO_BROADCAST|SO_BINDTODEVICE`
+  en la interfaz cliente) y un `sfd` UDP 67 ligado a `giaddr`, reenvía
+  cliente→servidor (`giaddr`=`local-address` o IPv4 de la interfaz, `hops+1` si
+  <16) y servidor→cliente (broadcast si flag 0x8000 o `ciaddr==0`, si no
+  unicast a `ciaddr:68`), reconstruye sockets si cambia la config o la IPv4 de
+  la interfaz, cierra los no usados y exige la feature `dhcp-server`.
+- `src/web.c`/`web/app.js`: pestañas Option/Option Sets/Relay en DHCP Server,
+  formularios y acciones, `dhcp-option-set` en DHCP y Networks; `/api/state`
+  añade `dhcpOptions`, `dhcpOptionSets`, `dhcpRelays` y `optionSet`;
+  `web_assets.c` regenerado; `node --check web/app.js` OK.
+- Prueba nueva `tests/dhcp_selftest.py` en `unshare -n` (topología `dummy0`
+  → `ether1` LAN DHCP, veth `eth0`/`peer0` → `ether2` lado cliente del relay,
+  veth `eth1`/`srv0` (netns servidor) → `ether3` uplink; licencia `pro`
+  importada y `--service --web-port ... --web-bind 127.0.0.1`):
+  **64 checks / 0 failed**, 3 ejecuciones seguidas. Cubre validación CLI
+  (códigos, hex, duplicados, `code=0`, hex impar, set inexistente, relay con
+  servidor inválido), `print detail` de option/option sets/servidor/red/relay,
+  protecciones de borrado (option usada por set, set usado por servidor o red),
+  export/import, renombrado de option y de set, `dhcp-option-set=` vacío y
+  `options=` vacío; Offer/Ack reales en la LAN: opciones 66/67 literales, 150
+  hex una sola vez, set del servidor gana sobre el de la red, opción 224
+  deshabilitada omitida, códigos estándar 3/53 omitidos, opciones estándar 1/3/6/
+  15/42 presentes, lease visible en `/api/state`; relay real ida y vuelta:
+  Discover del cliente en ether2 llega a 10.20.0.2 con `giaddr`/`hops`/origen
+  correctos, Offer vuelve al cliente, `local-address` vacío usa la IPv4 de la
+  interfaz (10.30.0.1), web limpia `local-address`, deshabilita (no reenvía ni
+  responde), rehabilita, fija `local-address` y vuelve a reenviar.
+- `tests/test_host.py`: 15 checks nuevos de option, option
+  sets, renombrado, borrado bloqueado, servidor/red con `dhcp-option-set`,
+  relay, export y persistencia entre procesos; total **425 PASS**.
+- `scripts/qemu-demo.py`: +2 checks web (`web dhcp option and option set
+  add/remove`, `web dhcp relay add/disable/remove`) → **303 PASS / 0 FAIL**
+  (`out/qemu-demo-run.log`).
+- `docs/GAP_ASSESSMENT.md` reescrito con el estado real hecho/no hecho por
+  subsistema y hoja de ruta ordenada; README, COMPATIBILITY, ARCHITECTURE y
+  AGENTS.md actualizados.
+
+**Resultado**
+
+- `python3 scripts/mkweb.py` → `src/web_assets.c/.h` regenerados.
+- `sh scripts/build.sh`: 0 errores, solo el aviso conocido `getaddrinfo`
+  estático de MIPS; `out/routerwr-host`, `out/routerwr-mips` e initramfs.
+- `RW_NO_INITRAMFS=1 sh scripts/build-arch.sh`: 7 binarios estáticos
+  (x86_64, mips, arm64, armhf, i686, riscv64, powerpc), 0 warnings.
+- `tests/dhcp_selftest.py` **64/0** (3 veces); `tests/test_host.py` **425
+  PASS**; `tests/dns_selftest.py` **66/0**; `tests/ipv6_selftest.py`
+  **68/0/1**; `tests/ipv6_phase2_selftest.py` **131/0/1**;
+  `tests/snmp_selftest.py` **15/0**; `tests/arch_selftest.py` **48/0**;
+  `tools/license.py selftest` ok; `node --check web/app.js` ok.
+- `scripts/qemu-demo.py`: **303 PASS / 0 FAIL**; sin QEMU, TAP ni netns
+  residuales.
+
 ## Próximas pruebas obligatorias
 
 1. Reiniciar QEMU con un disco persistente y verificar configuración y leases.
 2. Probar el perfil `ed500` en QEMU con nombres `lan1..lan4`.
 3. Probar en el ED500 solo por TFTP/RAM, sin escribir NAND.
-4. Probar DHCP relay, reservas por MAC y varios servidores DHCP con pools
-   nombrados.
-5. Añadir HTTPS y probar expiración, cierre y fuerza bruta de sesiones web.
+4. Añadir HTTPS y probar expiración, cierre y fuerza bruta de sesiones web.
+5. Probar SSH (contraseña y clave pública) y WireGuard con handshake real.
