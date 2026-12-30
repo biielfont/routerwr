@@ -18,17 +18,19 @@ uno, su paquete `.rw` (`scripts/mkpackage.py`); el auto-actualizador
 | `routerwr-riscv64` | `riscv64-linux-gnu-gcc`        | `riscv64`             |
 | `routerwr-powerpc` | `powerpc-linux-gnu-gcc`        | `ppc` / `ppc64`       |
 
-Cada binario `routerwr-<arch>` viaja en el release junto a
-`routerwr-<arch>.rw` (cabecera `RWRW1` + binario) y, para x86_64, la ISO live
-`routerwr-x86_64.iso` generada por `scripts/mkimage-x86.sh` (BIOS+UEFI).
+`scripts/build-arch.sh` genera `routerwr-<arch>` y su paquete
+`routerwr-<arch>.rw` (cabecera `RWRW1` + binario) en `out/`; el release publica
+solo los `.rw` de las 7 arquitecturas y, para x86_64, la **ISO instalador**
+`routerwr-x86_64.iso` generada por `scripts/mkimage-x86.sh` (BIOS+UEFI;
+instala en disco FAT32 con persistencia en `/persist`).
 
 ```bash
 sh scripts/build-arch.sh                 # compila todas las toolchains disponibles + .rw
 sh scripts/build-arch.sh routerwr-arm64  # solo una
 RW_RELEASE=1 RW_NO_INITRAMFS=1 sh scripts/build-arch.sh   # release, clave de producción
 python3 tests/arch_selftest.py           # ejecuta cada binario con qemu-user
-sh scripts/mkimage-x86.sh                # ISO live x86_64 (requiere busybox-static, xorriso, GRUB)
-python3 tests/image_selftest.py          # arranca la ISO en QEMU BIOS/UEFI
+sh scripts/mkimage-x86.sh                # ISO instalador x86_64 (busybox-static, xorriso, GRUB, kmod, squashfs-tools)
+python3 tests/image_selftest.py          # instala en disco virtual y prueba persistencia en QEMU BIOS/UEFI
 ```
 
 Si falta una toolchain, el script la omite con `[skip]` y sigue; la CI instala

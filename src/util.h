@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define RW_VERSION "0.28.0"
+#define RW_VERSION "0.29.0"
 #define RW_NAME "RouterWR"
 #define RW_BUILD_DATE "2026-12-30"
 
@@ -30,6 +30,9 @@ const char *rw_basename(const char *p);
 int rw_read_file(const char *path, char *buf, size_t n);
 int rw_write_file(const char *path, const char *data);
 int rw_write_file_atomic(const char *path, const char *data);
+/* Flush the directory entry changes of path (rename/unlink) to disk so an
+ * abrupt power loss cannot leave a renamed file unlinked or half committed. */
+void rw_fsync_parent(const char *path);
 int rw_mkdir_p(const char *path, int mode);
 int rw_file_exists(const char *path);
 int rw_random_bytes(void *buf, size_t n);

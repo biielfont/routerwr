@@ -12,10 +12,10 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 | Sistema | `/system identity`, `resource`, `clock`, `routerboard` | Funciona |
 | Logging | `/system logging add/set/remove/enable/disable/print`, `/system logging action ...`, `/log print` | Funciona: reglas `topics` → `action` (con prefijo, `all`/`info`/`warning`/`error`/nombre de topic); acciones `memory`, `disk` y `remote` (syslog UDP RFC 3164, `remote-address=IP[:puerto]`, `syslog-facility=kern/user/daemon/local0..local7`), `print detail`/`where`, `export`/`import` y rotación del fichero a `.old` al pasar de 256 KiB. Sin reglas configuradas escribe en memoria y disco como antes |
 | Licencia | `/system license print`, `import key=...|file=...|<posición>`, `remove` | Funciona: clave `RW1.<payload>.<firma>` RSA-2048 SHA-256 ligada al hardware-id, caducidad, niveles `free`/`basic`/`pro` con features aplicadas por el backend (`dhcp-server,dns-server,firewall,nat,bridge,vlan,multiwan`), trial de 24 h sin licencia y bloqueo después; persiste en `routerwr.lic` |
-| Actualizaciones | `/system package update print`, `check-for-updates`, `install` | Funciona (v0.28.0): release de GitHub, paquete `.rw` por arquitectura (`RWRW1` + asset/version/arch/size/sha256 + binario), verificación SHA-256 del paquete contra `SHA256SUMS` firmado, validación de cabecera/identidad/payload, staging en `upgrade/routerwr-<ver>.rw` y extracción+aplicación en el arranque; gratis para todo el mundo (no depende de la licencia) |
+| Actualizaciones | `/system package update print`, `check-for-updates`, `install` | Funciona (v0.29.0): release de GitHub (solo `.rw` + ISO + `SHA256SUMS` + firma), paquete `.rw` por arquitectura (`RWRW1` + asset/version/arch/size/sha256 + binario), verificación SHA-256 del paquete contra `SHA256SUMS` firmado, validación de cabecera/identidad/payload, staging en `upgrade/routerwr-<ver>.rw` y extracción+aplicación en el arranque (también sobre `/routerwr` en un sistema x86_64 instalado); gratis para todo el mundo (no depende de la licencia) |
 | Sistema | `reboot`, `shutdown`, `reset-configuration` | Funciona como PID 1 |
 | Plataforma | `scripts/build-arch.sh`, `--service`, `--web-port`, `--web-bind`, `scripts/install.sh` | Funciona (v0.28.0): estáticos para x86_64, MIPS BE, ARM64, ARMhf, i686, RISC-V y PowerPC, cada uno con su paquete `.rw`; modo servicio en systemd/OpenRC/contenedor/VM y web en puerto y dirección configurables |
-| Imagen live x86_64 | `scripts/mkimage-x86.sh`, `out/routerwr-x86_64.iso`, `tests/image_selftest.py` | Funciona (v0.28.0): ISO arrancable en BIOS y UEFI con kernel Alpine v3.25 `virt` y módulos de red, BusyBox estático, GRUB con entradas VGA y serie, RouterWR como PID 1, identidad `RouterWR` y DHCP cliente en `ether1`; probada en QEMU BIOS/UEFI con login web, `/api/state`, lease DHCP y CLI. Live en RAM: sin persistencia al reiniciar |
+| Imagen instalador x86_64 | `scripts/mkimage-x86.sh`, `out/routerwr-x86_64.iso`, `tests/image_selftest.py` | Funciona (v0.29.0): ISO instalador en BIOS y UEFI con kernel Alpine v3.25 `virt` y módulos (red, almacenamiento, HID, TUN), BusyBox estático y GRUB; arranca directo en el instalador (pide disco, confirma borrado, escribe MBR + GRUB BIOS, partición FAT32 `ROUTERWR` con kernel, initramfs del sistema, RouterWR, `BOOTX64.EFI` y `grub.cfg`); el sistema instalado arranca de disco con identidad `RouterWR`, DHCP cliente en `ether1` y **persistencia** de configuración, usuarios y logs en `/persist` (bind-mount de `/etc`, `/var/log`, `/routerwr`); probado en QEMU BIOS/UEFI: instalación, login web, `/api/state`, lease DHCP, CLI, `/system reboot`, cambio de contraseña/identidad persistente y rechazo de la contraseña vacía antigua (28 PASS) |
 | Copias | `/system backup save/load/remove/print` | Funciona: `routerwr-<name>.conf` junto a la configuración; `load` restaura en caliente (reconcilia direcciones, bridges, VLANs, firewall, rutas y servicios) y guarda el resultado |
 | Config | `export`, `import`, guardado atómico | Funciona |
 | Usuarios | `add`, `set`, `remove`, `enable`, `disable`, `print` | Funciona |
@@ -91,18 +91,20 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
   se avisa una vez y las reglas quedan guardadas sin aplicar.
 - **Bridge**: bridge software de Linux. No hay offload al switch, STP
   configurable, VLAN filtering ni `hw=yes`.
-- **Login**: consola y web propia. Sin SSH, Telnet ni HTTPS. La API HTTP es
-  mínima y no sustituye a una API REST completa de RouterOS.
-- **Imagen live x86_64**: es una imagen live en RAM construida con el kernel
-  `virt` de Alpine v3.25 y los módulos incluidos en `initramfs-virt` (entre
-  ellos `virtio_net`, `e1000`, `e1000e`, `vmxnet3` y `ena`). `/init` intenta
-  cargar además `r8169`, `igb`, `tg3` y otros drivers de red, pero solo
-  funcionan los que existen en esos módulos; no incluye todos los drivers de
-  todas las NICs físicas. No incluye persistencia en disco/NAND ni un
-  instalador: está pensada para virtualizar, arrancar en un PC/router x64 o
-  servir de base a la persistencia. La config inicial añade DHCP cliente en
-  `ether1` y la web queda en TCP 80 con `admin` sin contraseña (como en
-  cualquier primer arranque).
+- **Login**: consola y web propia; un usuario vacío se rechaza en la web y en
+  la consola (ya no se interpreta como `admin`). Sin SSH, Telnet ni HTTPS. La
+  API HTTP es mínima y no sustituye a una API REST completa de RouterOS.
+- **Imagen instalador x86_64**: construida con el kernel `virt` de Alpine
+  v3.25 (`vmlinuz-virt` + `initramfs-virt` + `modloop-virt`) y los módulos de
+  red, almacenamiento (`sd_mod`, `nvme`, `sr_mod`, `cdrom`), HID y `tun`. No
+  incluye todos los drivers de todas las NICs físicas. El instalador escribe
+  MBR + GRUB BIOS y crea una única partición FAT32 (`ROUTERWR`) para todo el
+  disco (hasta 2 TiB); el sistema instalado monta esa partición en `/persist`
+  y conserva configuración, usuarios y logs entre reinicios. Las actualizaciones
+  `.rw` se aplican sobre `/routerwr` (bind-mount del binario persistente). La
+  config inicial añade DHCP cliente en `ether1` y la web queda en TCP 80 con
+  `admin` sin contraseña (como en cualquier primer arranque); los leases DHCP
+  siguen en memoria.
 - **Contraseñas**: sal de 48 bits con prefijo `p2` y cadena SHA-256 iterada
   2000 veces, comparación en tiempo constante; los hashes antiguos (sal de
   16 hex y una sola ronda) siguen funcionando y se migran al cambiar la

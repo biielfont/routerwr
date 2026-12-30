@@ -1,15 +1,21 @@
 #!/bin/sh
-# Build a bootable RouterWR x86_64 live ISO.
+# Build the RouterWR x86_64 installer ISO.
 #
-# The image contains the Linux virt kernel and modules from Alpine Linux
-# (pinned release, downloaded on first build and cached under
-# out/image-cache/), a BusyBox static userland and the RouterWR x86_64 binary
-# as PID 1. It boots on BIOS and UEFI machines/VMs; write it to a USB stick
-# or attach it as a CD-ROM. This is a live (RAM) image: configuration changes
-# are lost on reboot until the persistent storage roadmap item is done.
+# The ISO boots straight into the RouterWR installer on the local console
+# (VGA/keyboard; serial only mirrors installer log lines). The installer
+# partitions the selected disk (MBR, one FAT32 partition starting at sector
+# 2048 with GRUB BIOS core.img embedded in the gap), formats it, and copies
+# the kernel, the system initramfs, the RouterWR binary and the GRUB
+# BIOS/UEFI boot files onto it. The installed system boots from disk with
+# persistent /etc (configuration, licenses, backups) and /var/log.
+#
+# The image contains the Alpine Linux virt kernel and modules (pinned
+# release, downloaded on first build and cached under out/image-cache/), a
+# BusyBox static userland and the RouterWR x86_64 binary.
 #
 # Requirements (Debian/Ubuntu/Kali):
 #   busybox-static xorriso grub-pc-bin grub-efi-amd64-bin mtools cpio gzip
+#   curl kmod squashfs-tools
 #
 # Usage:
 #   sh scripts/mkimage-x86.sh
@@ -25,7 +31,10 @@ ALPINE_RELEASE=${RW_ALPINE_RELEASE:-v3.25}
 ALPINE_BASE=${RW_ALPINE_BASE:-https://dl-cdn.alpinelinux.org/alpine/$ALPINE_RELEASE/releases/x86_64/netboot}
 CACHE=${RW_IMAGE_CACHE:-$OUT/image-cache}
 ROOT="$OUT/image-root"
+IROOT="$OUT/installer-root"
 ISO_ROOT="$OUT/image-iso"
+VERSION=$(sed -n 's/^#define RW_VERSION "\(.*\)"/\1/p' "$HERE/src/util.h")
+GRUB_PC=/usr/lib/grub/i386-pc
 
 if [ ! -x "$BIN" ]; then
     echo "missing $BIN; run sh scripts/build-arch.sh routerwr-x86_64 first" >&2
@@ -44,16 +53,34 @@ if [ -z "${BUSYBOX:-}" ] || [ ! -x "$BUSYBOX" ]; then
     echo "busybox not found; install busybox-static (or set BUSYBOX)" >&2
     exit 1
 fi
-for tool in xorriso grub-mkrescue cpio gzip curl; do
+for tool in xorriso grub-mkrescue grub-mkimage grub-mkstandalone \
+            cpio gzip curl depmod unsquashfs; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "missing build tool: $tool" >&2
         exit 1
     fi
 done
-if ! "$BUSYBOX" --list 2>/dev/null | grep -qx modprobe; then
-    echo "$BUSYBOX has no modprobe applet" >&2
+if [ ! -d "$GRUB_PC" ]; then
+    echo "missing GRUB i386-pc modules in $GRUB_PC (install grub-pc-bin)" >&2
     exit 1
 fi
+GRUB_BIOS_SETUP=""
+for candidate in "$GRUB_PC/grub-bios-setup" "$(command -v grub-bios-setup 2>/dev/null || true)"; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+        GRUB_BIOS_SETUP="$candidate"
+        break
+    fi
+done
+if [ -z "$GRUB_BIOS_SETUP" ]; then
+    echo "missing grub-bios-setup (install grub-pc-bin)" >&2
+    exit 1
+fi
+for applet in modprobe mkdosfs mount umount findfs partprobe dd; do
+    if ! "$BUSYBOX" --list 2>/dev/null | grep -qx "$applet"; then
+        echo "$BUSYBOX has no $applet applet" >&2
+        exit 1
+    fi
+done
 
 mkdir -p "$CACHE"
 fetch_cached() {
@@ -61,18 +88,19 @@ fetch_cached() {
     dest="$CACHE/$name"
     if [ ! -s "$dest" ]; then
         echo "[image] downloading $ALPINE_BASE/$name"
-        curl -fsSL --retry 3 -m 300 -o "$dest.tmp" "$ALPINE_BASE/$name"
+        curl -fsSL --retry 3 -m 600 -o "$dest.tmp" "$ALPINE_BASE/$name"
         mv "$dest.tmp" "$dest"
     fi
 }
 fetch_cached vmlinuz-virt
 fetch_cached initramfs-virt
+fetch_cached modloop-virt
 
-echo "[image] assembling initramfs"
-rm -rf "$ROOT" "$ISO_ROOT"
+echo "[image] assembling kernel modules"
+rm -rf "$ROOT" "$IROOT" "$ISO_ROOT"
 mkdir -p "$ROOT/bin" "$ROOT/sbin" "$ROOT/etc" "$ROOT/proc" "$ROOT/sys" \
          "$ROOT/dev" "$ROOT/tmp" "$ROOT/run" "$ROOT/var/log" "$ROOT/etc/routerwr" \
-         "$ROOT/lib"
+         "$ROOT/lib" "$ROOT/persist" "$ROOT/mnt"
 
 # Kernel modules and dependency metadata from Alpine's virt initramfs.
 MODTMP="$CACHE/extract"
@@ -92,6 +120,45 @@ if [ -z "$KV" ] || [ ! -f "$ROOT/lib/modules/$KV/modules.dep" ]; then
 fi
 echo "[image] kernel modules: $KV"
 
+# Storage, HID and TUN modules that Alpine's netboot initramfs leaves in
+# modloop-virt (the virt kernel has ahci/ata_piix/libata built in, but not
+# sd_mod/sr_mod/nvme/vfat's helpers beyond those already copied above).
+MLOOP="${TMPDIR:-/tmp}/rw-modloop-$$"
+rm -rf "$MLOOP"
+mkdir -p "$MLOOP"
+unsquashfs -no-progress -d "$MLOOP" "$CACHE/modloop-virt" >/dev/null 2>&1 || {
+    echo "cannot extract $CACHE/modloop-virt" >&2
+    exit 1
+}
+MSRC="$MLOOP/modules/$KV/kernel"
+[ -d "$MSRC" ] || MSRC=$(find "$MLOOP" -type d -path "*/modules/$KV/kernel" | head -1)
+if [ -z "$MSRC" ] || [ ! -d "$MSRC" ]; then
+    echo "modloop-virt has no modules/$KV/kernel" >&2
+    exit 1
+fi
+for rel in drivers/scsi/sd_mod.ko drivers/scsi/sr_mod.ko drivers/cdrom/cdrom.ko \
+           drivers/nvme/host/nvme.ko drivers/nvme/host/nvme-core.ko \
+           drivers/hid/hid.ko drivers/hid/uhid.ko drivers/hid/hid-generic.ko \
+           drivers/hid/usbhid/usbhid.ko drivers/net/tun.ko; do
+    if [ -f "$MSRC/$rel" ]; then
+        dst="$ROOT/lib/modules/$KV/kernel/$rel"
+        mkdir -p "$(dirname "$dst")"
+        cp "$MSRC/$rel" "$dst"
+    else
+        echo "[image] warning: $rel not found in modloop-virt" >&2
+    fi
+done
+rm -rf "$MLOOP"
+depmod -b "$ROOT" "$KV" 2>"$OUT/depmod.log" || {
+    cat "$OUT/depmod.log" >&2
+    echo "depmod failed" >&2
+    exit 1
+}
+
+# ---------------------------------------------------------------------------
+# System initramfs: boots the installed router from disk with persistent /etc
+# and /var/log bind-mounted from the FAT32 partition that holds the binary.
+# ---------------------------------------------------------------------------
 cp "$BUSYBOX" "$ROOT/bin/busybox"
 chmod 755 "$ROOT/bin/busybox"
 for applet in sh mount umount modprobe insmod rmmod lsmod ip ifconfig udhcpc \
@@ -99,25 +166,15 @@ for applet in sh mount umount modprobe insmod rmmod lsmod ip ifconfig udhcpc \
               halt wget sha256sum grep sed awk sort head tail free ps df kill \
               killall route netstat nslookup ping sysctl mdev mountpoint chmod \
               chown id uname date printf test true false expr tr cut tee xargs \
-              find which; do
+              find which findfs readlink stat touch ln; do
     ln -sf busybox "$ROOT/bin/$applet"
 done
-ln -sf ../bin/busybox "$ROOT/sbin/modprobe"
-ln -sf ../bin/busybox "$ROOT/sbin/insmod"
-ln -sf ../bin/busybox "$ROOT/sbin/rmmod"
-ln -sf ../bin/busybox "$ROOT/sbin/lsmod"
-ln -sf ../bin/busybox "$ROOT/sbin/ip"
-ln -sf ../bin/busybox "$ROOT/sbin/ifconfig"
-ln -sf ../bin/busybox "$ROOT/sbin/udhcpc"
+for applet in modprobe insmod rmmod lsmod ip ifconfig udhcpc; do
+    ln -sf ../bin/busybox "$ROOT/sbin/$applet"
+done
 
 cp "$BIN" "$ROOT/routerwr"
 chmod 755 "$ROOT/routerwr"
-
-cat > "$ROOT/etc/routerwr.conf" <<'EOF'
-# Portable RouterWR configuration
-/system identity set name="RouterWR"
-/ip dhcp-client add interface="ether1" add-default-route=yes use-peer-dns=yes
-EOF
 
 cat > "$ROOT/init" <<'EOF'
 #!/bin/busybox sh
@@ -125,14 +182,47 @@ export PATH=/sbin:/bin:/usr/sbin:/usr/bin
 /bin/mount -t proc proc /proc 2>/dev/null
 /bin/mount -t sysfs sysfs /sys 2>/dev/null
 /bin/mount -t devtmpfs devtmpfs /dev 2>/dev/null
-/bin/mkdir -p /dev/pts /tmp /run /var/log /etc/routerwr
+/bin/mkdir -p /dev/pts /tmp /run /var/log /etc /persist 2>/dev/null
 /bin/mount -t devpts devpts /dev/pts 2>/dev/null
 /bin/mount -t tmpfs tmpfs /tmp 2>/dev/null
 /bin/mount -t tmpfs tmpfs /run 2>/dev/null
+# Storage and HID/TUN modules first so the persistent partition can be found.
+for m in virtio_blk sd_mod sr_mod cdrom nvme vfat fat nls_cp437 nls_iso8859-1 \
+         nls_utf8 uhid hid usbhid tun; do
+    /sbin/modprobe "$m" 2>/dev/null
+done
+# Locate the RouterWR FAT32 partition (label ROUTERWR with /routerwr on it).
+PERSIST=""
+tries=0
+while [ $tries -lt 15 ]; do
+    for dev in /dev/sd?[0-9] /dev/vd?[0-9] /dev/hd?[0-9] /dev/xvd?[0-9] \
+               /dev/nvme?n?p[0-9] /dev/mmcblk?p[0-9]; do
+        [ -b "$dev" ] || continue
+        if /bin/mount -t vfat -o rw "$dev" /persist 2>/dev/null; then
+            if [ -f /persist/routerwr ]; then
+                PERSIST="$dev"
+                break
+            fi
+            /bin/umount /persist 2>/dev/null
+        fi
+    done
+    [ -n "$PERSIST" ] && break
+    tries=$((tries + 1))
+    /bin/sleep 1
+done
+if [ -n "$PERSIST" ]; then
+    /bin/mkdir -p /persist/etc /persist/etc/routerwr /persist/var/log
+    /bin/mount --bind /persist/etc /etc
+    /bin/mount --bind /persist/var/log /var/log
+    /bin/touch /persist/.routerwr-boot
+    : > /routerwr
+    /bin/mount --bind /persist/routerwr /routerwr
+fi
 # Load common virt/VM and physical NIC drivers available in the virt kernel.
-for m in virtio_net virtio_blk e1000 e1000e vmxnet3 r8169 8139too 8139cp \
+for m in virtio_net e1000 e1000e vmxnet3 r8169 8139too 8139cp \
          pcnet32 igb igbvf ixgbe tg3 ena hv_netvsc xen-netfront forcedeth \
-         alx atl1c via-rhine sis900 ne2k-pci; do
+         alx atl1c via-rhine sis900 ne2k-pci usb-storage xhci-pci ehci-pci \
+         uhci-hcd ohci-pci; do
     /sbin/modprobe "$m" 2>/dev/null
 done
 /bin/ip link set lo up 2>/dev/null
@@ -142,35 +232,325 @@ exec /routerwr
 EOF
 chmod 755 "$ROOT/init"
 
+echo "[image] packing system initramfs"
 (cd "$ROOT" && find . -print0 | cpio --null -o -H newc --owner=0:0 2>/dev/null | gzip -9) \
-    > "$OUT/initramfs-x86_64.cpio.gz"
+    > "$OUT/initramfs-system.cpio.gz"
+
+# ---------------------------------------------------------------------------
+# GRUB artifacts for the installed disk: BIOS core image placed in the MBR
+# gap (the installer dd's it and writes the partition table) and a
+# standalone UEFI binary that boots /EFI/BOOT/BOOTX64.EFI.
+# ---------------------------------------------------------------------------
+GTMP="${TMPDIR:-/tmp}/rw-grub-$$"
+DISK_GRUB="$GTMP/disk-grub.cfg"
+rm -rf "$GTMP"
+mkdir -p "$GTMP"
+cat > "$DISK_GRUB" <<'EOF'
+set default=0
+set timeout=0
+search --no-floppy --file --set=root /boot/vmlinuz
+menuentry "RouterWR" {
+    linux /boot/vmlinuz console=tty0 loglevel=4
+    initrd /boot/initramfs.cpio.gz
+}
+EOF
+
+echo "[image] preparing GRUB BIOS core"
+mkdir -p "$GTMP/gd" "$GTMP/gd2"
+for f in "$GRUB_PC"/*; do
+    ln -sf "$f" "$GTMP/gd/$(basename "$f")"
+done
+grub-mkimage -O i386-pc -d "$GTMP/gd" -p '(,msdos1)/boot/grub' \
+    -o "$GTMP/core.img" \
+    biosdisk part_msdos fat normal boot linux configfile search \
+    search_fs_file search_fs_uuid echo test all_video
+ln -sf "$GRUB_PC/boot.img" "$GTMP/gd2/boot.img"
+cp "$GTMP/core.img" "$GTMP/gd2/core.img"
+# Synthetic MBR: one bootable 0x0c partition at sector 2048 (matches what the
+# installer writes), so grub-bios-setup can embed core.img in the gap.
+dd if=/dev/zero of="$GTMP/disk.img" bs=512 count=8192 2>/dev/null
+{
+    printf '\200\376\377\377\014\376\377\377'
+    printf '\000\010\000\000'
+    printf '\000\030\000\000'
+} | dd of="$GTMP/disk.img" bs=1 seek=446 conv=notrunc 2>/dev/null
+printf '\125\252' | dd of="$GTMP/disk.img" bs=1 seek=510 conv=notrunc 2>/dev/null
+"$GRUB_BIOS_SETUP" -d "$GTMP/gd2" -b boot.img -c core.img -s -f "$GTMP/disk.img" \
+    >"$OUT/grub-bios.log" 2>&1 || {
+    cat "$OUT/grub-bios.log" >&2
+    echo "grub-bios-setup failed" >&2
+    exit 1
+}
+CORE_BYTES=$(wc -c < "$GTMP/core.img")
+BIOS_SECTORS=$((1 + (CORE_BYTES + 511) / 512 + 4))
+dd if="$GTMP/disk.img" of="$OUT/bios-grub.bin" bs=512 count="$BIOS_SECTORS" 2>/dev/null
+echo "[image] BIOS GRUB blob: $BIOS_SECTORS sectors ($CORE_BYTES core bytes)"
+
+echo "[image] preparing GRUB UEFI standalone image"
+grub-mkstandalone -O x86_64-efi -o "$GTMP/BOOTX64.EFI" \
+    --modules="part_msdos fat normal boot linux search search_fs_file search_fs_uuid configfile echo test" \
+    --locales="" --fonts="" --themes="" \
+    "boot/grub/grub.cfg=$DISK_GRUB" >"$OUT/grub-efi.log" 2>&1 || {
+    cat "$OUT/grub-efi.log" >&2
+    echo "grub-mkstandalone failed" >&2
+    exit 1
+}
+cp "$GTMP/BOOTX64.EFI" "$OUT/BOOTX64.EFI"
+
+# ---------------------------------------------------------------------------
+# Installer initramfs: BusyBox + /installer + payload (kernel, system
+# initramfs, RouterWR binary and GRUB files) embedded in RAM, so the ISO can
+# be booted from CD-ROM or USB and never needs to mount itself.
+# ---------------------------------------------------------------------------
+echo "[image] assembling installer initramfs"
+mkdir -p "$IROOT/bin" "$IROOT/sbin" "$IROOT/etc" "$IROOT/proc" "$IROOT/sys" \
+         "$IROOT/dev" "$IROOT/tmp" "$IROOT/run" "$IROOT/payload/grub-pc" \
+         "$IROOT/target"
+cp "$BUSYBOX" "$IROOT/bin/busybox"
+chmod 755 "$IROOT/bin/busybox"
+cp -a "$ROOT/lib" "$IROOT/lib"
+for applet in sh mount umount modprobe insmod rmmod lsmod ip ifconfig cat echo \
+              sleep ls mkdir rmdir rm cp mv dmesg sync poweroff reboot halt \
+              grep sed awk sort head tail free ps df kill killall mountpoint \
+              chmod chown id uname date printf test true false expr tr cut tee \
+              xargs find which findfs partprobe mkdosfs stty cttyhack chvt \
+              readlink stat dd wc du hexdump od; do
+    ln -sf busybox "$IROOT/bin/$applet"
+done
+for applet in modprobe insmod rmmod lsmod ip ifconfig; do
+    ln -sf ../bin/busybox "$IROOT/sbin/$applet"
+done
+cp "$CACHE/vmlinuz-virt" "$IROOT/payload/vmlinuz"
+cp "$OUT/initramfs-system.cpio.gz" "$IROOT/payload/initramfs.cpio.gz"
+cp "$BIN" "$IROOT/payload/routerwr"
+chmod 755 "$IROOT/payload/routerwr"
+cp "$OUT/BOOTX64.EFI" "$IROOT/payload/BOOTX64.EFI"
+cp "$OUT/bios-grub.bin" "$IROOT/payload/bios-grub.bin"
+cp -a "$GRUB_PC"/. "$IROOT/payload/grub-pc/"
+
+cat > "$IROOT/init" <<'EOF'
+#!/bin/busybox sh
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+/bin/mount -t proc proc /proc 2>/dev/null
+/bin/mount -t sysfs sysfs /sys 2>/dev/null
+/bin/mount -t devtmpfs devtmpfs /dev 2>/dev/null
+/bin/mkdir -p /dev/pts /tmp /run /target 2>/dev/null
+/bin/mount -t devpts devpts /dev/pts 2>/dev/null
+/bin/mount -t tmpfs tmpfs /tmp 2>/dev/null
+/bin/mount -t tmpfs tmpfs /run 2>/dev/null
+# Load disk/USB/virtio drivers so the target disk and NICs appear.
+for m in virtio_blk sd_mod sr_mod cdrom nvme vfat fat nls_cp437 nls_iso8859-1 \
+         nls_utf8 uhid hid usbhid tun usb-storage xhci-pci ehci-pci uhci-hcd \
+         ohci-pci ahci virtio_net e1000 e1000e r8169 pcnet32; do
+    /sbin/modprobe "$m" 2>/dev/null
+done
+/bin/sleep 1
+# The installer runs on the local console (tty0).
+exec /bin/sh /installer
+EOF
+chmod 755 "$IROOT/init"
+
+cat > "$IROOT/installer" <<'EOF'
+#!/bin/sh
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+VERSION="@VERSION@"
+
+# Show installer messages on the local console and mirror them to the serial
+# port (if present) for unattended logs.
+log() {
+    echo "$*" > /dev/tty0
+    if [ -c /dev/ttyS0 ]; then
+        echo "$*" > /dev/ttyS0 2>/dev/null
+    fi
+}
+ask() {
+    printf "%s" "$1" > /dev/tty0
+    if [ -c /dev/ttyS0 ]; then
+        printf "%s" "$1" > /dev/ttyS0 2>/dev/null
+    fi
+}
+read_line() {
+    read -r "$1" < /dev/tty0
+}
+
+fail() {
+    log ""
+    log "Installation failed: $*"
+    ask "Press Enter to reboot..."
+    read_line _junk || true
+    reboot -f
+    exit 1
+}
+
+log ""
+log "  RouterWR $VERSION installer"
+log "  ----------------------------------------"
+log ""
+
+# List candidate disks (skip loop/ram/cdrom/zram/dm/md, require >= 64 MiB).
+COUNT=0
+for d in /sys/block/*; do
+    name=${d##*/}
+    case "$name" in
+        loop*|ram*|sr*|fd*|zram*|dm-*|md*|nbd*) continue ;;
+    esac
+    [ -b "/dev/$name" ] || continue
+    size=$(cat "$d/size" 2>/dev/null || echo 0)
+    [ "$size" -ge 131072 ] || continue
+    COUNT=$((COUNT + 1))
+    eval "DISK_$COUNT=$name"
+    eval "DSIZE_$COUNT=$size"
+done
+
+if [ "$COUNT" -eq 0 ]; then
+    log "No installable disk found (need a disk of at least 64 MiB)."
+    ask "Press Enter to reboot..."
+    read_line _junk || true
+    reboot -f
+    exit 1
+fi
+
+log "Available disks:"
+i=1
+while [ "$i" -le "$COUNT" ]; do
+    eval "nm=\$DISK_$i"
+    eval "sz=\$DSIZE_$i"
+    log "  [$i] /dev/$nm ($((sz / 2048)) MB)"
+    i=$((i + 1))
+done
+log ""
+log "All data on the selected disk will be erased."
+log "Do not select the disk that contains the installation media."
+
+SEL=""
+while :; do
+    if [ "$COUNT" -eq 1 ]; then
+        ask "Install to disk [1]: "
+    else
+        ask "Select disk [1-$COUNT]: "
+    fi
+    read_line SEL || reboot -f
+    [ -z "$SEL" ] && SEL=1
+    case "$SEL" in
+        *[!0-9]*) SEL="" ;;
+    esac
+    if [ -n "$SEL" ] && [ "$SEL" -ge 1 ] && [ "$SEL" -le "$COUNT" ]; then
+        break
+    fi
+    log "Invalid selection."
+    SEL=""
+done
+eval "name=\$DISK_$SEL"
+eval "SECTORS=\$DSIZE_$SEL"
+DISK="/dev/$name"
+log "Selected disk: $DISK ($((SECTORS / 2048)) MB)"
+
+ANS=""
+while :; do
+    ask "Install RouterWR on $DISK and erase all data on it? [y/N]: "
+    read_line ANS || reboot -f
+    case "$ANS" in
+        y|Y|yes|YES|Yes) break ;;
+        *) log "Installation cancelled."; sleep 1; reboot -f; exit 0 ;;
+    esac
+done
+
+# Partition table: MBR, one bootable FAT32 (0x0c) partition at sector 2048.
+COUNT_SECTORS=$((SECTORS - 2048))
+[ "$COUNT_SECTORS" -gt 4294967295 ] && COUNT_SECTORS=4294967295
+if [ "$COUNT_SECTORS" -lt 65536 ]; then
+    fail "disk is too small"
+fi
+log "Writing partition table and GRUB BIOS core..."
+dd if=/dev/zero of="$DISK" bs=512 count=2048 conv=notrunc 2>/dev/null || fail "cannot write $DISK"
+dd if=/payload/bios-grub.bin of="$DISK" bs=512 conv=notrunc 2>/dev/null || fail "cannot write GRUB BIOS blob"
+
+le32() {
+    v=$1
+    printf "\\$(printf '%03o' $((v & 255)))"
+    printf "\\$(printf '%03o' $(((v >> 8) & 255)))"
+    printf "\\$(printf '%03o' $(((v >> 16) & 255)))"
+    printf "\\$(printf '%03o' $(((v >> 24) & 255)))"
+}
+{
+    printf '\200\376\377\377\014\376\377\377'
+    le32 2048
+    le32 "$COUNT_SECTORS"
+} | dd of="$DISK" bs=1 seek=446 conv=notrunc 2>/dev/null || fail "cannot write MBR"
+printf '\125\252' | dd of="$DISK" bs=1 seek=510 conv=notrunc 2>/dev/null || fail "cannot write MBR signature"
+
+sync
+partprobe "$DISK" 2>/dev/null || true
+case "$DISK" in
+    *[0-9]) PART="${DISK}p1" ;;
+    *) PART="${DISK}1" ;;
+esac
+n=0
+while [ ! -b "$PART" ] && [ "$n" -lt 15 ]; do
+    sleep 1
+    partprobe "$DISK" 2>/dev/null || true
+    n=$((n + 1))
+done
+[ -b "$PART" ] || fail "partition $PART did not appear"
+log "Partition ready: $PART"
+
+log "Formatting $PART as FAT32..."
+mkdosfs -F 32 -n ROUTERWR "$PART" >/dev/null 2>&1 || fail "mkdosfs failed on $PART"
+mount -t vfat -o rw,umask=0022 "$PART" /target 2>/dev/null || fail "cannot mount $PART"
+mkdir -p /target/EFI/BOOT /target/boot/grub/i386-pc /target/etc/routerwr /target/var/log \
+    || fail "cannot create directories"
+
+log "Copying RouterWR files to disk..."
+cp /payload/vmlinuz /target/boot/vmlinuz || fail "cannot copy kernel"
+cp /payload/initramfs.cpio.gz /target/boot/initramfs.cpio.gz || fail "cannot copy initramfs"
+cp /payload/routerwr /target/routerwr || fail "cannot copy routerwr"
+cp /payload/BOOTX64.EFI /target/EFI/BOOT/BOOTX64.EFI || fail "cannot copy UEFI boot loader"
+cp -a /payload/grub-pc/* /target/boot/grub/i386-pc/ || fail "cannot copy GRUB modules"
+
+cat > /target/boot/grub/grub.cfg <<'GRUBCFG'
+set default=0
+set timeout=0
+search --no-floppy --file --set=root /boot/vmlinuz
+menuentry "RouterWR" {
+    linux /boot/vmlinuz console=tty0 loglevel=4
+    initrd /boot/initramfs.cpio.gz
+}
+GRUBCFG
+
+cat > /target/etc/routerwr.conf <<'RWCONF'
+# Portable RouterWR configuration
+/system identity set name="RouterWR"
+/ip dhcp-client add interface="ether1" add-default-route=yes use-peer-dns=yes
+RWCONF
+
+sync
+umount /target || fail "cannot unmount target"
+sync
+log ""
+log "RouterWR $VERSION installed on $DISK."
+log "Remove the installation media; the system will now boot from disk."
+log "Rebooting in 3 seconds..."
+sleep 3
+reboot -f
+EOF
+sed "s/@VERSION@/$VERSION/" "$IROOT/installer" > "$IROOT/installer.tmp"
+mv "$IROOT/installer.tmp" "$IROOT/installer"
+chmod 755 "$IROOT/installer"
+
+echo "[image] packing installer initramfs"
+(cd "$IROOT" && find . -print0 | cpio --null -o -H newc --owner=0:0 2>/dev/null | gzip -9) \
+    > "$OUT/initramfs-installer.cpio.gz"
 
 echo "[image] building GRUB ISO (BIOS + UEFI)"
 mkdir -p "$ISO_ROOT/boot/grub"
-cp "$CACHE/vmlinuz-virt" "$ISO_ROOT/boot/vmlinuz-virt"
-cp "$OUT/initramfs-x86_64.cpio.gz" "$ISO_ROOT/boot/initramfs-x86_64.cpio.gz"
+cp "$CACHE/vmlinuz-virt" "$ISO_ROOT/boot/vmlinuz"
+cp "$OUT/initramfs-installer.cpio.gz" "$ISO_ROOT/boot/initramfs-installer.cpio.gz"
 cat > "$ISO_ROOT/boot/grub/grub.cfg" <<'EOF'
 set default=0
-set timeout=5
-set timeout_style=menu
-insmod all_video
-serial --unit=0 --speed=115200
-terminal_input console serial
-terminal_output console serial
-
-menuentry "RouterWR live (VGA / teclado)" {
-    linux /boot/vmlinuz-virt console=ttyS0,115200 console=tty0 loglevel=4
-    initrd /boot/initramfs-x86_64.cpio.gz
-}
-
-menuentry "RouterWR live (consola serie 115200)" {
-    linux /boot/vmlinuz-virt console=tty0 console=ttyS0,115200 loglevel=4
-    initrd /boot/initramfs-x86_64.cpio.gz
-}
-
-menuentry "RouterWR live (VGA, modo debug)" {
-    linux /boot/vmlinuz-virt console=ttyS0,115200 console=tty0 loglevel=7
-    initrd /boot/initramfs-x86_64.cpio.gz
+set timeout=0
+menuentry "RouterWR Installer" {
+    linux /boot/vmlinuz console=tty0 loglevel=4
+    initrd /boot/initramfs-installer.cpio.gz
 }
 EOF
 
@@ -180,5 +560,7 @@ grub-mkrescue -o "$ISO" "$ISO_ROOT" > "$OUT/mkimage-x86.log" 2>&1 || {
     echo "grub-mkrescue failed; see out/mkimage-x86.log" >&2
     exit 1
 }
-ls -l "$ISO" "$OUT/initramfs-x86_64.cpio.gz" | awk '{printf "  %-24s %s bytes\n", $9, $5}'
+rm -rf "$GTMP" "$ISO_ROOT"
+ls -l "$ISO" "$OUT/initramfs-system.cpio.gz" "$OUT/initramfs-installer.cpio.gz" \
+    | awk '{printf "  %-28s %s bytes\n", $9, $5}'
 echo "image: $ISO"

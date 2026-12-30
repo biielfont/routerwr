@@ -7,7 +7,7 @@ RouterWR es un sistema de router **propio**, con una consola y un modelo de
 configuración inspirados en RouterOS. No contiene código de MikroTik y no
 necesita licencia de MikroTik.
 
-> **Estado real:** es una **base funcional v0.28**, no un clon completo de
+> **Estado real:** es una **base funcional v0.29**, no un clon completo de
 > RouterOS. La consola, la configuración, las interfaces, las direcciones IPv4
 > e **IPv6 dual-stack real** (fase 1: direcciones y rutas IPv6 en el kernel por
 > netlink, vecinos NDP y firewall IPv6; fase 2: `ping` IPv6,
@@ -28,15 +28,17 @@ necesita licencia de MikroTik.
 > WebFig 7.17** ya funcionan. El **mismo código se compila para siete
 > arquitecturas** (x86_64, MIPS BE, ARM64, ARMhf, i686, RISC-V y PowerPC) y
 > puede correr como `init` (PID 1) o como **servicio (`--service`) en cualquier
-> Linux**; además se publica una **ISO live x86_64** arrancable en BIOS y UEFI
-> para virtualizar o instalar en PCs/routers x64. Winbox, HTTPS, VPN y una API
-> REST completa son los siguientes bloques. La tabla exacta está en
-> [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+> Linux**; además se publica una **ISO instalador x86_64** arrancable en BIOS y
+> UEFI que instala RouterWR en disco con configuración persistente entre
+> reinicios (pensada para virtualizar o instalar en PCs/routers x64). Winbox,
+> HTTPS, VPN y una API REST completa son los siguientes bloques. La tabla
+> exacta está en [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 Probado en **QEMU Malta, MIPS big-endian** con el kernel Linux 5.6.3 que ya usa
 el proyecto del ED500, los binarios de las otras seis arquitecturas en
-emulación de usuario (`qemu-user`) y la ISO live x86_64 en QEMU (BIOS y UEFI
-con OVMF). El ED500 físico no se toca en esta fase.
+emulación de usuario (`qemu-user`) y la ISO instalador x86_64 en QEMU (BIOS y
+UEFI con OVMF, instalación en disco virtual y persistencia tras reinicio). El
+ED500 físico no se toca en esta fase.
 
 ## Multiplataforma y multiarquitectura
 
@@ -48,8 +50,8 @@ routerwr --service --web-port 8080 --web-bind 127.0.0.1
 sudo sh scripts/install.sh            # /usr/sbin/routerwr + unidad systemd/OpenRC
 sudo sh scripts/install.sh --from dist --uninstall
 
-sh scripts/mkimage-x86.sh             # out/routerwr-x86_64.iso (BIOS + UEFI)
-python3 tests/image_selftest.py       # arranca la ISO en QEMU y verifica web/DHCP
+sh scripts/mkimage-x86.sh             # out/routerwr-x86_64.iso (instalador BIOS + UEFI)
+python3 tests/image_selftest.py       # instala en disco virtual y valida persistencia (BIOS + UEFI)
 ```
 
 - `--service` arranca firewall, interfaces, rutas, licencia, DHCP, DNS, NTP,
@@ -60,27 +62,30 @@ python3 tests/image_selftest.py       # arranca la ISO en QEMU y verifica web/DH
 - El auto-actualizador elige el paquete `.rw` de la arquitectura en ejecución
   (`routerwr-arm64.rw`, `routerwr-armhf.rw`, `routerwr-i686.rw`,
   `routerwr-riscv64.rw`, `routerwr-powerpc.rw`, `routerwr-mips.rw`,
-  `routerwr-x86_64.rw`). Los binarios crudos (`routerwr-<arch>`) siguen
-  publicados para instalación manual y clientes v0.27.
-- La release incluye `routerwr-x86_64.iso`: kernel Linux `virt` de Alpine
-  v3.25 con sus módulos de red, BusyBox estático, GRUB BIOS+UEFI (entradas VGA
-  y consola serie) y RouterWR como PID 1 con identidad `RouterWR` y cliente
-  DHCP en `ether1`. Es una imagen **live en RAM**: los cambios se pierden al
-  reiniciar hasta que llegue la persistencia en disco.
+  `routerwr-x86_64.rw`). La release publica solo los paquetes `.rw` (los
+  binarios crudos se siguen generando en `out/` para las pruebas).
+- La release incluye `routerwr-x86_64.iso`, un **instalador**: arranca directo
+  en un instalador BusyBox (una entrada GRUB `RouterWR Installer`, sin menú),
+  pide el disco destino, confirma el borrado, escribe MBR + GRUB BIOS, crea una
+  partición FAT32 (`ROUTERWR`) y copia kernel `virt` de Alpine v3.25, initramfs
+  del sistema, RouterWR, `BOOTX64.EFI` y GRUB. El sistema instalado arranca de
+  disco en BIOS y UEFI con identidad `RouterWR`, cliente DHCP en `ether1` y
+  **persistencia real** de configuración, usuarios y logs en el disco (montado
+  en `/persist` con bind-mount de `/etc`, `/var/log` y `/routerwr`).
 - `docs/PORTING.md` describe los binarios, el modo servicio y cómo añadir
   perfiles de placa para hardware propio.
 
-Cada release publica: los 7 binarios crudos `routerwr-<arch>`, los 7 paquetes
-de actualización `routerwr-<arch>.rw`, la imagen live `routerwr-x86_64.iso`,
-`SHA256SUMS` (con el SHA-256 de todos ellos) y la firma RSA-2048
-`SHA256SUMS.sig`.
+Cada release publica: los 7 paquetes de actualización `routerwr-<arch>.rw`, la
+ISO instalador `routerwr-x86_64.iso`, `SHA256SUMS` (con el SHA-256 de todos
+ellos) y la firma RSA-2048 `SHA256SUMS.sig`.
 
 ## Lo que ya funciona
 
 - Arranque como `init` de Linux (PID 1) en MIPS big-endian o como servicio
   (`--service`) en cualquier Linux (x86_64, ARM64, ARMhf, i686, RISC-V,
   PowerPC, MIPS).
-- Login por consola: usuario `admin`, contraseña vacía en el primer arranque.
+- Login por consola y web: usuario `admin`, contraseña vacía en el primer
+  arranque; un usuario vacío se rechaza (no se interpreta como `admin`).
 - Consola por menús: `interface`, `ip`, `system`, `user`, `log`.
 - Navegación con `/`, `..`, `?`, `help`, historial con flechas.
 - Comandos `print`, `add`, `set`, `remove`, `enable`, `disable`, `monitor`,
@@ -339,24 +344,32 @@ python3 tests/arch_selftest.py            # ejecuta cada binario con qemu-user
 ./out/routerwr-x86_64 --service --web-port 8080 --web-bind 127.0.0.1
 ```
 
-Para construir la ISO live x86_64 y probarla en QEMU (BIOS y, si hay OVMF,
-UEFI):
+Para construir la ISO instalador x86_64 y probarla en QEMU (BIOS y, si hay
+OVMF, UEFI):
 
 ```bash
-sudo apt-get install -y busybox-static xorriso grub-pc-bin grub-efi-amd64-bin mtools ovmf qemu-system-x86
+sudo apt-get install -y busybox-static xorriso grub-pc-bin grub-efi-amd64-bin mtools kmod squashfs-tools ovmf qemu-system-x86
 sh scripts/mkimage-x86.sh                 # out/routerwr-x86_64.iso
-qemu-system-x86_64 -m 512 -cdrom out/routerwr-x86_64.iso
+qemu-img create -f qcow2 disk.qcow2 512M
 qemu-system-x86_64 -m 512 -cdrom out/routerwr-x86_64.iso \
+  -drive file=disk.qcow2,if=virtio,format=qcow2
+qemu-system-x86_64 -m 512 -drive file=disk.qcow2,if=virtio,format=qcow2 \
   -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:8080-:80
-python3 tests/image_selftest.py           # 4 checks BIOS + 4 checks UEFI
+python3 tests/image_selftest.py           # 14 checks BIOS + 14 checks UEFI
 ```
 
-La ISO descarga el kernel y el initramfs `virt` de Alpine `v3.25` la primera
-vez y los cachea en `out/image-cache/`; se puede fijar otra rama con
-`RW_ALPINE_RELEASE`. El menú GRUB arranca por defecto con consola VGA/teclado
-y ofrece una entrada de consola serie a 115200. Al arrancar, RouterWR toma
-`ether1` como WAN con DHCP cliente y sirve la web en TCP 80 (usuario `admin`,
-contraseña vacía).
+El instalador arranca directo (una sola entrada GRUB, sin menú de consola),
+lista los discos de 64 MiB o más y pide el destino; al confirmar crea una
+partición FAT32 `ROUTERWR` con MBR + GRUB BIOS y copia el kernel, el initramfs
+del sistema, RouterWR y GRUB UEFI, más una configuración inicial con identidad
+`RouterWR` y cliente DHCP en `ether1`. El sistema instalado arranca de disco
+(BIOS o UEFI) con GRUB sin menú, monta la partición en `/persist` y conserva
+configuración, usuarios y logs entre reinicios; la web queda en TCP 80
+(usuario `admin`, contraseña vacía en el primer arranque). La imagen descarga
+el kernel, el initramfs y `modloop` `virt` de Alpine `v3.25` la primera vez y
+los cachea en `out/image-cache/`; se puede fijar otra rama con
+`RW_ALPINE_RELEASE`. El instalador puede teclearse por consola VGA o por la
+consola serie.
 
 Login inicial:
 
@@ -376,9 +389,10 @@ python3 scripts/qemu-demo.py
 
 El registro de la consola queda en `out/qemu-demo.log`; las pruebas de red
 escriben `out/qemu-net-demo-tap.log`, `out/qemu-net-demo-socket.log` y
-`out/qemu-multiwan-demo.log`. Resultado actual: **306 PASS, 0 FAIL**
-(v0.28.0, 2026-12-30), incluyendo actualizaciones `.rw` firmadas y rechazo de
-paquetes manipulados o con identidad incorrecta, `connection-state` en
+`out/qemu-multiwan-demo.log`. Resultado actual: **309 PASS, 0 FAIL**
+(v0.29.0, 2026-12-30), incluyendo actualizaciones `.rw` firmadas y rechazo de
+paquetes manipulados o con identidad incorrecta, login web/consola con usuario
+vacío rechazado (sin prefill `admin`), `connection-state` en
 filtros, reserva DHCP estática entregada a un cliente real fuera del pool,
 registros DNS estáticos A/AAAA/CNAME/NS/MX/TXT/PTR/SRV,
 `allow-remote-requests` y upstreams DNS IPv6, servidor NTP
@@ -389,8 +403,10 @@ cross-origin rechazado, usuario `read` sin permiso de ejecución y bloqueo del
 login tras fallos. Registro: `out/qemu-demo-run.log`.
 Las pruebas de host incluyen `tests/test_host.py` (**435 PASS**, con
 `.rw`/staging/extracción y rechazo de paquetes corruptos),
-`tests/image_selftest.py` (**8 PASS**: 4 checks de la ISO en QEMU BIOS + 4 en
-UEFI con OVMF), `tests/arch_selftest.py` (48 checks con `qemu-user`),
+`tests/image_selftest.py` (**28 PASS**: 14 checks BIOS + 14 UEFI con OVMF —
+instalación en disco virtual, arranque de disco, DHCP, cambio de identidad y
+contraseña, `/system reboot` y persistencia verificada, además de rechazo de
+la contraseña vacía antigua), `tests/arch_selftest.py` (48 checks con `qemu-user`),
 `tests/ipv6_selftest.py` (68 checks en `unshare -n`, red IPv6 real por
 netlink), `tests/ipv6_phase2_selftest.py` (131 checks en `unshare -n`: ping
 IPv6, RA real capturado con RDNSS/DNSSL, DHCPv6 cliente y servidor,
@@ -432,7 +448,8 @@ La gestión web se sirve desde el propio router en **TCP 80**:
 http://<ip-del-router>/
 ```
 
-Usuario inicial `admin`, contraseña vacía (el mismo usuario de la consola). La
+Usuario inicial `admin`, contraseña vacía (el mismo usuario de la consola; un
+usuario vacío no se rellena ni se acepta). La
 interfaz es una **copia visual de WebFig 7.17** en su login, cabecera, sidebar,
 Quick Set de una columna y 900 px, tablas `.wndw`/`.table` con pestañas y
 toolbar, formularios `.form--item-width`, panel derecho `.toolbar` y terminal

@@ -30,7 +30,8 @@ jobs:
             gcc-i686-linux-gnu libc6-dev-i386-cross \
             gcc-riscv64-linux-gnu libc6-dev-riscv64-cross \
             gcc-powerpc-linux-gnu libc6-dev-powerpc-cross \
-            busybox-static xorriso grub-pc-bin grub-efi-amd64-bin mtools
+            busybox-static xorriso grub-pc-bin grub-efi-amd64-bin mtools \
+            kmod squashfs-tools
 
       - name: Toolchain info
         run: |
@@ -76,8 +77,10 @@ jobs:
           sh scripts/build-arch.sh
           sh scripts/mkimage-x86.sh
           mkdir -p dist
+          # Release assets are the .rw packages (and the x86_64 installer ISO)
+          # only; raw binaries stay in out/ for the smoke test below.
           for arch in x86_64 mips arm64 armhf i686 riscv64 powerpc; do
-            cp "out/routerwr-$arch" "out/routerwr-$arch.rw" dist/
+            cp "out/routerwr-$arch.rw" dist/
           done
           cp out/routerwr-x86_64.iso dist/
           (cd dist && sha256sum routerwr-* > SHA256SUMS)
@@ -96,26 +99,32 @@ jobs:
           sh scripts/build-arch.sh
           python3 tests/arch_selftest.py
 
-      - name: Live ISO smoke test (QEMU x86_64, BIOS + UEFI)
+      - name: Installer ISO test (QEMU x86_64, BIOS + UEFI, install + persistence)
         run: |
-          sudo apt-get install -y qemu-system-x86 ovmf
+          sudo apt-get install -y qemu-system-x86 qemu-utils ovmf
           ROUTERWR_IMAGE=dist/routerwr-x86_64.iso python3 tests/image_selftest.py
 
       - name: Check release binaries contain no test keys
         run: |
-          for b in dist/routerwr-*; do
-            case "$b" in
-              *.rw|*.iso) continue ;;
-            esac
-            if grep -a -q "RW_TEST_KEY_ENABLED" "$b"; then
-              echo "::error::test signing key marker found in $b"
+          # dist/ holds .rw packages: verify the payload inside each package.
+          for p in dist/routerwr-*.rw; do
+            python3 - "$p" > "$RUNNER_TEMP/rw-payload.bin" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+idx = data.index(b"\n\n") + 2
+sys.stdout.buffer.write(data[idx:])
+PY
+            if grep -a -q "RW_TEST_KEY_ENABLED" "$RUNNER_TEMP/rw-payload.bin"; then
+              echo "::error::test signing key marker found in $p"
               exit 1
             fi
-            if strings "$b" | grep -q "test-1"; then
-              echo "::error::test key identifier found in $b"
+            if strings "$RUNNER_TEMP/rw-payload.bin" | grep -q "test-1"; then
+              echo "::error::test key identifier found in $p"
               exit 1
             fi
+            rm -f "$RUNNER_TEMP/rw-payload.bin"
           done
+          ls -l dist/
 
       - name: Sign release manifest
         env:

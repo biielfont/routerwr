@@ -1852,7 +1852,7 @@ static void handle_login(int fd, const char *body)
         }
     }
     if (!form_get(body, "username", user, sizeof(user)) ||
-        !form_get(body, "password", pass, sizeof(pass))) {
+        !form_get(body, "password", pass, sizeof(pass)) || user[0] == '\0') {
         send_redirect(fd, "/login?error=1", NULL);
         return;
     }

@@ -3,6 +3,109 @@
 > La revocación de licencias se eliminó por completo en v0.17.0; las
 > menciones de entradas anteriores se retiraron al quitar la función.
 
+## 2026-12-30 — v0.29.0: ISO instalador con disco persistente, login vacío rechazado y release solo `.rw`
+
+**Cambios probados**
+
+- **ISO instalador x86_64 (`scripts/mkimage-x86.sh`)**: la ISO ya no es live en
+  RAM. Arranca directo en un instalador BusyBox (una sola entrada GRUB
+  `RouterWR Installer`, sin menú serie ni consola de depuración): lista discos
+  de `/sys/block/*` de al menos 64 MiB, pide el disco destino por `tty0`
+  (la pregunta se ecoa también a `ttyS0`), confirma `[y/N]`, escribe el MBR con
+  el core de GRUB BIOS (`bios-grub.bin`, 295 sectores), crea una partición
+  0x0c FAT32 con etiqueta `ROUTERWR` y 2 MiB de hueco BIOS, copia `vmlinuz`,
+  `initramfs.cpio.gz` del sistema instalado, `routerwr`, `BOOTX64.EFI`,
+  `grub-pc/*`, `grub.cfg` y un `/etc/routerwr.conf` por defecto (identidad
+  `RouterWR` + cliente DHCP en `ether1`), y reinicia. El initramfs del sistema
+  instalado monta la partición en `/persist` y hace bind-mount de `/persist/etc`
+  → `/etc`, `/persist/var/log` → `/var/log` y `/persist/routerwr` →
+  `/routerwr`; GRUB del disco arranca con `timeout=0` en BIOS y UEFI.
+- **Persistencia en FAT32 (`src/util.c`/`.h`, `src/config.c`, `src/update.c`)**:
+  nuevo `rw_fsync_parent(path)` que abre el directorio padre y hace `fsync`;
+  tras cada `rename` atómico (`config_save`, `rw_write_file_atomic`,
+  `package_extract`, copia del binario en `update_boot_apply` y staging
+  `.rw`) se llama para que la entrada del directorio llegue al disco. El
+  initramfs instalado incluye `touch` y `ln`. Comprobado que un reinicio
+  limpio (`/system reboot`, que hace `sync` antes de `reboot`) conserva
+  identidad, contraseña y configuración en un disco virtual FAT32, sin
+  corrupción del sistema de ficheros.
+- **Login vacío (`web/login.html`, `src/web.c`, `src/cli.c`)**:
+  `handle_login()` rechaza `user[0] == '\0'` → `/login?error=1`; `cli_login()`
+  rechaza usuario vacío con `Login failed, incorrect username or password` sin
+  pedir contraseña; la página de login ya no lleva `value="admin"` ni
+  `data-defaultuser`. `src/web_assets.c` regenerado con `scripts/mkweb.py`.
+- **Actualizador (`src/update.c`)**: `update_boot_apply()` usa `/routerwr` como
+  destino en un sistema x86_64 instalado cuando `/routerwr` es un fichero
+  regular en otro dispositivo que `/` (el binario persistente montado por el
+  initramfs del sistema), en vez de registrar "no persistent boot target".
+- **Release e CI (`.github/workflows/build.yml`)**: `dist/` y el release
+  publican solo los 7 `routerwr-<arch>.rw`, `routerwr-x86_64.iso`,
+  `SHA256SUMS` y `SHA256SUMS.sig`; los binarios crudos duplicados ya no se
+  suben (siguen en `out/` para las pruebas). El check de claves de test extrae
+  el payload de cada `.rw`. Dependencias nuevas: `kmod`, `squashfs-tools`,
+  `qemu-utils`, `ovmf`.
+- **Pruebas**: `tests/image_selftest.py` reescrito: para BIOS y UEFI arranca la
+  ISO con un disco virtual vacío y conduce el instalador por el monitor de
+  QEMU (`sendkey`), espera instalación+reinicio, arranca el disco solo, valida
+  web/login/`/api/state`/lease DHCP/CLI, cambia identidad y contraseña de
+  `admin`, reinicia con `/system reboot`, vuelve a arrancar y comprueba que la
+  contraseña vacía antigua ya no entra, que la nueva contraseña y la identidad
+  persisten y que la CLI funciona → **28 PASS / 0 FAIL** (14 por firmware).
+  `scripts/qemu-demo.py` añade 3 checks (login sin prefill, usuario vacío web
+  rechazado, usuario vacío por consola rechazado) → **309 PASS / 0 FAIL**.
+  `tests/test_host.py` **435 PASS**.
+
+**Comandos**
+
+```bash
+sh scripts/build.sh                                  # 0 errores (solo aviso getaddrinfo MIPS)
+python3 tests/test_host.py                           # 435 PASS
+python3 tests/arch_selftest.py                       # 48 checks, 0 failed
+python3 tools/license.py selftest                    # selftest ok
+python3 tests/snmp_selftest.py                       # 15 checks, 0 failed
+python3 tests/dhcp_selftest.py                       # 64 checks, 0 failed
+python3 tests/dns_selftest.py                        # 66 checks, 0 failed
+python3 tests/ipv6_selftest.py                       # 68 checks, 0 failed, 1 skipped
+python3 tests/ipv6_phase2_selftest.py                # 131 checks, 0 failed, 1 skipped
+RW_NO_INITRAMFS=1 sh scripts/build-arch.sh           # 7 binarios + 7 .rw
+sh scripts/mkimage-x86.sh                            # out/routerwr-x86_64.iso
+python3 tests/image_selftest.py                      # 28 PASS / 0 FAIL (BIOS + UEFI)
+python3 scripts/qemu-demo.py > out/qemu-demo-run.log 2>&1   # 309 PASS / 0 FAIL
+node --check web/app.js                              # OK
+```
+
+**Resultado host y multiarquitectura**
+
+- `Host license/update tests: 435 PASS` sin fallos.
+- `tests/arch_selftest.py`: 48/0 en 7 arquitecturas.
+- `tests/dhcp_selftest.py` 64/0, `tests/dns_selftest.py` 66/0,
+  `tests/ipv6_selftest.py` 68/0/1, `tests/ipv6_phase2_selftest.py` 131/0/1,
+  `tests/snmp_selftest.py` 15/0, `tools/license.py selftest` ok.
+- `scripts/build.sh`: 0 errores (solo el aviso conocido `getaddrinfo` de MIPS).
+  Paquetes `.rw` del build de test: `out/routerwr-x86_64.rw` 3 280 056 B (los
+  demás entre 2 576 762 B y 3 306 584 B).
+
+**Resultado instalador y persistencia (`tests/image_selftest.py`: 28 PASS / 0 FAIL)**
+
+- BIOS (SeaBIOS) y UEFI (`/usr/share/ovmf/OVMF.fd`): 14 checks cada uno — la
+  ISO arranca y pide el disco, confirma el borrado, instala y reinicia;
+  el disco arranca solo con web `/login` 200, login `admin` + contraseña vacía,
+  `/api/state` (`identity: RouterWR`, `version: 0.29.0`, `ether1`), lease DHCP
+  `10.0.2.15` en `ether1`, `/system identity set name=DiskRouter` y
+  `/user set admin password=persist123` aceptados; `/system reboot` limpio;
+  tras el segundo arranque la contraseña vacía antigua es rechazada
+  (`/login?error=1`), `admin`/`persist123` entra, `/api/state` devuelve
+  `identity: DiskRouter` y `/system identity print` por `/api/exec` funciona.
+- Artefactos del build local: `out/initramfs-installer.cpio.gz` 31 837 071 B,
+  `out/initramfs-system.cpio.gz` 7 767 792 B, `out/routerwr-x86_64.iso`
+  70 408 192 B. No queda ningún proceso QEMU vivo al terminar.
+
+**Resultado QEMU MIPS (`out/qemu-demo-run.log`: 309 PASS, 0 FAIL)**
+
+- Suite completa en verde con los 3 checks nuevos de login vacío; el resto de
+  checks (actualización `.rw`, licencias/niveles/trial, IPv6, DNS/NTP, DHCP
+  opciones/option sets/relay, firewall/NAT, multi-WAN, web) siguen en verde.
+
 ## 2026-12-30 — v0.28.0: paquetes `.rw` e ISO live x86_64 (BIOS+UEFI)
 
 **Cambios probados**

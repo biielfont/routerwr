@@ -2316,8 +2316,11 @@ int cli_login(char *user, unsigned int userlen)
         if (fgets(user, (int)userlen, stdin) == NULL)
             return 0;
         user[strcspn(user, "\r\n")] = '\0';
-        if (user[0] == '\0')
-            rw_strlcpy(user, "admin", userlen);
+        if (user[0] == '\0') {
+            /* An empty login is never treated as "admin"; ask again. */
+            printf("Login failed, incorrect username or password\n");
+            continue;
+        }
         printf("Password: ");
         fflush(stdout);
         term_echo(0);

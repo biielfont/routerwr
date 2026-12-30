@@ -878,6 +878,7 @@ static int package_extract(const char *path, const rw_package *pkg,
                  strerror(errno));
         return -1;
     }
+    rw_fsync_parent(dest);
     return 0;
 }
 
@@ -1104,6 +1105,7 @@ static int copy_file(const char *src, const char *dst, char *err, size_t errn)
         snprintf(err, errn, "cannot replace %s: %s", dst, strerror(errno));
         return -1;
     }
+    rw_fsync_parent(dst);
     return 0;
 }
 
@@ -1181,10 +1183,20 @@ void update_boot_apply(void)
         if (!strcmp(g_board.id, "ed500") && rw_file_exists("/flash/rw"))
             target = "/flash/rw/routerwr/routerwr";
         else {
-            rw_log(0, "update",
-                   "update %s verified and staged at %s; no persistent boot target",
-                   g_update.staged_version, g_update.staged_file);
-            return;
+            /* Installed x86_64 system: the initramfs bind-mounts the
+             * persistent routerwr binary over /routerwr, so it lives on a
+             * different filesystem than the initramfs root. */
+            struct stat st_root, st_bin;
+
+            if (stat("/", &st_root) == 0 && stat("/routerwr", &st_bin) == 0 &&
+                S_ISREG(st_bin.st_mode) && st_bin.st_dev != st_root.st_dev) {
+                target = "/routerwr";
+            } else {
+                rw_log(0, "update",
+                       "update %s verified and staged at %s; no persistent boot target",
+                       g_update.staged_version, g_update.staged_file);
+                return;
+            }
         }
     }
     snprintf(pkgtmp, sizeof(pkgtmp), "%s/.apply.%s.%ld", dir,
@@ -1331,6 +1343,7 @@ int update_install(char *err, size_t errn)
         snprintf(err, errn, "cannot store %s: %s", final, strerror(errno));
         return -1;
     }
+    rw_fsync_parent(final);
     g_update.staged = 1;
     rw_strlcpy(g_update.staged_version, g_update.latest,
                sizeof(g_update.staged_version));

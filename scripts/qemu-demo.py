@@ -428,6 +428,20 @@ def run_web_tests(port, version, newer):
     check("web login page", "RouterWR" in page and "Router management" in page and
           "MikroTik" not in page and "RouterOS" not in page and
           'class="login"' in page and 'name="username"' in page, page)
+    check("web login page does not prefill admin",
+          'value="admin"' not in page and "data-defaultuser" not in page and
+          "|| \"admin\"" not in page, page)
+    empty_jar = http.cookiejar.CookieJar()
+    empty_opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPCookieProcessor(empty_jar),
+    )
+    empty_form = urllib.parse.urlencode({"username": "", "password": ""}).encode()
+    resp = empty_opener.open(urllib.request.Request(
+        base + "/login", data=empty_form, method="POST"), timeout=5)
+    resp.read()
+    check("web empty username is rejected, not treated as admin",
+          "error=1" in resp.geturl(), resp.geturl())
     check("web security headers",
           login_hdr.get("X-Frame-Options") == "DENY" and
           login_hdr.get("X-Content-Type-Options") == "nosniff" and
@@ -1292,7 +1306,12 @@ def main():
     s = Serial(web_port, "rw.update_url=%s/latest.json" % feed_base,
                snmp_port=snmp_port)
     try:
-        s.login("")
+        s.read_until(LOGIN, timeout=60)
+        s.send("\r")
+        empty_out = s.read_until(LOGIN, timeout=10).decode("latin-1", "replace")
+        check("serial empty login is rejected, not treated as admin",
+              "Login failed" in empty_out and "Password:" not in empty_out, empty_out)
+        s.login_after_prompt("")
         pass_msg("login admin with empty password")
 
         out = s.command("/system resource print")

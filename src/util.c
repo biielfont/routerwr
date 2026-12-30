@@ -227,7 +227,31 @@ int rw_write_file_atomic(const char *path, const char *data)
         unlink(tmp);
         return -1;
     }
+    rw_fsync_parent(path);
     return 0;
+}
+
+void rw_fsync_parent(const char *path)
+{
+    char dir[512];
+    char *slash;
+    int fd;
+
+    if (path == NULL || path[0] == '\0')
+        return;
+    rw_strlcpy(dir, path, sizeof(dir));
+    slash = strrchr(dir, '/');
+    if (slash == NULL)
+        rw_strlcpy(dir, ".", sizeof(dir));
+    else if (slash == dir)
+        dir[1] = '\0';
+    else
+        *slash = '\0';
+    fd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (fd < 0)
+        return;
+    (void)fsync(fd);
+    close(fd);
 }
 
 int rw_random_bytes(void *buf, size_t n)

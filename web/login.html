@@ -10,7 +10,6 @@
 window.addEventListener("DOMContentLoaded", function () {
   var name = document.getElementById("name");
   var password = document.getElementById("password");
-  if (!name.value) name.value = name.dataset.defaultuser || "admin";
   if (name.value) password.focus();
   if (location.search.indexOf("error=1") !== -1) {
     document.getElementById("error").appendChild(document.createTextNode("Authentication failed: invalid username or password."));
@@ -25,13 +24,13 @@ window.addEventListener("DOMContentLoaded", function () {
   <section>
     <div class="brand" aria-label="RouterWR">
       <svg class="brand-mark" viewBox="0 0 36 36" role="img" aria-label="RouterWR"><path d="M18 2L31.86 10v16L18 34 4.14 26V10L18 2z" fill="#111c27"/><path d="M13.4 24.5v-13h5.6a3.7 3.7 0 0 1 0 7.4h-5.6m5.2 0l4.2 5.6" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      <span class="brand-name">ROUTERWR</span></span>
+      <span class="brand-name">ROUTERWR</span>
     </div>
     <form class="form" id="login" method="post" action="/login" aria-label="Router management">
       <div id="error" class="errorMessage" role="alert"></div>
       <div>
         <label for="name">Login</label>
-        <input id="name" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" type="text" data-defaultuser="admin" value="admin">
+        <input id="name" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" type="text">
       </div>
       <div>
         <label for="password">Password</label>

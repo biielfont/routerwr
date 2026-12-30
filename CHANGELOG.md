@@ -1,5 +1,21 @@
 # RouterWR Changelog
 
+## RouterWR 0.29.0 build (2026-12-30)
+
+RouterWR 0.29.0 build
+
+Architectures: mipsbe, x86_64, arm64, armhf, i686, riscv64, powerpc (all static).
+
+What's new in 0.29.0 (2026-12-30):
+
+*) installer-iso - scripts/mkimage-x86.sh now builds an installer ISO instead of a RAM-only live image: it boots straight into a BusyBox installer (single GRUB entry "RouterWR Installer", no serial/debug menu), lists disks of at least 64 MiB, asks for the target disk and confirms erasing it, writes an MBR with the GRUB BIOS core, creates a 0x0c FAT32 partition (label ROUTERWR, 2 MiB BIOS boot gap), copies vmlinuz, the installed-system initramfs, routerwr, the UEFI BOOTX64.EFI, the grub-pc modules and grub.cfg, writes a default /etc/routerwr.conf (identity RouterWR + DHCP client on ether1) and reboots; the installed system has its own initramfs that mounts the persistent partition at /persist and bind-mounts /etc, /var/log and /routerwr, boots from disk with GRUB timeout 0 in BIOS and UEFI, and keeps configuration, users and logs across reboots;
+*) persistence - atomic writers (config_save, rw_write_file_atomic, update.c package apply/destination copies) now fsync the parent directory after rename via the new rw_fsync_parent() so directory entries reach the disk and a rename cannot leave a renamed file unlinked after a clean reboot; the installed-system initramfs includes touch and ln, and /system reboot syncs before rebooting; verified across reboot in QEMU BIOS and UEFI (new admin password accepted, old empty password rejected, identity persisted);
+*) login-empty-user - the web login page no longer prefills admin and an empty username is rejected everywhere: web POST /login with an empty username redirects to /login?error=1, and the serial console login rejects an empty username with "Login failed, incorrect username or password" without asking for a password (an empty username is no longer treated as admin);
+*) releases - GitHub releases now publish only the 7 .rw packages, routerwr-x86_64.iso, SHA256SUMS and SHA256SUMS.sig; the duplicated raw binaries are no longer uploaded (they are still built in out/ for the tests);
+*) updater - update_boot_apply() installs to /routerwr on an installed x86_64 system when /routerwr is a regular file on a different device than / (the persistent binary bind-mounted by the system initramfs), instead of logging "no persistent boot target";
+*) tests - tests/image_selftest.py rewritten: for BIOS and UEFI it boots the ISO with an empty virtual disk and drives the installer through the QEMU monitor (sendkey), waits for install and reboot, boots the installed disk alone, checks web UI/login/state/DHCP lease/CLI, changes identity and admin password, reboots via /system reboot, boots again and checks the old empty password is rejected, the new password and identity persist and CLI works: 28 PASS / 0 FAIL (14 per firmware). scripts/qemu-demo.py adds 3 checks for the login page and empty username rejection -> 309 PASS / 0 FAIL; tests/test_host.py 435 PASS;
+*) docs - README, CHANGELOG, COMPATIBILITY, ARCHITECTURE, GAP_ASSESSMENT, PORTING, TESTING and AGENTS updated for the installer ISO, disk persistence, release assets and login behaviour;
+
 ## RouterWR 0.28.0 build (2026-12-30)
 
 RouterWR 0.28.0 build

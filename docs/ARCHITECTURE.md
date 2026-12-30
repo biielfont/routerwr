@@ -270,33 +270,52 @@ consola: no tiene nombres de placa ni rutas de plataforma cableadas.
    PID 1.
 8. Muestra login y consola.
 
-### Imagen live x86_64
+### ISO instalador x86_64 y sistema instalado
 
 `scripts/mkimage-x86.sh` construye `out/routerwr-x86_64.iso` sin tocar el
-código del router:
+código del router. La ISO arranca directo en un instalador (una sola entrada
+GRUB `RouterWR Installer`, `console=tty0 loglevel=4`, sin menú ni consola de
+depuración) y deja RouterWR instalado en disco con persistencia:
 
-1. Descarga (y cachea en `out/image-cache/`) `vmlinuz-virt` e
-   `initramfs-virt` de Alpine Linux `v3.25` (`netboot`, kernel `7.3.9-0-virt`).
-2. Extrae `/usr/lib/modules` del initramfs de Alpine a `/lib/modules` de la
-   imagen propia, con `modules.dep` y los módulos de red incluidos
-   (`virtio_net`, `e1000`, `e1000e`, `vmxnet3`, `ena`...).
-3. Monta una initramfs con BusyBox estático (`sh`, `ip`, `modprobe`, `udhcpc`,
-   ...), el binario `routerwr-x86_64` como `/routerwr`, un `/init` que monta
-   `/proc`, `/sys`, `/dev`, `/dev/pts`, `/tmp` y `/run`, prueba a cargar los
-   drivers de red del `for` y hace `exec /routerwr`, y un
-   `/etc/routerwr.conf` inicial con `/system identity set name="RouterWR"` y
-   `/ip dhcp-client add interface="ether1" add-default-route=yes
-   use-peer-dns=yes`.
-4. Genera la ISO con `grub-mkrescue` (BIOS + UEFI) y un `grub.cfg` con entrada
-   por defecto VGA/teclado (`console=ttyS0,115200 console=tty0`, deja
-   `/dev/console` en `tty0`) y entrada de consola serie
-   (`console=tty0 console=ttyS0,115200`).
+1. Descarga (y cachea en `out/image-cache/`) `vmlinuz-virt`,
+   `initramfs-virt` y `modloop-virt` de Alpine Linux `v3.25` (kernel
+   `7.3.9-0-virt`). De `initramfs-virt` salen los módulos (red, `vfat`,
+   `virtio_blk`...); de `modloop-virt` se extraen `sd_mod`, `sr_mod`, `cdrom`,
+   `nvme`, `nvme-core`, `hid`, `uhid`, `hid-generic`, `usbhid` y `tun`; se
+   copian a `/lib/modules` y se regenera `modules.dep` con `depmod -b`.
+2. **Initramfs instalador** (BusyBox estático; `/init` → `/installer`): lista
+   los discos de `/sys/block/*` de 64 MiB o más, pide el destino por `tty0`
+   (la pregunta se ecoa a `ttyS0`), confirma `[y/N]`, escribe el MBR con el
+   core de GRUB BIOS (`out/bios-grub.bin`, 295 sectores, generado con
+   `grub-bios-setup` sobre un MBR sintético), crea la partición 0x0c FAT32
+   `ROUTERWR` (2 MiB de hueco BIOS, resto del disco), copia `vmlinuz`,
+   `initramfs.cpio.gz`, `routerwr`, `BOOTX64.EFI` (`grub-mkstandalone`),
+   `grub-pc/*`, `grub.cfg` y `/etc/routerwr.conf` (identidad `RouterWR`,
+   DHCP cliente en `ether1`), y hace `sync; umount; reboot -f`.
+3. **Initramfs del sistema instalado** (BusyBox estático; `initramfs-system.cpio.gz`):
+   monta proc/sys/devtmpfs/devpts/tmpfs, carga almacenamiento/HID/TUN, busca
+   la partición con `/routerwr`, la monta en `/persist`, crea `/persist/etc`,
+   `/persist/etc/routerwr`, `/persist/var/log`, bind-monta `/persist/etc` →
+   `/etc`, `/persist/var/log` → `/var/log` y `touch`+bind-mount
+   `/persist/routerwr` → `/routerwr`, carga las NICs, sube `lo` y hace
+   `exec /routerwr`.
+4. **GRUB del disco**: `timeout=0` y una sola entrada
+   `linux /boot/vmlinuz console=tty0 loglevel=4` + `initrd /boot/initramfs.cpio.gz`;
+   BIOS con `core.img` sobre `(,msdos1)/boot/grub` y UEFI con `BOOTX64.EFI`.
 
-La imagen es **live en RAM**: la raíz es la propia initramfs y no hay disco
-persistente, así que los cambios de configuración se pierden al reiniciar.
-`tests/image_selftest.py` la arranca en QEMU con `hostfwd` al puerto 80, entra
-con `admin` sin contraseña, comprueba `/api/state`, el lease DHCP `10.0.2.15`
-en `ether1` y `/api/exec`, en BIOS y (si hay OVMF) en UEFI.
+La configuración (`/etc/routerwr.conf`), los usuarios, la licencia y los logs
+viven en la partición FAT32 y sobreviven a los reinicios. Los escritores
+atómicos (`config_save`, `rw_write_file_atomic`, `update.c`) hacen `fsync` del
+fichero y de su directorio padre (`rw_fsync_parent`) tras el `rename`, y
+`/system reboot` hace `sync` antes de reiniciar. En un sistema x86_64
+instalado, `update_boot_apply()` instala el binario actualizado en `/routerwr`
+(fichero regular en otro dispositivo que `/`, es decir el bind-mount
+persistente). Los leases DHCP/DHCPv6 siguen en memoria.
+`tests/image_selftest.py` conduce el instalador en QEMU con `sendkey` por el
+monitor, arranca el disco solo y verifica BIOS y UEFI: login web, `/api/state`,
+lease `10.0.2.15` en `ether1`, `/api/exec`, cambio de identidad y contraseña,
+`/system reboot`, y tras el segundo arranque persistencia de ambos y rechazo
+de la contraseña vacía antigua.
 
 ## Actualizador y paquetes `.rw`
 
@@ -309,7 +328,7 @@ incrustada. El paquete `.rw` es un contenedor propio:
 ```text
 RWRW1
 asset=routerwr-x86_64.rw
-version=0.28.0
+version=0.29.0
 arch=x86_64
 size=<bytes del payload>
 sha256=<sha256 del payload>

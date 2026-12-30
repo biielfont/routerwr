@@ -1,7 +1,8 @@
 # RouterWR — Gap Assessment vs MikroTik RouterOS / OPNsense / OpenWrt
 
-Date: 2026-12-30. Version assessed: **v0.28.0** (`.rw` update packages and a
-bootable x86_64 live ISO, on top of v0.27.0 advanced DHCP).
+Date: 2026-12-30. Version assessed: **v0.29.0** (x86_64 installer ISO with
+persistent disk install, login empty-user rejection, releases publishing only
+`.rw` packages + ISO, on top of v0.28.0 `.rw` packages and live ISO).
 
 Legend: **[x] done** (implemented with real backend and reproducible test) ·
 **[~] partial** · **[ ] not done**.
@@ -13,9 +14,11 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
   (BE), `routerwr-arm64`, `routerwr-armhf`, `routerwr-i686`,
   `routerwr-riscv64`, `routerwr-powerpc`, each with a deterministic `.rw`
   update package (`scripts/mkpackage.py`). Runs as PID 1 in an initramfs or as
-  a service (`--service`, `scripts/install.sh`) on any Linux. A bootable
-  x86_64 live ISO (BIOS+UEFI, Alpine virt kernel + BusyBox + RouterWR as PID 1)
-  is built by `scripts/mkimage-x86.sh`.
+  a service (`--service`, `scripts/install.sh`) on any Linux. An x86_64
+  installer ISO (BIOS+UEFI, Alpine virt kernel + BusyBox + RouterWR as PID 1)
+  is built by `scripts/mkimage-x86.sh`; it installs RouterWR on a disk (FAT32
+  partition, GRUB BIOS+UEFI) and the installed system keeps configuration,
+  users and logs across reboots in `/persist`.
 - **Source (`src/`):** `board`, `cli`, `commands`, `config`, `license`, `main`,
   `net`, `rsa`, `services`, `sha256`, `snmp`, `update`, `util`, `web`,
   `web_assets` (C modules) plus embedded production/test keys headers.
@@ -27,7 +30,7 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
   `tests/arch_selftest.py`, `tests/image_selftest.py`, `scripts/qemu-demo.py`,
   `scripts/qemu-multiwan-demo.py`, `scripts/qemu-net-demo.py`.
 - **Target hardware:** ED500 (MIPS) and QEMU Malta for validation; x86_64 PCs,
-  routers and VMs via the live ISO; any Linux host via service mode.
+  routers and VMs via the installer ISO; any Linux host via service mode.
 
 ## 2. Implemented subsystems — done and not done
 
@@ -185,11 +188,16 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
   SNMP settings, `/system license` (RSA-2048, levels free/basic/pro, 24 h trial
   then locked, no revocation, free updates), `/system package update`
   (GitHub release check, signed `SHA256SUMS`, `.rw` package validation,
-  staging and boot extraction/apply), reboot/shutdown/reset-configuration as
-  PID 1.
-- [ ] Persistent configuration and leases on disk/NAND (config is saved
-  atomically to `<dir conf>/routerwr.conf` when a writable root is mounted,
-  but initramfs is RAM-only and QEMU resets lose state; no persistence test).
+  staging and boot extraction/apply, installing to `/routerwr` on the
+  installed x86_64 system), reboot/shutdown/reset-configuration as PID 1.
+- [x] Persistent configuration, users, license and logs on disk (v0.29.0): the
+  installer ISO creates a FAT32 partition mounted at `/persist` with bind
+  mounts for `/etc`, `/var/log` and `/routerwr`; atomic writers fsync the
+  parent directory after rename (`rw_fsync_parent`) and `/system reboot`
+  syncs. Verified across a clean `/system reboot` in QEMU BIOS and UEFI
+  (identity and new admin password persisted, old empty password rejected).
+- [ ] Lease persistence (DHCP/DHCPv6 leases are still in memory) and NAND
+  storage on the ED500.
 - [ ] Encrypted/scheduled backups.
 - [ ] Certificates management, watchdogs, LCD/LED/fan/PoE (ED500 specific).
 
@@ -229,73 +237,92 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
   `size`, `sha256`), blank line, raw architecture binary; built by
   `scripts/mkpackage.py`; covered by the signed `SHA256SUMS`; validated on
   download (header, identity, payload size/hash) and re-verified and extracted
-  on boot apply. Raw binaries are still published for manual installs/v0.27.
-- [x] Bootable x86_64 live ISO (`routerwr-x86_64.iso`): Alpine v3.25 `virt`
-  kernel with modules, BusyBox static userland, GRUB BIOS+UEFI menu with VGA
-  and serial entries, RouterWR as PID 1 with preloaded identity `RouterWR` and
-  DHCP client on `ether1`; verified in QEMU BIOS and UEFI (web login,
-  `/api/state`, DHCP lease, CLI via `/api/exec`).
-- [ ] Persistent disk/NAND installation (the ISO is live in RAM; config changes
-  are lost on reboot) and an installer.
-- [ ] Bootable images for the other six architectures (x86_64 ISO only).
+  on boot apply. Releases publish only the 7 `.rw` packages + installer ISO +
+  `SHA256SUMS` + `SHA256SUMS.sig` (v0.29.0; raw binaries are no longer
+  uploaded, they are built in `out/` for the tests).
+- [x] x86_64 installer ISO (`routerwr-x86_64.iso`, v0.29.0): Alpine v3.25
+  `virt` kernel/initramfs/modloop with network, storage (`sd_mod`, `nvme`,
+  `sr_mod`), HID and TUN modules, BusyBox static userland, single GRUB entry
+  booting straight into the installer; asks for the target disk (>= 64 MiB)
+  and confirmation, writes MBR + GRUB BIOS core, creates a FAT32 partition
+  (`ROUTERWR`), copies kernel, installed-system initramfs, RouterWR,
+  `BOOTX64.EFI`, grub-pc modules, grub.cfg and a default
+  `/etc/routerwr.conf` (identity `RouterWR`, DHCP client on `ether1`). The
+  installed system boots from disk in BIOS and UEFI (GRUB timeout 0), mounts
+  the partition at `/persist` and bind-mounts `/etc`, `/var/log`, `/routerwr`;
+  verified in QEMU BIOS and UEFI across a clean `/system reboot` (web login,
+  `/api/state`, DHCP lease, CLI, changed identity and admin password persist,
+  old empty password rejected; 28 PASS / 0 FAIL).
+- [ ] Bootable images/installers for the other six architectures (x86_64 only).
+- [ ] Installed-system upgrade verified on the QEMU installed disk (apply
+  target `/routerwr` is implemented; `.rw` apply is tested on MIPS devroot).
 - [ ] Pinned SHA-256 checksums for the downloaded Alpine kernel/initramfs files
   (currently fetched over HTTPS from the pinned `v3.25` branch and cached).
 
-## 3. Build and test results (v0.28.0, 2026-12-30)
+## 3. Build and test results (v0.29.0, 2026-12-30)
 
 ### Build
-- `python3 scripts/mkweb.py` → assets checked; no web changes in 0.28.0.
+- `python3 scripts/mkweb.py` → `src/web_assets.c` regenerated (login page and
+  rendering changes).
 - `sh scripts/build.sh`: SUCCESS, 0 errors (only the known static
   `getaddrinfo` MIPS warning): `out/routerwr-host`, `out/routerwr-mips`,
   initramfs images.
 - `RW_NO_INITRAMFS=1 sh scripts/build-arch.sh`: 7 static binaries + 7 `.rw`
-  packages, 0 warnings.
-- `sh scripts/mkimage-x86.sh`: `out/routerwr-x86_64.iso` (Alpine 7.3.9-0-virt,
-  initramfs + GRUB, BIOS+UEFI).
-- `RW_RELEASE=1 RW_NO_INITRAMFS=1 sh scripts/build-arch.sh` + ISO + signed
-  `SHA256SUMS`: release artifacts.
+  packages, 0 warnings (`out/routerwr-x86_64.rw` 3 280 056 B).
+- `sh scripts/mkimage-x86.sh`: `out/routerwr-x86_64.iso` 70 408 192 B
+  (Alpine 7.3.9-0-virt + modloop modules, installer initramfs
+  31 837 071 B, system initramfs 7 767 792 B, BIOS `bios-grub.bin` 148093 core
+  bytes, `BOOTX64.EFI`, single-entry GRUB ISO, BIOS+UEFI).
+- CI release now stages only the 7 `.rw` + ISO + `SHA256SUMS` +
+  `SHA256SUMS.sig`.
 
 ### Tests
 - `tests/test_host.py`: **435 PASS** (including `.rw` builder validation,
   malformed/wrong-identity/non-package rejection, staging `.rw` and boot
   extraction).
-- `tests/image_selftest.py`: **8 PASS / 0 FAIL** (4 BIOS + 4 UEFI checks).
+- `tests/image_selftest.py`: **28 PASS / 0 FAIL** (14 BIOS + 14 UEFI checks:
+  installer prompts, disk write + reboot, disk-only boot, web login/state/DHCP
+  lease/CLI, identity+password change, clean `/system reboot`, old empty
+  password rejected, new password and identity persist, CLI works).
 - `tests/dhcp_selftest.py`: **64 / 0**; `tests/dns_selftest.py`: **66 / 0**;
   `tests/ipv6_selftest.py`: **68 / 0 / 1 skipped**;
   `tests/ipv6_phase2_selftest.py`: **131 / 0 / 1 skipped**;
   `tests/snmp_selftest.py`: **15 / 0**; `tests/arch_selftest.py`: **48 / 0**
   (7 binaries via qemu-user); `tools/license.py selftest`: ok.
-- `scripts/qemu-demo.py`: **306 PASS / 0 FAIL** (Malta + TAP/socket + multi-WAN,
-  including signed malformed/wrong-identity/non-`.rw` package rejection).
+- `scripts/qemu-demo.py`: **309 PASS / 0 FAIL** (Malta + TAP/socket + multi-WAN,
+  including signed malformed/wrong-identity/non-`.rw` package rejection and
+  the 3 new login checks: no prefill, web empty username rejected, serial
+  empty username rejected).
 - `node --check web/app.js`: OK.
 
 ## 4. Gap table vs MikroTik / OPNsense / OpenWrt
 
 ### 4.1 Critical gaps (block production use)
 
-| Capability | MikroTik | OPNsense | OpenWrt | RouterWR v0.28.0 |
+| Capability | MikroTik | OPNsense | OpenWrt | RouterWR v0.29.0 |
 |---|---|---|---|---|
 | HTTPS / TLS | Yes | Yes | Yes | **[ ] Missing** (HTTP only) |
 | SSH | Yes | Yes | Yes | **[ ] Missing** |
 | VPN (WireGuard/IPsec/OVPN/L2TP) | Full | Full | Full | **[ ] Missing entirely** |
-| Persistent storage (config, leases) | Yes (flash) | Yes (disk) | Yes (overlay) | **[ ] Missing** (RAM only, no disk/NAND test) |
+| Persistent storage (config, leases) | Yes (flash) | Yes (disk) | Yes (overlay) | **[~] Partial**: config/users/license/logs persist on the installer disk (QEMU BIOS+UEFI verified); DHCP/DHCPv6 leases still in RAM; no NAND/ED500 test |
 | Own firewall backend (no iptables) | Yes | Yes (pf) | Yes (nftables) | **[ ] Missing** (external iptables/ip6tables) |
 | Dynamic routing (OSPF/BGP/RIP) | Full | Full (FRR) | Partial | **[ ] Missing entirely** |
 | IPv6 | Full | Full | Full | **[~] Mostly**: dual-stack, firewall, NAT66, RA+RDNSS/DNSSL, DHCPv6 client/server, IPv6 DNS/NTP; missing NPTv6, editable NDP, IA_PD server, NAT66 hardware verification |
 | Stateful firewall / conntrack | Full | Full (pf) | Full (nftables) | **[~] Partial**: conntrack states match works, config helpers/mangle/raw missing |
 | NAT advanced (redirect, netmap, helpers, hairpin) | Full | Full | Full | **[~] Partial**: masquerade/src-nat/dst-nat only |
 | Wireless | Full | No | Full | **[ ] Missing** (not applicable to ED500) |
-| Working persistence + disk images | Yes | Yes | Yes | **[~] Partial**: bootable x86_64 live ISO (BIOS+UEFI), still RAM-only without persistence/installer |
+| Working persistence + disk images | Yes | Yes | Yes | **[~] Partial**: x86_64 installer ISO (BIOS+UEFI) with persistent FAT32 disk install verified across reboot; no images for other architectures, leases still in RAM |
 
 ### 4.2 High-value gaps (expected by users) — done ✅ / partial 🟡 / missing ❌
 
-| Capability | Status in RouterWR v0.28.0 |
+| Capability | Status in RouterWR v0.29.0 |
 |---|---|
 | SNMP monitoring | ✅ read-only v2c agent (system + ifTable, v0.20.0) |
 | NTP server | ✅ NTPv4 UDP 123 IPv4+IPv6, no auth/broadcast (v0.26.0) |
 | Scheduler / cron | ✅ `/system scheduler` interval/on-event/runs (v0.19.0) |
-| Packages / signed updates | ✅ `.rw` packages per architecture validated and extracted on boot, signed `SHA256SUMS` (v0.28.0) |
-| Bootable image / VM appliance | 🟡 x86_64 live ISO BIOS+UEFI with RouterWR as PID 1; RAM-only, no persistence (v0.28.0) |
+| Packages / signed updates | ✅ `.rw` packages per architecture validated and extracted on boot, signed `SHA256SUMS`; releases publish only `.rw` + ISO + manifest (v0.29.0) |
+| Bootable image / VM appliance | 🟡 x86_64 installer ISO BIOS+UEFI with persistent disk install (config/users/logs; verified across reboot); other architectures missing, leases in RAM (v0.29.0) |
+| Login username handling | ✅ empty username rejected in web and serial console, no `admin` prefill (v0.29.0) |
 | Scripting engine | ❌ (only scheduler running CLI lines) |
 | Logging: file + remote syslog | ✅ rules/actions, disk file rotation, remote syslog (v0.19.0) |
 | Backup: manual / scheduled / encrypted | 🟡 manual save/load/restore; scheduled+encrypted missing |
@@ -328,7 +355,7 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 | Security headers / CSRF origin check | ✅ |
 | `print where` with and/or expressions | ❌ (single condition) |
 | `move` outside firewall | ❌ |
-| Lease persistence / offered-waiting states | ❌ |
+| Lease persistence / offered-waiting states | ❌ (leases in RAM; reservation entries are config and persist on the installed disk) |
 | DHCP conflict detection | ❌ |
 | DHCP client NTP option | ❌ |
 | PPPoE client/server | ❌ |
@@ -357,7 +384,7 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 | IPv6 NPTv6, static NDP, per-prefix preference, DHCPv6 IA_PD server | ❌ |
 | NAT66 verified on real ip6tables in QEMU | ❌ (skipped on WSL host) |
 | ED500 profile in QEMU with `lan1..lan4` | ❌ |
-| Real NAND/disk persistence test | ❌ |
+| Real NAND/ED500 persistence test | ❌ (disk persistence verified on the x86_64 installer QEMU disk, BIOS+UEFI) |
 
 ### 4.4 What RouterWR does well (competitive advantages)
 
@@ -372,9 +399,10 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
    backup/restore, scheduler, signed `.rw` updates.
 7. **Licensing without revocation**, 24 h trial → locked, levels
    free/basic/pro, offline RSA-2048 verification.
-8. **Bootable live ISO** — BIOS+UEFI x86_64 image with RouterWR as PID 1,
-   verified end-to-end in QEMU (v0.28.0).
-9. **End-to-end tested** — see `docs/TESTING.md` v0.28.0 for real figures.
+8. **Bootable installer ISO with disk persistence** — BIOS+UEFI x86_64 image
+   that installs RouterWR on disk and keeps configuration, users and logs
+   across reboots, verified end-to-end in QEMU (v0.29.0).
+9. **End-to-end tested** — see `docs/TESTING.md` v0.29.0 for real figures.
 
 ## 5. Roadmap (ordered priority) — done / pending
 
@@ -382,8 +410,10 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 - [ ] HTTPS/TLS for the web UI (own TLS or cert + key files, self-signed
   generator), HSTS-like headers, session expiration/idle timeout.
 - [ ] SSH server (password + public key, restricted CLI commands).
-- [ ] Persistent storage: config + leases + DNS cache on disk/NAND, tested
-  across reboot (QEMU persistent disk); installer based on the live ISO.
+- [x] Persistent storage for config, users, license and logs on disk, tested
+  across a clean reboot in QEMU BIOS+UEFI, with an x86_64 installer ISO (v0.29.0).
+- [ ] Persistent leases + DNS cache on disk/NAND (leases and DNS cache are
+  still in RAM); NAND/ED500 storage test.
 - [ ] Own firewall backend by netlink (nftables rule set) removing the
   external iptables/ip6tables binary; then add mangle/raw/helpers.
 - [ ] Console login lockout; Argon2/PBKDF2 KDF; per-command `write` perms.
@@ -406,6 +436,27 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 - [ ] IPv6 phase 4: NPTv6, static NDP, IA_PD server, per-prefix preference,
   NAT66 hardware verification.
 - [ ] ED500 profile QEMU test with `lan1..lan4`; real NAND persistence test.
+
+### Done in v0.29.0
+- [x] x86_64 installer ISO (BIOS+UEFI, single GRUB entry, BusyBox installer):
+  chooses and erases a disk, writes MBR + GRUB BIOS core, creates a FAT32
+  `ROUTERWR` partition, copies kernel + system initramfs + RouterWR + UEFI
+  `BOOTX64.EFI` + grub-pc + grub.cfg + default config; installed system boots
+  from disk with GRUB timeout 0 and mounts the partition at `/persist` with
+  bind-mounts for `/etc`, `/var/log`, `/routerwr`.
+- [x] Disk persistence fixed and verified across `/system reboot` in QEMU BIOS
+  and UEFI: `rw_fsync_parent()` after atomic renames (config, files, packages,
+  update binary), `touch`/`ln` in the system initramfs, sync on reboot; new
+  password and identity persist, old empty password rejected.
+- [x] Empty username rejected on web (`/login?error=1`) and serial console
+  (`Login failed, incorrect username or password`); login page no longer
+  prefills `admin`.
+- [x] `update_boot_apply()` installs to `/routerwr` on the installed x86_64
+  system; releases/CI publish only the 7 `.rw` packages + installer ISO +
+  `SHA256SUMS` + `SHA256SUMS.sig`.
+- [x] Tests: `tests/image_selftest.py` 28 PASS / 0 FAIL (installer + disk boot
+  + persistence, BIOS+UEFI), `scripts/qemu-demo.py` 309 PASS / 0 FAIL,
+  `tests/test_host.py` 435 PASS, `tests/arch_selftest.py` 48 PASS.
 
 ### Done in v0.28.0
 - [x] `.rw` update packages for all 7 architectures: `RWRW1` header + payload,

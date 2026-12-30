@@ -1615,6 +1615,7 @@ int config_save(void)
         unlink(tmp);
         return -1;
     }
+    rw_fsync_parent(path);
     return 0;
 }
 
