@@ -89,8 +89,12 @@ sistema.
   NoBinding/NotOnLink, DNS (opción 23) y FQDN (opción 39). Los leases viven en
   `g_v6_leases[128]` (protegidos por `config_lock()`), se consultan con
   `services_dhcp6_leases()`/`services_dhcp6_server_lease_count()` y se limpian
-  al caducar o si cambia el prefijo. El servicio exige la feature licenciada
-  `dhcp-server`.
+  al caducar o si cambia el prefijo. Cada mutación (y la limpieza con cambios)
+  llama a `v6_leases_save_locked()`, que escribe atómicamente
+  `etc/routerwr-dhcp6-leases.state` junto a la configuración; al arrancar,
+  `v6_leases_load_locked()` restaura los leases no caducados validando DUID,
+  IAID, IPv6 y fechas e ignorando líneas corruptas (v0.31.0). El servicio exige
+  la feature licenciada `dhcp-server`.
 - **Bridge**: `SIOCBRADDBR`, `SIOCBRDELBR`, `SIOCBRADDIF`, `SIOCBRDELIF`.
 - **VLAN**: `SIOCSIFVLAN` y renombrado con `SIOCSIFNAME`.
 - **Ping**: socket ICMP crudo (IPv4) e ICMPv6 crudo cuando el host contiene `:`.
@@ -124,6 +128,18 @@ Guardado: fichero temporal, `fsync`, `rename`. Nunca se deja un fichero a
 medias. Las direcciones, rutas y DNS obtenidos por DHCP cliente se marcan como
 `dynamic` y no se exportan: al arrancar se vuelven a pedir. Los leases DHCP sí
 se exportan con `expires=<epoch>` y se reconstruyen al importar.
+
+Además de `routerwr.conf`, el estado dinámico se guarda en ficheros de texto
+junto a la configuración (mismo directorio de `board_config_path()`, resuelto
+por `state_file_path()` en `src/services.c`):
+
+- `routerwr-dhcp6-leases.state`: leases DHCPv6 del servidor (v0.31.0).
+- `routerwr-dns-cache.state`: respuestas DNS en caché con su TTL y caducidad
+  (v0.31.0), en base64; `state_persist_thread()` la vuelca tras un segundo sin
+  consultas para agrupar ráfagas y `dns_cache_load()` la recarga al arrancar.
+
+Todos se escriben con `rw_write_file_atomic()` (temporal + `fsync` + `rename` +
+`rw_fsync_parent`), de modo que un reinicio nunca encuentra un fichero a medias.
 
 Las rutas tienen un gestor central, `config_apply_routes()`: construye el
 conjunto deseado desde `g_cfg.routes` (estáticas, blackhole y dinámicas del
@@ -178,8 +194,9 @@ configuración. Los hilos de servicios de red son:
   hace DISCOVER/OFFER/REQUEST/ACK, aplica dirección, ruta y DNS dinámicos, y
   renueva antes de que expire el lease.
 - `dhcp6_client_thread` y `dhcp6_server_thread`: cliente (UDP 546) y servidor
-  (UDP 547) DHCPv6; el servidor mantiene los leases IPv6 en memoria y los
-  expone a `/ipv6 dhcp-server lease print` y `/api/state`.
+  (UDP 547) DHCPv6; el servidor persiste sus leases IPv6 en
+  `etc/routerwr-dhcp6-leases.state`, los restaura al arrancar y los expone a
+  `/ipv6 dhcp-server lease print` y `/api/state`.
 - `dns_udp_thread`, `dns_tcp_thread`, `dns_udp6_thread` y `dns_tcp6_thread`:
   escuchan en 53 IPv4 e IPv6 (`::` con `IPV6_V6ONLY`). `dns_client_allowed()`
   aplica `allow-remote-requests` (loopback y subredes conectadas siempre;
@@ -188,7 +205,9 @@ configuración. Los hilos de servicios de red son:
   NODATA para otros tipos; `dns_static_answer()` construye cada RR con
   `dns_put_rr()` y `dns_encode_name()`), reenvían a los upstreams configurados
   (estáticos IPv4/IPv6 o dinámicos del DHCP cliente), guardan respuestas en una
-  caché con TTL y responden SERVFAIL si no hay upstream.
+  caché con TTL y responden SERVFAIL si no hay upstream. La caché se persiste
+  en `etc/routerwr-dns-cache.state` (v0.31.0) mediante `state_persist_thread()`
+  y se restaura al arrancar con `dns_cache_load()`.
 - `ntp_thread`: cliente SNTP en UDP 123 (servidores IPv4 o IPv6). Consulta los
   servidores de `/system ntp client`, guarda `synced/status/server/stratum/last-sync`
   y fija el reloj del sistema con `settimeofday` cuando la respuesta es válida.
@@ -349,7 +368,9 @@ fichero y de su directorio padre (`rw_fsync_parent`) tras el `rename`, y
 `/system reboot` hace `sync` antes de reiniciar. En un sistema x86_64
 instalado, `update_boot_apply()` instala el binario actualizado en `/routerwr`
 (fichero regular en otro dispositivo que `/`, es decir el bind-mount
-persistente). Los leases DHCP/DHCPv6 siguen en memoria.
+persistente). Los leases DHCPv4 (en `routerwr.conf`), los leases DHCPv6
+(`routerwr-dhcp6-leases.state`) y la caché DNS (`routerwr-dns-cache.state`)
+también viven en `/persist/etc` y sobreviven a un reinicio (v0.31.0).
 `tests/image_selftest.py` conduce el instalador en QEMU con `sendkey` por el
 monitor, arranca el disco solo y verifica BIOS y UEFI: login web, `/api/state`,
 lease `10.0.2.15` en `ether1`, `/api/exec`, cambio de identidad y contraseña,

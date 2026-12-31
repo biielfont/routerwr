@@ -7,7 +7,7 @@ RouterWR es un sistema de router **propio**, con una consola y un modelo de
 configuración inspirados en RouterOS. No contiene código de MikroTik y no
 necesita licencia de MikroTik.
 
-> **Estado real:** es una **base funcional v0.30**, no un clon completo de
+> **Estado real:** es una **base funcional v0.31**, no un clon completo de
 > RouterOS. La consola, la configuración, las interfaces, las direcciones IPv4
 > e **IPv6 dual-stack real** (fase 1: direcciones y rutas IPv6 en el kernel por
 > netlink, vecinos NDP y firewall IPv6; fase 2: `ping` IPv6,
@@ -33,9 +33,11 @@ necesita licencia de MikroTik.
 > puede correr como `init` (PID 1) o como **servicio (`--service`) en cualquier
 > Linux**; además se publica una **ISO instalador x86_64** arrancable en BIOS y
 > UEFI que instala RouterWR en disco con configuración persistente entre
-> reinicios (pensada para virtualizar o instalar en PCs/routers x64). Winbox,
-> VPN (WireGuard), persistencia de leases y una API REST completa son los
-> siguientes bloques. La tabla exacta está en
+> reinicios (pensada para virtualizar o instalar en PCs/routers x64). Los
+> leases DHCPv4/DHCPv6 y la caché DNS también sobreviven a un reinicio (ficheros
+> de estado junto a la configuración). Winbox, VPN (WireGuard), firewall/colas
+> propias por netlink y una API REST completa son los siguientes bloques. La
+> tabla exacta está en
 > [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 Probado en **QEMU Malta, MIPS big-endian** con el kernel Linux 5.6.3 que ya usa
@@ -128,8 +130,10 @@ ellos) y la firma RSA-2048 `SHA256SUMS.sig`.
   `dns-domain` (DNSSL, opción 31) que se envían en las Router Advertisements
   reales; `/ipv6 dhcp-server` sirve DHCPv6 stateful (IA_NA, Rapid Commit, DNS,
   FQDN, T1/T2, Release/Decline/Confirm/Renew/Rebind) y stateless
-  (Information-Request) sobre UDP 547 con hasta 128 leases en memoria y
-  `/ipv6 dhcp-server lease print`; páginas web IP → IPv6 DHCP Server
+  (Information-Request) sobre UDP 547 con hasta 128 leases persistidos en
+  `etc/routerwr-dhcp6-leases.state` (sobreviven a un reinicio; las líneas
+  corruptas o caducadas se ignoran al cargar) y `/ipv6 dhcp-server lease print`;
+  páginas web IP → IPv6 DHCP Server
   (DHCP Server/Leases) y campos DNS en IPv6 ND.
 - **Multi-WAN con failover automático**: varias rutas por defecto con distinta
   `distance`; un hilo de salud hace ping ICMP al gateway (`check-gateway=ping`,
@@ -156,10 +160,20 @@ ellos) y la firma RSA-2048 `SHA256SUMS.sig`.
   `print`, `print detail`, `move` y `export`.
 - `/ip dhcp-server`: servidor DHCP real en UDP 67/68, con `address-pool`,
   `lease-time`, leases dinámicos visibles en `print`, exportación e importación.
+  Los leases dinámicos se guardan en `routerwr.conf` con `expires=<epoch>` y se
+  restauran al arrancar (sobreviven a un reinicio mientras no caduquen).
   Los leases añadidos a mano (`/ip dhcp-server lease add address=... mac-address=...`)
   son reservas estáticas que no caducan y se entregan siempre, aunque la
   dirección quede fuera del pool; con `expires=<unix>` se comportan como lease
   dinámico.
+- **Persistencia del estado dinámico**: los leases DHCPv6 se escriben
+  atómicamente en `etc/routerwr-dhcp6-leases.state` en cada alta/renovación/
+  liberación/limpieza y se restauran al arrancar (una línea corrupta o caducada
+  se ignora); la caché DNS se vuelca tras un segundo sin consultas en
+  `etc/routerwr-dns-cache.state` y se recarga al arrancar, de modo que los
+  nombres ya resueltos siguen respondiendo aunque el upstream no esté
+  disponible (los ficheros viven junto a la configuración, en `/etc` del
+  sistema instalado o `/flash/rw/routerwr` en el ED500).
 - `/ip dhcp-server network`: red por subred con gateway, DNS, dominio y servidor
   NTP; el servidor DHCP elige la red más específica habilitada y entrega las
   opciones 6 (varios DNS), 15 (dominio) y 42 (NTP).
@@ -190,7 +204,8 @@ ellos) y la firma RSA-2048 `SHA256SUMS.sig`.
 - `/ip pool`: pools nombrados con rango IPv4; el servidor DHCP los acepta con
   `pool=<nombre>` o `address-pool=<nombre>`.
 - `/ip dns`: servidor DNS en UDP/TCP 53 **IPv4 e IPv6** con reenvío a upstreams
-  IPv4 o IPv6, caché consultable con `/ip dns cache print` y
+  IPv4 o IPv6, caché consultable con `/ip dns cache print` y persistida entre
+  reinicios en `etc/routerwr-dns-cache.state`, y
   `allow-remote-requests` aplicado (loopback y subredes conectadas siempre;
   el resto recibe REFUSED hasta `=yes`).
 - `/ip dns static`: registros **A, AAAA, CNAME, NS, MX, TXT, PTR y SRV** con TTL,
@@ -397,7 +412,7 @@ python3 scripts/qemu-demo.py
 El registro de la consola queda en `out/qemu-demo.log`; las pruebas de red
 escriben `out/qemu-net-demo-tap.log`, `out/qemu-net-demo-socket.log` y
 `out/qemu-multiwan-demo.log`. Resultado actual: **309 PASS, 0 FAIL**
-(v0.30.0, 2026-12-31), incluyendo actualizaciones `.rw` firmadas y rechazo de
+(v0.31.0, 2026-12-31), incluyendo actualizaciones `.rw` firmadas y rechazo de
 paquetes manipulados o con identidad incorrecta, login web/consola con usuario
 vacío rechazado (sin prefill `admin`), `connection-state` en
 filtros, reserva DHCP estática entregada a un cliente real fuera del pool,
@@ -415,13 +430,15 @@ instalación en disco virtual, arranque de disco, DHCP, cambio de identidad y
 contraseña, `/system reboot` y persistencia verificada, además de rechazo de
 la contraseña vacía antigua), `tests/arch_selftest.py` (48 checks con `qemu-user`),
 `tests/ipv6_selftest.py` (68 checks en `unshare -n`, red IPv6 real por
-netlink), `tests/ipv6_phase2_selftest.py` (131 checks en `unshare -n`: ping
-IPv6, RA real capturado con RDNSS/DNSSL, DHCPv6 cliente y servidor,
-`check-gateway=ping` y NAT66), `tests/dns_selftest.py` (66 checks: DNS
-IPv4/IPv6 UDP/TCP, PTR/SRV, upstream IPv6, `allow-remote-requests` con cliente
-en otro netns y servidor NTPv4), `tests/dhcp_selftest.py` (64 checks en
+netlink), `tests/ipv6_phase2_selftest.py` (136 checks en `unshare -n`: ping
+IPv6, RA real capturado con RDNSS/DNSSL, DHCPv6 cliente y servidor con leases
+persistentes entre reinicios, `check-gateway=ping` y NAT66), `tests/dns_selftest.py`
+(68 checks: DNS IPv4/IPv6 UDP/TCP, PTR/SRV, upstream IPv6, caché persistente
+tras reinicio con el upstream caído, `allow-remote-requests` con cliente en
+otro netns y servidor NTPv4), `tests/dhcp_selftest.py` (69 checks en
 `unshare -n`: opciones personalizadas, option sets, emisión en Offer/Ack,
-relay cliente→servidor y vuelta, web) y `tests/tls_ssh_selftest.py`
+relay cliente→servidor y vuelta, lease DHCPv4 persistente entre reinicios,
+web) y `tests/tls_ssh_selftest.py`
 (**61 PASS**: HTTPS TLS 1.3 con certificado propio, huella, login y cookie
 HTTPS, redirect 308, TTL de sesión, regeneración de certificado y HTTPS
 on/off en caliente; SSH con host key persistente, `ssh-keyscan`, login OpenSSH

@@ -439,11 +439,13 @@ class EchoResponder:
         self.thread.join(timeout=2)
 
 
-def capture_ra(ifname, seconds):
+def capture_ra(ifname, seconds, ready=None):
     """Captures IPv6 Router Advertisements on ifname with AF_PACKET."""
     s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
     s.bind((ifname, 0))
     s.settimeout(0.2)
+    if ready is not None:
+        ready.set()
     out = []
     deadline = time.time() + seconds
     try:
@@ -742,14 +744,18 @@ def main():
 
         got = []
         cap_stop = threading.Event()
+        cap_ready = threading.Event()
 
         def cap_worker():
             while not cap_stop.is_set() and not got:
-                got.extend(capture_ra("dummy0", 0.4))
+                got.extend(capture_ra("dummy0", 0.4, cap_ready))
+                cap_ready.clear()
 
         th = threading.Thread(target=cap_worker, daemon=True)
         th.start()
-        time.sleep(0.1)
+        # Wait until the capture socket is bound so the immediate RA cannot
+        # be missed under load.
+        cap_ready.wait(timeout=2.0)
         st, res = web.post("/api/exec", {"cmd": "/ipv6 nd enable 0"})
         check("web exec enables nd entry", res.get("ok") is True,
               json.dumps(res)[:300])
@@ -1156,6 +1162,65 @@ def main():
                       len(state.get("ipv6DhcpLeases", [])) == 1 and
                       state["ipv6DhcpLeases"][0].get("address") == offered,
                       json.dumps(state.get("ipv6DhcpLeases")))
+
+                # --- DHCPv6 lease persistence across restart --------------
+                lease_file = os.path.join(root, "etc", "routerwr-dhcp6-leases.state")
+                saved = open(lease_file, encoding="utf-8").read() \
+                    if os.path.exists(lease_file) else ""
+                check("DHCPv6 lease is persisted to routerwr-dhcp6-leases.state",
+                      "lease " in saved and ("address=%s" % offered) in saved and
+                      ("duid=%s" % cl6b.duid.hex()) in saved and
+                      ("iaid=%d" % iaid) in saved and "hostname=-" in saved,
+                      saved[:800])
+                # Corrupt and expired lines must be ignored on reload.
+                with open(lease_file, "a", encoding="utf-8") as f:
+                    f.write("this is not a lease line\n")
+                    f.write("lease iface=ether1 osname=dummy0 duid=00030001000000000000 "
+                            "iaid=1 address=2001:db8:55::1011 hostname=old bound=1 expires=2\n")
+                try:
+                    os.killpg(proc.pid, 15)
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    try:
+                        os.killpg(proc.pid, 9)
+                    except Exception:
+                        pass
+                port2 = free_port()
+                proc = subprocess.Popen([BIN, "--service", "--web-port", str(port2),
+                                         "--web-bind", "127.0.0.1"], env=base_env(root),
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,
+                                        start_new_session=True)
+                web = Web(port2)
+                relogged = False
+                for _ in range(80):
+                    if proc.poll() is not None:
+                        break
+                    try:
+                        relogged = web.login()
+                        if relogged:
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.25)
+                check("service restarts after DHCPv6 lease was persisted", relogged,
+                      "service exited early: rc=%s" % proc.poll())
+                st, state = web.state()
+                leases = state.get("ipv6DhcpLeases", [])
+                check("persisted DHCPv6 lease is restored after restart (only valid entries)",
+                      len(leases) == 1 and leases[0].get("address") == offered and
+                      leases[0].get("duid") == cl6b.duid.hex() and
+                      leases[0].get("iaid") == iaid and leases[0].get("iface") == "ether1" and
+                      leases[0].get("expires", 0) > 300, json.dumps(leases))
+                time.sleep(1.5)
+                mt, opts = cl6b.exchange(5, [(1, cl6b.duid), (2, sid),
+                                              d6_ia_na(iaid, offered)])
+                check("Renew after restart keeps the persisted address",
+                      mt == 7 and d6_iaaddr(opts) == offered, str(opts)[:400])
+
                 mt, opts = cl6b.exchange(3, [(1, cl6b.duid), (2, sid),
                                               d6_ia_na(iaid + 5, "2001:db8:66::5")])
                 check("Request for an off-link address returns NotOnLink (4)",
@@ -1210,6 +1275,10 @@ def main():
                   res.get("ok") is True and state.get("ipv6DhcpServers") == [] and
                   state.get("ipv6DhcpLeases") == [],
                   json.dumps(state.get("ipv6DhcpServers")))
+            saved_after = open(lease_file, encoding="utf-8").read() \
+                if os.path.exists(lease_file) else ""
+            check("removing the IPv6 DHCP server clears its persisted leases",
+                  "lease " not in saved_after, saved_after[:400])
         finally:
             cl6.close()
     finally:

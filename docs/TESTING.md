@@ -3,6 +3,74 @@
 > La revocación de licencias se eliminó por completo en v0.17.0; las
 > menciones de entradas anteriores se retiraron al quitar la función.
 
+## 2026-12-31 — v0.31.0: persistencia de leases DHCPv6 y caché DNS
+
+**Cambios probados**
+
+- **Estado dinámico persistente (`src/services.c`)**: bloque "Dynamic state
+  persistence" con `state_file_path()` (directorio de `board_config_path()`;
+  `etc/` junto a la configuración, o `ROUTERWR_ROOT/etc` en pruebas) y helpers
+  `hex_nibble()`, `hex_decode()`, `parse_long_strict()` y `parse_u32_strict()`.
+  - **Leases DHCPv6**: `v6_leases_save_locked()` escribe
+    `etc/routerwr-dhcp6-leases.state` (cabecera `# RouterWR DHCPv6 leases v1` y
+    una línea `lease iface= osname= duid=<hex> iaid= address= hostname= bound=
+    expires=` por lease no caducado) con `rw_write_file_atomic()`; se llama bajo
+    `config_lock()` tras cada mutación de `g_v6_leases` (Solicit con Rapid
+    Commit, Request, Renew/Rebind, Release/Decline) y desde la limpieza de
+    `dhcp6_server_thread()` (caducados, servidor borrado o prefijo cambiado)
+    solo si hubo cambios. `v6_leases_load_locked()` se ejecuta en
+    `services_start()` antes de lanzar los hilos: valida DUID hex, IAID, IPv6 y
+    fechas, descarta líneas malformadas o caducadas y registra `dhcp6:
+    restored N persisted lease(s) from ...` / `ignored N invalid lease state
+    line(s)`.
+  - **Caché DNS**: `dns_cache_load()` carga `etc/routerwr-dns-cache.state`
+    (`entry qtype= qclass= ttl= expires= name=<b64> data=<b64> resp=<b64>` con
+    `rw_b64_encode()`/`rw_b64_decode()`) al arrancar, descartando caducadas y
+    malformadas (`dns: restored N cached entries` / `ignored N invalid cache
+    state line(s)`). Cada mutación marca `g_dns_cache_dirty` (0 limpio, 1
+    cambiado, 2 cambiado y un tick en silencio) y el nuevo hilo
+    `state_persist_thread()` (cada 1 s, lanzado en `services_start()`) llama a
+    `dns_cache_persist_tick()`, que escribe con `rw_write_file_atomic()` solo
+    tras un segundo sin cambios (una ráfaga de consultas se agrupa en una
+    escritura).
+  - **DHCPv4**: ya persistía en `etc/routerwr.conf` (`config_save()` en
+    `lease_commit`/`lease_release`, líneas `/ip dhcp-server lease add ...
+    expires=<epoch>`), ahora verificado de extremo a extremo.
+- **Versión**: `RW_VERSION` → `0.31.0` (`src/util.h`, fecha 2026-12-31).
+- **Pruebas**: `tests/tls_ssh_selftest.py` lee la versión esperada de
+  `src/util.h` en la comprobación de `ssh-keyscan` (ya no fija `0.30.0`);
+  `tests/ipv6_phase2_selftest.py`: `capture_ra()` señala con `cap_ready` cuando
+  el socket AF_PACKET está ligado y la prueba espera ese evento en vez de un
+  `sleep` fijo (elimina una carrera que podía perder la RA inmediata bajo
+  carga).
+
+**Pruebas**
+
+- **`tests/dhcp_selftest.py`**: **69 checks / 0 failed** (+5): la lease dinámica
+  está en `etc/routerwr.conf` con `expires=` y el hostname; tras reiniciar
+  `--service`, `/ip dhcp-server lease print detail` y `/api/state.leases`
+  muestran la misma IP/MAC/hostname en `bound` (`dynamic=yes`), y un cliente que
+  hace DISCOVER con esa IP y MAC recibe la misma dirección.
+- **`tests/ipv6_phase2_selftest.py`**: **136 checks / 0 failed / 1 skipped**
+  (+5): el lease DHCPv6 se escribe en `etc/routerwr-dhcp6-leases.state`
+  (`address`, `duid`, `iaid`, `hostname=-`); se añaden al fichero una línea
+  corrupta y otra caducada, se reinicia el servicio y solo se restaura el lease
+  válido (misma IP/DUID/IAID/interfaz, `expires` futuro); un RENEW tras el
+  reinicio conserva la dirección; al borrar el servidor DHCPv6 el fichero queda
+  sin leases.
+- **`tests/dns_selftest.py`**: **68 checks / 0 failed** (+2): la caché se
+  escribe en `etc/routerwr-dns-cache.state` (`entry ... expires=`) y, tras
+  reiniciar el servicio con el upstream falso cerrado, `upstream.lan` se
+  responde desde la caché persistida.
+- **Regresión completa (build v0.31.0)**: `sh scripts/build.sh` rc=0 (solo el
+  warning conocido `getaddrinfo` de MIPS), `sh scripts/build-arch.sh` rc=0 (7
+  binarios + 7 `.rw`), `tests/test_host.py` **435 PASS**,
+  `tests/snmp_selftest.py` 15/0, `tests/ipv6_selftest.py` 68/0/1,
+  `tests/arch_selftest.py` 48/0, `tests/tls_ssh_selftest.py` **61 PASS / 0 SKIP
+  / 0 FAIL**, `scripts/qemu-demo.py` **309 PASS / 0 FAIL**,
+  `tools/license.py selftest` ok, `node --check web/app.js` OK (sin cambios en
+  `web/`); sin procesos `routerwr-host`/QEMU propios residuales.
+
 ## 2026-12-31 — v0.30.0: HTTPS/TLS en la web y servidor SSH
 
 **Cambios probados**

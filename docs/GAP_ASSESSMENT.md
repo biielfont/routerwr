@@ -1,10 +1,12 @@
 # RouterWR — Gap Assessment vs MikroTik RouterOS / OPNsense / OpenWrt
 
-Date: 2026-12-31. Version assessed: **v0.30.0** (HTTPS/TLS 1.3 on the web UI
-with a self-signed ECDSA P-256 certificate and session timeout, pure-C SSH-2
-server with password/public key auth, shell and exec; on top of v0.29.0 x86_64
-installer ISO with persistent disk install, login empty-user rejection,
-`.rw`-only releases and v0.28.0 `.rw` packages + live ISO).
+Date: 2026-12-31. Version assessed: **v0.31.0** (dynamic state persistence:
+DHCPv6 leases in `etc/routerwr-dhcp6-leases.state`, DNS cache in
+`etc/routerwr-dns-cache.state`, DHCPv4 dynamic leases in `routerwr.conf`, all
+restored across restarts with malformed/expired entries ignored; on top of
+v0.30.0 HTTPS/TLS 1.3 web UI and pure-C SSH-2 server, v0.29.0 x86_64 installer
+ISO with persistent disk install, login empty-user rejection, `.rw`-only
+releases and v0.28.0 `.rw` packages + live ISO).
 
 Legend: **[x] done** (implemented with real backend and reproducible test) ·
 **[~] partial** · **[ ] not done**.
@@ -107,7 +109,9 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 - [ ] Editable neighbour discovery entries (static NDP).
 - [ ] Per-prefix route preference.
 - [ ] Prefix delegation (IA_PD) from `/ipv6 dhcp-server`.
-- [ ] DHCPv6 lease persistence across reboots.
+- [x] DHCPv6 lease persistence across reboots (v0.31.0): persisted to
+  `etc/routerwr-dhcp6-leases.state` on every change, restored at startup,
+  invalid/expired lines ignored, removed server/prefix clears the entries.
 - [ ] NAT66 verified with real `ip6tables` legacy backend in QEMU/TAP.
 
 ### 2.5 Firewall
@@ -150,7 +154,11 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
   reply (broadcast if flag 0x8000 or ciaddr 0, else unicast), per-entry
   sockets rebuilt when config/interface address changes, gated by the
   `dhcp-server` feature.
-- [ ] Lease persistence across reboots / disk storage.
+- [x] Lease persistence across reboots / disk storage (v0.31.0): dynamic v4
+  leases in `routerwr.conf` (`expires=<epoch>`), DHCPv6 leases in
+  `etc/routerwr-dhcp6-leases.state`; verified across a `--service` restart
+  (same address/MAC/hostname, DISCOVER keeps the address, Renew keeps the
+  DHCPv6 address).
 - [ ] Conflict detection (ICMP/ARP probe before offer).
 - [ ] Offered/waiting lease states, lease table UI actions beyond remove.
 - [ ] Per-server multiple pools / client-class matching / vendor classes.
@@ -209,8 +217,11 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
   parent directory after rename (`rw_fsync_parent`) and `/system reboot`
   syncs. Verified across a clean `/system reboot` in QEMU BIOS and UEFI
   (identity and new admin password persisted, old empty password rejected).
-- [ ] Lease persistence (DHCP/DHCPv6 leases are still in memory) and NAND
-  storage on the ED500.
+- [x] Lease and DNS cache persistence (v0.31.0): DHCPv4 dynamic leases in
+  `routerwr.conf`, DHCPv6 leases in `etc/routerwr-dhcp6-leases.state`, DNS
+  cache in `etc/routerwr-dns-cache.state`; all next to the configuration so
+  they land in `/persist/etc` on the installed disk.
+- [ ] NAND storage on the ED500.
 - [ ] Encrypted/scheduled backups.
 - [ ] Certificates management, watchdogs, LCD/LED/fan/PoE (ED500 specific).
 
@@ -245,7 +256,8 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 - [x] Atomic save (temp file, fsync, rename), config as console commands,
   export/import of every subsystem including DHCP options/option sets/relay.
 - [x] Backup save/load/list/restore (conf snapshots in `<dir conf>`).
-- [ ] Dynamic leases/NTP/DNS cache persistence.
+- [x] Dynamic leases (DHCPv4/DHCPv6) and DNS cache persistence across
+  restarts (v0.31.0); NTP client sync state is still runtime only.
 
 ### 2.15 Monitoring
 - [x] Interface traffic counters and rates; log with filters; SNMPv2c
@@ -332,23 +344,23 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 
 ### 4.1 Critical gaps (block production use)
 
-| Capability | MikroTik | OPNsense | OpenWrt | RouterWR v0.30.0 |
+| Capability | MikroTik | OPNsense | OpenWrt | RouterWR v0.31.0 |
 |---|---|---|---|---|
 | HTTPS / TLS | Yes | Yes | Yes | **[x] Done** (v0.30.0): TLS 1.3 server in pure C, self-signed ECDSA P-256 cert, HTTPS 443 default, redirect from HTTP, session timeout; no CA-signed cert upload UI |
 | SSH | Yes | Yes | Yes | **[x] Done** (v0.30.0): SSH-2 server, password + public key (ed25519/ecdsa/rsa), shell + exec, rekey, read-only group; no SFTP/SCP, port forwarding or agent forwarding |
 | VPN (WireGuard/IPsec/OVPN/L2TP) | Full | Full | Full | **[ ] Missing entirely** |
-| Persistent storage (config, leases) | Yes (flash) | Yes (disk) | Yes (overlay) | **[~] Partial**: config/users/license/logs persist on the installer disk (QEMU BIOS+UEFI verified); DHCP/DHCPv6 leases still in RAM; no NAND/ED500 test |
+| Persistent storage (config, leases) | Yes (flash) | Yes (disk) | Yes (overlay) | **[~] Partial**: config/users/license/logs/leases/DNS cache persist on the installer disk (v0.31.0; restart-verified in selftests, QEMU BIOS+UEFI verified for config/users/logs); no NAND/ED500 test |
 | Own firewall backend (no iptables) | Yes | Yes (pf) | Yes (nftables) | **[ ] Missing** (external iptables/ip6tables) |
 | Dynamic routing (OSPF/BGP/RIP) | Full | Full (FRR) | Partial | **[ ] Missing entirely** |
 | IPv6 | Full | Full | Full | **[~] Mostly**: dual-stack, firewall, NAT66, RA+RDNSS/DNSSL, DHCPv6 client/server, IPv6 DNS/NTP; missing NPTv6, editable NDP, IA_PD server, NAT66 hardware verification |
 | Stateful firewall / conntrack | Full | Full (pf) | Full (nftables) | **[~] Partial**: conntrack states match works, config helpers/mangle/raw missing |
 | NAT advanced (redirect, netmap, helpers, hairpin) | Full | Full | Full | **[~] Partial**: masquerade/src-nat/dst-nat only |
 | Wireless | Full | No | Full | **[ ] Missing** (not applicable to ED500) |
-| Working persistence + disk images | Yes | Yes | Yes | **[~] Partial**: x86_64 installer ISO (BIOS+UEFI) with persistent FAT32 disk install verified across reboot; no images for other architectures, leases still in RAM |
+| Working persistence + disk images | Yes | Yes | Yes | **[~] Partial**: x86_64 installer ISO (BIOS+UEFI) with persistent FAT32 disk install verified across reboot; leases and DNS cache persisted across restarts (v0.31.0); no images for other architectures |
 
 ### 4.2 High-value gaps (expected by users) — done ✅ / partial 🟡 / missing ❌
 
-| Capability | Status in RouterWR v0.30.0 |
+| Capability | Status in RouterWR v0.31.0 |
 |---|---|
 | HTTPS / TLS | ✅ TLS 1.3 server in pure C, self-signed ECDSA P-256 cert, HTTPS on 443, optional HTTP→HTTPS 308 redirect, configurable session timeout (v0.30.0) |
 | SSH server | ✅ SSH-2, password + public key auth, CLI shell + exec, rekey, host key persistent, read-only group restricted from exec (v0.30.0) |
@@ -356,7 +368,7 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 | NTP server | ✅ NTPv4 UDP 123 IPv4+IPv6, no auth/broadcast (v0.26.0) |
 | Scheduler / cron | ✅ `/system scheduler` interval/on-event/runs (v0.19.0) |
 | Packages / signed updates | ✅ `.rw` packages per architecture validated and extracted on boot, signed `SHA256SUMS`; releases publish only `.rw` + ISO + manifest (v0.29.0) |
-| Bootable image / VM appliance | 🟡 x86_64 installer ISO BIOS+UEFI with persistent disk install (config/users/logs; verified across reboot); other architectures missing, leases in RAM (v0.29.0) |
+| Bootable image / VM appliance | 🟡 x86_64 installer ISO BIOS+UEFI with persistent disk install (config/users/logs; verified across reboot; leases + DNS cache persisted since v0.31.0); other architectures missing (v0.29.0) |
 | Login username handling | ✅ empty username rejected in web and serial console, no `admin` prefill (v0.29.0) |
 | Scripting engine | ❌ (only scheduler running CLI lines) |
 | Logging: file + remote syslog | ✅ rules/actions, disk file rotation, remote syslog (v0.19.0) |
@@ -390,7 +402,7 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 | Security headers / CSRF origin check | ✅ |
 | `print where` with and/or expressions | ❌ (single condition) |
 | `move` outside firewall | ❌ |
-| Lease persistence / offered-waiting states | ❌ (leases in RAM; reservation entries are config and persist on the installed disk) |
+| Lease persistence / offered-waiting states | 🟡 leases persist across restarts ✅ (v0.31.0: DHCPv4 dynamic leases in `routerwr.conf`, DHCPv6 leases in `etc/routerwr-dhcp6-leases.state`, DNS cache in `etc/routerwr-dns-cache.state`); offered/waiting states ❌ |
 | DHCP conflict detection | ❌ |
 | DHCP client NTP option | ❌ |
 | PPPoE client/server | ❌ |
@@ -436,12 +448,13 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
    free/basic/pro, offline RSA-2048 verification.
 8. **Bootable installer ISO with disk persistence** — BIOS+UEFI x86_64 image
    that installs RouterWR on disk and keeps configuration, users and logs
-   across reboots, verified end-to-end in QEMU (v0.29.0).
+   (and, since v0.31.0, DHCPv4/DHCPv6 leases and the DNS cache) across
+   reboots, verified end-to-end in QEMU (v0.29.0) and by restart selftests.
 9. **Self-contained security stack** — TLS 1.3 and an SSH-2 server implemented
    in pure C inside the same static binary (no OpenSSL, no libssh, no
    daemon), configured live from CLI/web and covered by an end-to-end test
    with OpenSSH/paramiko/TLS clients (v0.30.0).
-10. **End-to-end tested** — see `docs/TESTING.md` v0.30.0 for real figures.
+10. **End-to-end tested** — see `docs/TESTING.md` v0.31.0 for real figures.
 
 ## 5. Roadmap (ordered priority) — done / pending
 
@@ -455,8 +468,11 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
   SFTP/SCP, port forwarding and per-command perms for `write` still pending.
 - [x] Persistent storage for config, users, license and logs on disk, tested
   across a clean reboot in QEMU BIOS+UEFI, with an x86_64 installer ISO (v0.29.0).
-- [ ] Persistent leases + DNS cache on disk/NAND (leases and DNS cache are
-  still in RAM); NAND/ED500 storage test.
+- [x] Persistent leases + DNS cache on disk (v0.31.0): DHCPv6 leases in
+  `etc/routerwr-dhcp6-leases.state`, DNS cache in `etc/routerwr-dns-cache.state`
+  (atomic writes, restored at startup, malformed/expired lines ignored),
+  DHCPv4 dynamic leases in `routerwr.conf`; verified across restarts.
+- [ ] NAND/ED500 storage test.
 - [ ] Own firewall backend by netlink (nftables rule set) removing the
   external iptables/ip6tables binary; then add mangle/raw/helpers.
 - [ ] Console login lockout; Argon2/PBKDF2 KDF; per-command `write` perms.
@@ -479,6 +495,26 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 - [ ] IPv6 phase 4: NPTv6, static NDP, IA_PD server, per-prefix preference,
   NAT66 hardware verification.
 - [ ] ED500 profile QEMU test with `lan1..lan4`; real NAND persistence test.
+
+### Done in v0.31.0
+- [x] DHCPv6 lease persistence (`src/services.c`): `v6_leases_save_locked()`
+  writes `etc/routerwr-dhcp6-leases.state` atomically on every lease mutation
+  and on cleanup when something changed; `v6_leases_load_locked()` restores
+  valid unexpired leases in `services_start()` before the serving threads,
+  ignoring corrupt/expired lines.
+- [x] DNS cache persistence (`src/services.c`): `dns_cache_load()` restores
+  `etc/routerwr-dns-cache.state` at startup; mutations set a dirty flag and
+  `state_persist_thread()` writes once after one quiet second through
+  `dns_cache_persist_tick()` (coalesces lookup bursts).
+- [x] DHCPv4 dynamic lease persistence across restarts covered by tests
+  (`routerwr.conf` `expires=`, lease and `/api/state` after restart, same
+  address offered).
+- [x] Tests: `tests/dhcp_selftest.py` 69 checks, `tests/ipv6_phase2_selftest.py`
+  136 checks / 1 skipped, `tests/dns_selftest.py` 68 checks,
+  `tests/tls_ssh_selftest.py` 61 PASS (banner version read from `src/util.h`);
+  regression `tests/test_host.py` 435, `scripts/qemu-demo.py` 309 PASS,
+  `tests/arch_selftest.py` 48, `tests/ipv6_selftest.py` 68,
+  `tests/snmp_selftest.py` 15.
 
 ### Done in v0.30.0
 - [x] Pure-C crypto primitives (`src/crypto.c`: SHA-512, HMAC-SHA256, HKDF,
@@ -564,5 +600,5 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 
 ### Remaining IPv6 work (phase 4)
 - [ ] NPTv6, static/editable NDP, per-prefix route preference.
-- [ ] DHCPv6 server IA_PD delegation, lease persistence.
+- [ ] DHCPv6 server IA_PD delegation.
 - [ ] Real NAT66 verification with legacy ip6tables in QEMU/TAP.

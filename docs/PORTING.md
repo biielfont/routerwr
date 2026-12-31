@@ -150,8 +150,11 @@ if (strstr(model, "MiPlaca")) {
 - Resto: `/etc/routerwr.conf`.
 
 En una placa con NAND persistente, monta la partición en `/flash/rw` **antes**
-de lanzar RouterWR. Así la configuración y los leases DHCP sobreviven al
-reinicio. El initramfs de QEMU es RAM: la configuración se pierde al apagar.
+de lanzar RouterWR. Así la configuración, los leases DHCPv4 (`routerwr.conf`),
+los leases DHCPv6 (`routerwr-dhcp6-leases.state`) y la caché DNS
+(`routerwr-dns-cache.state`, mismo directorio que `board_config_path()`)
+sobreviven al reinicio (v0.31.0). El initramfs de QEMU es RAM: la
+configuración se pierde al apagar.
 
 El guardado es atómico (temporal + `fsync` + `rename`). Si el almacenamiento
 falla, RouterWR sigue funcionando en memoria y avisa por el log; no bloquea la

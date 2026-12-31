@@ -749,6 +749,81 @@ def main():
                   rel.get("disabled") is False, json.dumps(rel))
         finally:
             cli.close()
+
+        # --- DHCPv4 lease persistence across restart ------------------------
+        conf = open(os.path.join(root, "etc", "routerwr.conf"),
+                    encoding="utf-8").read()
+        lease_lines = [l for l in conf.splitlines()
+                       if l.startswith("/ip dhcp-server lease add") and
+                       'mac-address="02:00:00:11:22:33"' in l]
+        check("dynamic DHCPv4 lease is written to routerwr.conf with expires=",
+              len(lease_lines) == 1 and "expires=" in lease_lines[0] and
+              'hostname="dhcpclient"' in lease_lines[0], str(lease_lines))
+
+        def stop_svc(p):
+            try:
+                os.killpg(p.pid, 15)
+            except Exception:
+                pass
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                try:
+                    os.killpg(p.pid, 9)
+                except Exception:
+                    pass
+
+        stop_svc(proc)
+        proc = None
+        port2 = free_port()
+        proc = subprocess.Popen([BIN, "--service", "--web-port", str(port2),
+                                 "--web-bind", "127.0.0.1"], env=base_env(root),
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+        web2 = Web(port2)
+        logged2 = False
+        for _ in range(80):
+            if proc.poll() is not None:
+                break
+            try:
+                if web2.login():
+                    logged2 = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.25)
+        check("service restarts with the persisted configuration", logged2,
+              "service exited early: rc=%s" % proc.poll())
+        st, res = web2.post("/api/exec", {"cmd": "/ip dhcp-server lease print detail"})
+        out = res.get("output") or ""
+        check("dynamic DHCPv4 lease survives restart (bound, same address/mac/hostname)",
+              res.get("ok") is True and ack is not None and
+              ack["yiaddr"] in out and "02:00:00:11:22:33" in out and
+              'hostname="dhcpclient"' in out and 'status="bound"' in out and
+              "dynamic=yes" in out, out)
+        st, state = web2.state()
+        leases = state.get("leases") or []
+        check("web state after restart reports the restored DHCPv4 lease",
+              any(l.get("address") == (ack or {}).get("yiaddr") and
+                  l.get("mac") == "02:00:00:11:22:33" and
+                  l.get("status") == "bound" for l in leases),
+              json.dumps(leases)[:600])
+
+        time.sleep(1.2)
+        cli2 = dhcp_socket("dummy0", 68, timeout=0.4)
+        try:
+            mac = "02:00:00:11:22:33"
+            disc2 = dhcp_packet(1, 0x1003, mac, 1,
+                                [(53, b"\x01"),
+                                 (50, socket.inet_aton("192.168.50.109")),
+                                 (12, b"dhcpclient")])
+            offer2 = dhcp_exchange(cli2, disc2, 0x1003, 2, timeout=3.0)
+            check("DHCPv4 client keeps its persisted lease address after restart",
+                  offer2 is not None and ack is not None and
+                  offer2["yiaddr"] == ack["yiaddr"], str(offer2))
+        finally:
+            cli2.close()
     finally:
         if relay_srv is not None:
             relay_srv.close()

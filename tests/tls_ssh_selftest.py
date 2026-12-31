@@ -28,6 +28,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -496,9 +497,12 @@ def main():
         ks = subprocess.run(["ssh-keyscan", "-p", str(ssh_port), "-t", "ecdsa",
                              "127.0.0.1"], capture_output=True, text=True,
                             timeout=15)
+        ver = re.search(r'#define RW_VERSION "([^"]+)"',
+                        open(os.path.join(ROOT, "src", "util.h"),
+                             encoding="utf-8").read()).group(1)
         check("ssh-keyscan returns the ECDSA P-256 host key",
               "ecdsa-sha2-nistp256" in ks.stdout and
-              "SSH-2.0-RouterWR_0.30.0" in ks.stdout,
+              ("SSH-2.0-RouterWR_%s" % ver) in ks.stdout,
               ks.stdout + ks.stderr)
         hk_before = open(hk).read().strip()
 

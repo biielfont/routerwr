@@ -30,7 +30,7 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 | Rutas | `/ip route add/set/remove/enable/disable/print/export` | Funciona: IPv4 reales en la tabla principal del kernel con `dst-address`, `gateway`, `interface`, `distance` (métrica), `check-gateway=ping`, `blackhole`, `comment` y `disabled`; `print detail`/`print where`, rutas conectadas y dinámicas DHCP, reconciliación sin rutas huérfanas y multi-WAN con failover/retorno automático |
 | IPv6 | `/ipv6 address`, `/ipv6 route`, `/ipv6 neighbor`, `/ipv6 nd`, `/ipv6 dhcp-client`, `/ipv6 dhcp-server`, `/ipv6 firewall filter`, `/ipv6 firewall nat` | Funciona (v0.25.0): dual-stack real; direcciones y rutas IPv6 aplicadas en el kernel por netlink `AF_INET6` y reconciliadas sin estado (quitar/deshabilitar una entrada la retira del kernel), `forwarding` IPv6 activado mientras hay IPv6 configurado, vecinos NDP leídos en vivo (`print`), `check-gateway=ping` IPv6 con sondeo ICMPv6 real y retirada tras 2 fallos (feature `multiwan`), `ping` IPv6 desde CLI y web, `print detail`/`print where`/`export`/`import`/`move` |
 | IPv6 ND / RA (SLAAC) | `/ipv6 nd add/set/remove/enable/disable/print/print detail/export` | Funciona (v0.25.0): Router Advertisements ICMPv6 134 reales por interfaz con `prefix` (PIO `/64`, on-link, autónomo, vidas útil/preferida), `ra-interval`, `ra-lifetime`, `hop-limit`, `mtu`, `managed-address-configuration`, `other-configuration`, `reachable-time`, `retransmit-time`, `ra-preference=low/medium/high`, `dns-server` (hasta 3 resolvers IPv6, RDNSS opción 25), `dns-domain` (lista de búsqueda, DNSSL opción 31), `comment` y `disabled`; SLLA con la MAC de la interfaz; si `prefix` está vacío anuncia el `/64` delegado por `/ipv6 dhcp-client` en esa interfaz; hilo propio que respeta el intervalo; RDNSS/DNSSL con vida de 3 intervalos (máx 7200 s) |
-| IPv6 DHCPv6 servidor | `/ipv6 dhcp-server add/set/remove/enable/disable/print/print detail/print where/export`, `/ipv6 dhcp-server lease print/print detail/print where` | Funciona (v0.25.0): servidor UDP 547 por interfaz (un servidor por interfaz, DUID-LL), `prefix` `/64`, `range` dentro del prefijo, `dns-server` (opción 23), `lease-time` (1d), `preferred-lifetime` (12h), `rapid-commit`, `stateless`, `comment` y `disabled`; atiende Solicit/Request/Renew/Rebind/Confirm/Release/Decline/Information-Request con IA_NA + IAADDR, T1=lease/2, T2=4·lease/5, estados Success/NoAddrsAvail/NoBinding/NotOnLink, Rapid Commit, FQDN (opción 39) y hasta 128 leases en memoria con limpieza de caducados; en modo `stateless` solo responde Information-Request (IA_NA → NoAddrsAvail); el servicio requiere la feature licenciada `dhcp-server` |
+| IPv6 DHCPv6 servidor | `/ipv6 dhcp-server add/set/remove/enable/disable/print/print detail/print where/export`, `/ipv6 dhcp-server lease print/print detail/print where` | Funciona (v0.25.0): servidor UDP 547 por interfaz (un servidor por interfaz, DUID-LL), `prefix` `/64`, `range` dentro del prefijo, `dns-server` (opción 23), `lease-time` (1d), `preferred-lifetime` (12h), `rapid-commit`, `stateless`, `comment` y `disabled`; atiende Solicit/Request/Renew/Rebind/Confirm/Release/Decline/Information-Request con IA_NA + IAADDR, T1=lease/2, T2=4·lease/5, estados Success/NoAddrsAvail/NoBinding/NotOnLink, Rapid Commit, FQDN (opción 39) y hasta 128 leases persistidos en `etc/routerwr-dhcp6-leases.state` (v0.31.0; sobreviven a un reinicio, con limpieza de caducados y de líneas inválidas al cargar); en modo `stateless` solo responde Information-Request (IA_NA → NoAddrsAvail); el servicio requiere la feature licenciada `dhcp-server` |
 | IPv6 DHCPv6 cliente | `/ipv6 dhcp-client add/set/remove/enable/disable/print/print detail/export` | Funciona (v0.24.0): cliente DHCPv6 real sobre UDP 546/547 con DUID-LL, `request=address`/`prefix`/`address,prefix`, IA_NA e IA_PD, Rapid Commit, Solicit/Advertise/Request/Reply, `prefix-interface`; instala la dirección `/128` y el `/64` del prefijo delegado como direcciones dinámicas del kernel, DNS de la opción 23 y caducidad; deshabilitar o borrar retira las direcciones; estado visible en `print` y en la web |
 | IPv6 firewall | `/ipv6 firewall filter add/set/remove/enable/disable/print/move/export` | Funciona (v0.23.0): `chain=input/forward/output`, `action=accept/drop/reject/…`, `src-address`/`dst-address` IPv6/CIDR, `protocol=tcp/udp/icmpv6`, `dst-port` (tcp/udp), `in-interface`/`out-interface`, `connection-state`, `comment` y `disabled`; aplica con `ip6tables` (binario multi-call `iptables`/`ip6tables`) y degrada con aviso si el host no tiene backend legacy |
 | IPv6 NAT (NAT66) | `/ipv6 firewall nat add/set/remove/enable/disable/print/move/export` | Funciona (v0.24.0): `chain=dstnat/srcnat`, `action=masquerade/src-nat/dst-nat` (dst-nat exige `to-addresses`; `to-ports` no soportado en IPv6), `src-address`/`dst-address` IPv6/CIDR, `protocol`, `dst-port`, `in-interface`/`out-interface`, `to-addresses`, `comment` y `disabled`; aplica en la tabla `nat` de `ip6tables` (dstnat → PREROUTING, srcnat → POSTROUTING) con features `firewall` y `nat`; sin backend legacy o sin tabla `nat` avisa una vez y conserva las reglas guardadas |
@@ -46,10 +46,10 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 | Opciones DHCP | `/ip dhcp-server option add/set/remove/enable/disable/print` | Funciona (v0.27.0): `name`, `code` 1..254, `value` texto (≤255) o `0x` hex de bytes pares, `comment`, `disabled`; se emiten en Offer/Ack tras las estándar (sin códigos estándar, deshabilitadas ni duplicados, máx. 312 bytes) |
 | Option sets DHCP | `/ip dhcp-server option sets add/set/remove/enable/disable/print` | Funciona (v0.27.0): `name`, `options` lista CSV de opciones existentes, `comment`, `disabled`; referenciables desde `/ip dhcp-server` y `/ip dhcp-server network` con `dhcp-option-set=`; renombrar actualiza referencias y no se borra si está en uso |
 | Relay DHCP | `/ip dhcp-relay add/set/remove/enable/disable/print` | Funciona (v0.27.0): `name`, `interface` (lado cliente), `dhcp-server` IPv4, `local-address` opcional (si falta, IPv4 de la interfaz), `comment`, `disabled`; reenvía cliente→servidor con `giaddr`/`hops+1` y servidor→cliente (broadcast si flag o `ciaddr` 0, si no unicast); feature `dhcp-server` |
-| Leases DHCP | `/ip dhcp-server lease add/remove/print` | Funciona; acepta `mac-address=`. Una lease añadida a mano es una **reserva estática** que no caduca (`expires=0` = nunca, flag `S`, `status="static"`, `expires-after="never"`, se exporta sin `expires=`) y el servidor la entrega siempre, incluso fuera del pool; con `expires=<unix>` explícito se comporta como lease dinámica (`D`/`X`, `bound`/`expired`) |
+| Leases DHCP | `/ip dhcp-server lease add/remove/print` | Funciona; acepta `mac-address=`. Una lease añadida a mano es una **reserva estática** que no caduca (`expires=0` = nunca, flag `S`, `status="static"`, `expires-after="never"`, se exporta sin `expires=`) y el servidor la entrega siempre, incluso fuera del pool; con `expires=<unix>` explícito se comporta como lease dinámica (`D`/`X`, `bound`/`expired`). Las dinámicas se persisten en `routerwr.conf` con `expires=<epoch>` y sobreviven a un reinicio (v0.31.0) |
 | Salida | `print detail`, `print where clave=valor`, `print where clave~texto` | Funciona en menús con tabla; una condición por consulta |
 | DHCP cliente | `/ip dhcp-client add/set/remove/enable/disable/print` | Funciona; aplica IP, ruta y DNS |
-| DNS | `/ip dns set/print`, `/ip dns cache print` | Funciona (v0.26.0): UDP/TCP 53 en IPv4 e IPv6 (`::` con `IPV6_V6ONLY`), reenvío y caché, servidores upstream IPv4 o IPv6, `allow-remote-requests` aplicado (loopback y subredes conectadas siempre; resto REFUSED hasta `=yes`) |
+| DNS | `/ip dns set/print`, `/ip dns cache print` | Funciona (v0.26.0; caché persistente v0.31.0): UDP/TCP 53 en IPv4 e IPv6 (`::` con `IPV6_V6ONLY`), reenvío y caché guardada en `etc/routerwr-dns-cache.state` y restaurada al arrancar, servidores upstream IPv4 o IPv6, `allow-remote-requests` aplicado (loopback y subredes conectadas siempre; resto REFUSED hasta `=yes`) |
 | DNS estático | `/ip dns static add/set/remove/enable/disable/print` | Funciona (v0.26.0) en UDP/TCP IPv4 e IPv6; tipos A, AAAA, CNAME, NS, MX, TXT, PTR (nombre inverso → host) y SRV (`address="<prioridad> <peso> <puerto> <target>"`), ANY devuelve todo, wildcard `*.` simple y NODATA si el nombre existe sin ese tipo |
 | NTP | `/system ntp client set/print`, `/system ntp server set/print/enable/disable`, `/system clock` | Funciona (v0.26.0): cliente SNTP UDP 123 (servidores IPv4 o IPv6) que fija el reloj y servidor NTPv4 real en UDP 123 IPv4+IPv6 (respuesta modo 4 de 48 bytes, stratum del cliente sincronizado o 3 local con `LOCL`, originate ecoado, contador de peticiones en `/api/state` y web System → NTP Server) |
 | ARP | `/ip arp print` | Funciona (tabla del kernel, solo lectura) |
@@ -93,9 +93,10 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
   se avisa una vez y las reglas quedan guardadas sin aplicar.
 - **Bridge**: bridge software de Linux. No hay offload al switch, STP
   configurable, VLAN filtering ni `hw=yes`.
-- **Login**: consola y web propia; un usuario vacío se rechaza en la web y en
-  la consola (ya no se interpreta como `admin`). Sin SSH, Telnet ni HTTPS. La
-  API HTTP es mínima y no sustituye a una API REST completa de RouterOS.
+- **Login**: consola, web propia (HTTP 80 + HTTPS 443 con TLS 1.3, v0.30.0) y
+  SSH-2 (v0.30.0); un usuario vacío se rechaza en la web y en la consola (ya no
+  se interpreta como `admin`). Sin Telnet. La API HTTP es mínima y no sustituye
+  a una API REST completa de RouterOS.
 - **Imagen instalador x86_64**: construida con el kernel `virt` de Alpine
   v3.25 (`vmlinuz-virt` + `initramfs-virt` + `modloop-virt`) y los módulos de
   red, almacenamiento (`sd_mod`, `nvme`, `sr_mod`, `cdrom`), HID y `tun`. No
@@ -104,9 +105,10 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
   disco (hasta 2 TiB); el sistema instalado monta esa partición en `/persist`
   y conserva configuración, usuarios y logs entre reinicios. Las actualizaciones
   `.rw` se aplican sobre `/routerwr` (bind-mount del binario persistente). La
-  config inicial añade DHCP cliente en `ether1` y la web queda en TCP 80 con
-  `admin` sin contraseña (como en cualquier primer arranque); los leases DHCP
-  siguen en memoria.
+  config inicial añade DHCP cliente en `ether1` y la web queda en TCP 80/443 con
+  `admin` sin contraseña (como en cualquier primer arranque); los leases
+  DHCPv4/DHCPv6 y la caché DNS se guardan en `/persist/etc` y sobreviven a un
+  reinicio (v0.31.0).
 - **Contraseñas**: sal de 48 bits con prefijo `p2` y cadena SHA-256 iterada
   2000 veces, comparación en tiempo constante; los hashes antiguos (sal de
   16 hex y una sola ronda) siguen funcionando y se migran al cambiar la
@@ -121,7 +123,8 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
   servidor. Opciones personalizadas y option sets (v0.27.0) permiten PXE/bootfile
   (66/67) y otras opciones; el relay DHCP es una entrada independiente
   (`/ip dhcp-relay`) con sockets propios por entrada. Sin detección de conflictos
-  ni estados `offered`/`waiting`, y los leases no persisten entre reinicios.
+  ni estados `offered`/`waiting`; los leases dinámicos se escriben en
+  `routerwr.conf` con `expires=<epoch>` y sobreviven a un reinicio (v0.31.0).
 - **DHCP cliente**: un cliente por interfaz en la práctica; no negocia NTP ni
   otros options; el DNS estático tiene prioridad sobre el dinámico.
 - **Salida CLI**: `print where` acepta una sola condición (`clave=valor` o
@@ -134,23 +137,31 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
   interfaz muestra solo las funciones con backend; no hay menús, pestañas ni
   campos inventados. Las tasas Rx/Tx se actualizan al refrescar el estado; no
   hay auto-refresco periódico. Ping solo soporta dirección IPv4 y número de
-  paquetes. La contraseña se envía por HTTP sin cifrar, igual que el login
-  (no hay TLS). Las respuestas llevan `X-Frame-Options: DENY`,
+  paquetes. HTTPS con TLS 1.3 (certificado autofirmado ECDSA P-256 propio)
+  está activo por defecto en 443 y en HTTP 80 se puede redirigir con 308
+  (v0.30.0). Las respuestas llevan `X-Frame-Options: DENY`,
   `Content-Security-Policy`, `Referrer-Policy: no-referrer`,
   `Permissions-Policy` y `X-Content-Type-Options: nosniff`; los POST con
   `Origin`/`Referer` de otro origen se rechazan con 403.
 - **DNS**: reenvío, caché y registros estáticos A, AAAA, CNAME, NS, MX, TXT,
-  PTR y SRV (y wildcard `*.` simple), sin DoH/DoT ni DNSSEC. `allow-remote-requests=no`
-  solo atiende loopback y orígenes de subredes directamente conectadas; el
-  resto recibe REFUSED.
+  PTR y SRV (y wildcard `*.` simple), sin DoH/DoT ni DNSSEC. La caché se
+  persiste en `etc/routerwr-dns-cache.state` y se recarga al arrancar (entradas
+  caducadas o malformadas se descartan), de modo que un nombre ya resuelto
+  sigue respondiendo aunque el upstream no esté disponible (v0.31.0).
+  `allow-remote-requests=no` solo atiende loopback y orígenes de subredes
+  directamente conectadas; el resto recibe REFUSED.
 - **NTP**: cliente SNTP unicast y servidor NTPv4 sin autenticación, modo
   broadcast ni control (solo responde a peticiones de cliente modo 3). La
   sincronización se prueba contra BusyBox `ntpd` en QEMU.
-- **Leases**: se guardan como configuración, no en una base separada; no hay
-  estado `offered`, `waiting` ni liberación automática al expirar. Las leases
-  estáticas (añadidas a mano o importadas sin `expires=`) no caducan, no se
-  borran con un DHCP release del cliente y se entregan aunque estén fuera del
-  pool; las dinámicas (con `expires=`) siguen el comportamiento anterior.
+- **Leases**: los DHCPv4 dinámicos se guardan en `routerwr.conf` con
+  `expires=<epoch>`; los DHCPv6, en `etc/routerwr-dhcp6-leases.state` (texto con
+  DUID/IAID/address/hostname/bound/expires; las líneas corruptas o caducadas se
+  ignoran al cargar). Ambos sobreviven a un reinicio (v0.31.0). No hay estado
+  `offered`, `waiting` ni liberación automática al expirar. Las leases estáticas
+  (añadidas a mano o importadas sin `expires=`) no caducan, no se borran con un
+  DHCP release del cliente y se entregan aunque estén fuera del pool; las
+  dinámicas (con `expires=`) sí caducan y se omiten al exportar cuando ya
+  vencieron.
 
 ## Todavía no existe
 

@@ -648,13 +648,33 @@ def main():
         lo_ok = query("router.lan", "A")
         check("loopback client still served with allow-remote-requests=no",
               lo_ok is not None and lo_ok["rcode"] == 0 and lo_ok["an"] == 1, str(lo_ok))
+
+        # --- DNS cache persistence across restart ---------------------------
+        cache_file = os.path.join(root, "etc", "routerwr-dns-cache.state")
+        cache_txt = ""
+        cache_deadline = time.time() + 6.0
+        while time.time() < cache_deadline:
+            if os.path.exists(cache_file):
+                cache_txt = open(cache_file, encoding="utf-8").read()
+                if "entry " in cache_txt:
+                    break
+            time.sleep(0.2)
+        check("DNS cache is persisted to routerwr-dns-cache.state",
+              "entry " in cache_txt and "expires=" in cache_txt, cache_txt[:400])
         stop_service(proc)
+        upstream.close()
+        upstream = None
 
         # --- allow-remote-requests=yes + NTP server over IPv4 and IPv6 ------
         exec_cli(root, "/ip dns set allow-remote-requests=yes")
         proc2, up2 = start_service()
         check("DNS server restarts with allow-remote-requests=yes", up2 is not None,
               "service exited early: rc=%s" % proc2.poll())
+        cached2 = query("upstream.lan", "A")
+        check("persisted DNS cache answers after restart with upstream down",
+              cached2 is not None and cached2["rcode"] == 0 and
+              cached2["an"] == 1 and
+              cached2["answers"][0]["value"] == "203.0.113.55", str(cached2))
         rem_yes = remote_query("router.lan", 1)
         check("allow-remote-requests=yes answers non-local client",
               rem_yes.get("ok") and rem_yes.get("rcode") == 0 and

@@ -1,5 +1,19 @@
 # RouterWR Changelog
 
+## RouterWR 0.31.0 build (2026-12-31)
+
+RouterWR 0.31.0 build
+
+Architectures: mipsbe, x86_64, arm64, armhf, i686, riscv64, powerpc (all static).
+
+What's new in 0.31.0 (2026-12-31):
+
+*) dhcp6-leases-persistence - bound DHCPv6 leases are now persisted across restarts in etc/routerwr-dhcp6-leases.state next to the configuration (write is atomic: temp file, fsync, rename, fsync parent dir): one line per active lease with interface, server osname, client DUID, IAID, address, hostname, bound and expires; every lease mutation (Solicit with Rapid Commit, Request, Renew/Rebind, Release/Decline) and the thread cleanup (expired lease, removed server, changed prefix) rewrites the file only when something changed; at startup services_start() restores the leases before the serving threads start, validating the hex DUID, IAID, IPv6 address and timestamps and silently dropping malformed or expired lines (logged as "dhcp6: restored N persisted lease(s)" / "ignored N invalid lease state line(s)"); a renewing client keeps its address after a restart;
+*) dns-cache-persistence - the DNS cache is now persisted across restarts in etc/routerwr-dns-cache.state (header "# RouterWR DNS cache v1", one entry per cached response with qtype, qclass, ttl, expires, base64 name/data/raw response); every cache mutation marks the cache dirty and the new state_persist_thread() writes the file once after one quiet second so bursts of lookups coalesce into a single atomic write; at startup dns_cache_load() restores unexpired entries and drops malformed/expired ones, so cached names still resolve when the upstream is temporarily unreachable after a restart;
+*) dhcp-leases - DHCPv4 dynamic leases already persisted in routerwr.conf (expires=<epoch>, reloaded on import); persistence across a service restart is now covered by tests;
+*) tests - tests/dhcp_selftest.py adds 5 checks for dynamic DHCPv4 lease persistence (routerwr.conf line, lease and /api/state after restart, same address offered again) -> 69 checks; tests/ipv6_phase2_selftest.py adds 5 checks for DHCPv6 lease persistence (state file, corrupt/expired lines ignored on reload, lease restored and Renew keeps the address, removing the server clears the file) -> 136 checks / 1 skipped; tests/dns_selftest.py adds 2 checks (cache file written, cached answer served after restart with the upstream down) -> 68 checks; tests/tls_ssh_selftest.py reads the expected SSH banner version from src/util.h instead of hardcoding it; regression green: tests/test_host.py 435 PASS, scripts/qemu-demo.py 309 PASS, tests/arch_selftest.py 48 PASS, tests/ipv6_selftest.py 68 PASS, tests/snmp_selftest.py 15 PASS, tools/license.py selftest ok;
+*) docs - README, CHANGELOG, COMPATIBILITY, ARCHITECTURE, GAP_ASSESSMENT, TESTING and AGENTS updated;
+
 ## RouterWR 0.30.0 build (2026-12-31)
 
 RouterWR 0.30.0 build

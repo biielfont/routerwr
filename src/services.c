@@ -53,6 +53,96 @@ static uint32_t broadcast_of(uint32_t ip, int prefix)
 }
 
 /* ------------------------------------------------------------------ */
+/* Dynamic state persistence                                           */
+/* ------------------------------------------------------------------ */
+
+/* Dynamic state files (DHCPv6 leases, DNS cache) live next to the running
+ * configuration so they follow the board storage (flash on Malta/ED500, the
+ * installed disk on x86_64) and ROUTERWR_ROOT in tests. */
+static void state_file_path(const char *name, char *out, size_t n)
+{
+    char base[512];
+    char *slash;
+
+    rw_strlcpy(base, board_config_path(), sizeof(base));
+    slash = strrchr(base, '/');
+    if (slash != NULL) {
+        size_t len;
+        *slash = '\0';
+        rw_strlcpy(out, base, n);
+        len = strlen(out);
+        if (len + 1 < n) {
+            out[len++] = '/';
+            rw_strlcpy(out + len, name, n - len);
+        }
+    } else {
+        rw_strlcpy(out, name, n);
+    }
+}
+
+static int hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+/* Decodes an even-length hex string into at most max bytes. Returns the byte
+ * count or -1 when malformed or too long. */
+static int hex_decode(const char *s, unsigned char *out, int max)
+{
+    size_t len, i;
+
+    if (s == NULL)
+        return -1;
+    len = strlen(s);
+    if (len == 0 || (len & 1) || len > (size_t)max * 2)
+        return -1;
+    for (i = 0; i < len; i += 2) {
+        int hi = hex_nibble(s[i]);
+        int lo = hex_nibble(s[i + 1]);
+        if (hi < 0 || lo < 0)
+            return -1;
+        out[i / 2] = (unsigned char)((hi << 4) | lo);
+    }
+    return (int)(len / 2);
+}
+
+static int parse_long_strict(const char *s, long *out)
+{
+    char *end = NULL;
+    long v;
+
+    if (s == NULL || s[0] == '\0')
+        return -1;
+    errno = 0;
+    v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0')
+        return -1;
+    *out = v;
+    return 0;
+}
+
+static int parse_u32_strict(const char *s, uint32_t *out)
+{
+    char *end = NULL;
+    unsigned long v;
+
+    if (s == NULL || s[0] == '\0' || s[0] == '-')
+        return -1;
+    errno = 0;
+    v = strtoul(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v > 0xffffffffUL)
+        return -1;
+    *out = (uint32_t)v;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* DNS cache                                                           */
 /* ------------------------------------------------------------------ */
 
@@ -70,7 +160,13 @@ typedef struct {
 
 static dns_cache_entry g_cache[RW_MAX_DNS_CACHE];
 static int g_cache_used;
+/* 0 = clean, 1 = changed, 2 = changed and quiet for one tick. Set to 1 by
+ * every cache mutation; state_persist_thread writes the cache file only after
+ * one quiet second so bursts of lookups coalesce into a single write. */
+static int g_dns_cache_dirty;
 static pthread_mutex_t g_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+#define DNS_CACHE_STATE_FILE "routerwr-dns-cache.state"
+#define DNS_CACHE_LINE_MAX 2800
 
 static const char *dns_type_name(uint16_t t)
 {
@@ -156,6 +252,7 @@ static void cache_remove_oldest(void)
         if (g_cache[i].used && g_cache[i].expires <= time(NULL)) {
             g_cache[i].used = 0;
             g_cache_used--;
+            g_dns_cache_dirty = 1;
             return;
         }
     }
@@ -163,9 +260,164 @@ static void cache_remove_oldest(void)
         if (g_cache[i].used) {
             g_cache[i].used = 0;
             g_cache_used--;
+            g_dns_cache_dirty = 1;
             return;
         }
     }
+}
+
+/* Restores the persisted DNS cache at startup (entries whose TTL already
+ * elapsed are dropped). Runs before the DNS serving threads start. */
+static void dns_cache_load(void)
+{
+    size_t size = RW_MAX_DNS_CACHE * DNS_CACHE_LINE_MAX + 256;
+    char path[512], *buf, *line, *save = NULL;
+    int r, n = 0, bad = 0;
+
+    state_file_path(DNS_CACHE_STATE_FILE, path, sizeof(path));
+    buf = malloc(size);
+    if (buf == NULL)
+        return;
+    r = rw_read_file(path, buf, size);
+    if (r <= 0) {
+        free(buf);
+        return;
+    }
+    pthread_mutex_lock(&g_cache_lock);
+    for (line = strtok_r(buf, "\n", &save); line != NULL;
+         line = strtok_r(NULL, "\n", &save)) {
+        char tmp[DNS_CACHE_LINE_MAX];
+        char *tok, *tsave = NULL;
+        char name_b64[400] = "", data_b64[220] = "", resp_b64[2100] = "";
+        unsigned char name[256], data[128], resp[DNS_MAX_PACKET];
+        long qtype = -1, qclass = -1, ttl = -1, expires = -1;
+        int nlen, dlen = 0, rlen, slot;
+
+        if (line[0] == '#' || line[0] == '\0')
+            continue;
+        if (strncmp(line, "entry ", 6) != 0 || strlen(line) >= sizeof(tmp)) {
+            bad++;
+            continue;
+        }
+        rw_strlcpy(tmp, line + 6, sizeof(tmp));
+        for (tok = strtok_r(tmp, " ", &tsave); tok != NULL;
+             tok = strtok_r(NULL, " ", &tsave)) {
+            char *eq = strchr(tok, '=');
+            if (eq == NULL)
+                continue;
+            *eq++ = '\0';
+            if (!strcmp(tok, "qtype")) {
+                if (parse_long_strict(eq, &qtype) != 0) qtype = -1;
+            } else if (!strcmp(tok, "qclass")) {
+                if (parse_long_strict(eq, &qclass) != 0) qclass = -1;
+            } else if (!strcmp(tok, "ttl")) {
+                if (parse_long_strict(eq, &ttl) != 0) ttl = -1;
+            } else if (!strcmp(tok, "expires")) {
+                if (parse_long_strict(eq, &expires) != 0) expires = -1;
+            } else if (!strcmp(tok, "name")) {
+                rw_strlcpy(name_b64, eq, sizeof(name_b64));
+            } else if (!strcmp(tok, "data")) {
+                rw_strlcpy(data_b64, eq, sizeof(data_b64));
+            } else if (!strcmp(tok, "resp")) {
+                rw_strlcpy(resp_b64, eq, sizeof(resp_b64));
+            }
+        }
+        if (qtype < 0 || qtype > 65535 || qclass < 0 || qclass > 65535 ||
+            ttl < 0 || expires <= (long)time(NULL)) {
+            bad++;
+            continue;
+        }
+        nlen = rw_b64_decode(name_b64, strlen(name_b64), name, sizeof(name) - 1);
+        if (data_b64[0] != '\0')
+            dlen = rw_b64_decode(data_b64, strlen(data_b64), data, sizeof(data) - 1);
+        rlen = rw_b64_decode(resp_b64, strlen(resp_b64), resp, sizeof(resp));
+        if (nlen <= 0 || dlen < 0 || rlen <= 0) {
+            bad++;
+            continue;
+        }
+        name[nlen] = '\0';
+        data[dlen] = '\0';
+        for (slot = 0; slot < RW_MAX_DNS_CACHE; slot++) {
+            if (!g_cache[slot].used)
+                break;
+        }
+        if (slot >= RW_MAX_DNS_CACHE)
+            break;
+        memset(&g_cache[slot], 0, sizeof(g_cache[slot]));
+        g_cache[slot].used = 1;
+        rw_strlcpy(g_cache[slot].name, (char *)name, sizeof(g_cache[slot].name));
+        g_cache[slot].qtype = (uint16_t)qtype;
+        g_cache[slot].qclass = (uint16_t)qclass;
+        memcpy(g_cache[slot].resp, resp, (size_t)rlen);
+        g_cache[slot].resp_len = rlen;
+        g_cache[slot].ttl = (uint32_t)ttl;
+        g_cache[slot].expires = (time_t)expires;
+        rw_strlcpy(g_cache[slot].data, (char *)data, sizeof(g_cache[slot].data));
+        g_cache_used++;
+        n++;
+    }
+    pthread_mutex_unlock(&g_cache_lock);
+    free(buf);
+    if (n > 0)
+        rw_log(0, "dns", "restored %d cached entries from %s", n, path);
+    if (bad > 0)
+        rw_log(1, "dns", "ignored %d invalid cache state line(s)", bad);
+}
+
+static void dns_cache_persist_tick(void)
+{
+    size_t size = RW_MAX_DNS_CACHE * DNS_CACHE_LINE_MAX + 256;
+    char path[512], *buf;
+    size_t off = 0;
+    int i;
+    time_t now = time(NULL);
+
+    pthread_mutex_lock(&g_cache_lock);
+    if (g_dns_cache_dirty == 0) {
+        pthread_mutex_unlock(&g_cache_lock);
+        return;
+    }
+    if (g_dns_cache_dirty == 1) {
+        /* Wait for one quiet interval so a burst of lookups coalesces into a
+         * single write. */
+        g_dns_cache_dirty = 2;
+        pthread_mutex_unlock(&g_cache_lock);
+        return;
+    }
+    g_dns_cache_dirty = 0;
+    buf = malloc(size);
+    if (buf == NULL) {
+        g_dns_cache_dirty = 1;
+        pthread_mutex_unlock(&g_cache_lock);
+        return;
+    }
+    off += (size_t)snprintf(buf + off, size - off, "# RouterWR DNS cache v1\n");
+    for (i = 0; i < RW_MAX_DNS_CACHE; i++) {
+        dns_cache_entry *e = &g_cache[i];
+        char n64[400], d64[220], r64[2100];
+
+        if (!e->used || e->expires <= now)
+            continue;
+        if (rw_b64_encode((const uint8_t *)e->name, strlen(e->name), n64,
+                          sizeof(n64)) < 0 ||
+            rw_b64_encode((const uint8_t *)e->data, strlen(e->data), d64,
+                          sizeof(d64)) < 0 ||
+            rw_b64_encode(e->resp, (size_t)e->resp_len, r64, sizeof(r64)) < 0)
+            continue;
+        if (size - off < DNS_CACHE_LINE_MAX)
+            break;
+        off += (size_t)snprintf(buf + off, size - off,
+                                "entry qtype=%u qclass=%u ttl=%u expires=%ld "
+                                "name=%s data=%s resp=%s\n",
+                                (unsigned)e->qtype, (unsigned)e->qclass,
+                                (unsigned)e->ttl, (long)e->expires,
+                                n64, d64, r64);
+    }
+    pthread_mutex_unlock(&g_cache_lock);
+    state_file_path(DNS_CACHE_STATE_FILE, path, sizeof(path));
+    if (rw_write_file_atomic(path, buf) != 0)
+        rw_log(1, "dns", "cannot persist cache: %s", strerror(errno));
+    free(buf);
 }
 
 static int cache_get(const char *name, uint16_t qtype, uint16_t qclass,
@@ -184,6 +436,7 @@ static int cache_get(const char *name, uint16_t qtype, uint16_t qclass,
             e->used = 0;
             if (g_cache_used > 0)
                 g_cache_used--;
+            g_dns_cache_dirty = 1;
             continue;
         }
         if ((size_t)e->resp_len > outn) {
@@ -377,6 +630,7 @@ static int cache_store(const unsigned char *query, int qlen,
     g_cache[slot].ttl = min_ttl;
     g_cache[slot].expires = time(NULL) + (time_t)min_ttl;
     rw_strlcpy(g_cache[slot].data, data, sizeof(g_cache[slot].data));
+    g_dns_cache_dirty = 1;
     pthread_mutex_unlock(&g_cache_lock);
     return 0;
 }
@@ -3877,6 +4131,141 @@ static void d6_duid_hex(const unsigned char *duid, int len, char *out, size_t ou
     out[pos] = '\0';
 }
 
+#define V6_LEASE_STATE_FILE "routerwr-dhcp6-leases.state"
+#define V6_LEASE_LINE_MAX 720
+
+/* Persist bound DHCPv6 leases to disk. Caller must hold config_lock. */
+static void v6_leases_save_locked(void)
+{
+    size_t size = RW_V6_LEASE_MAX * V6_LEASE_LINE_MAX + 128;
+    char path[512], *buf;
+    size_t off = 0;
+    int i;
+    time_t now = time(NULL);
+
+    buf = malloc(size);
+    if (buf == NULL)
+        return;
+    off += (size_t)snprintf(buf + off, size - off,
+                            "# RouterWR DHCPv6 leases v1\n");
+    for (i = 0; i < RW_V6_LEASE_MAX; i++) {
+        svc_v6_lease *l = &g_v6_leases[i];
+        char duid[2 * 130 + 1], addr[64];
+
+        if (!l->used || l->expires <= now)
+            continue;
+        d6_duid_hex(l->duid, l->duid_len, duid, sizeof(duid));
+        if (inet_ntop(AF_INET6, l->addr, addr, sizeof(addr)) == NULL)
+            continue;
+        if (size - off < V6_LEASE_LINE_MAX)
+            break;
+        off += (size_t)snprintf(buf + off, size - off,
+                                "lease iface=%s osname=%s duid=%s iaid=%u "
+                                "address=%s hostname=%s bound=%ld expires=%ld\n",
+                                l->iface, l->osname, duid, l->iaid, addr,
+                                l->hostname[0] ? l->hostname : "-",
+                                (long)l->bound, (long)l->expires);
+    }
+    state_file_path(V6_LEASE_STATE_FILE, path, sizeof(path));
+    if (rw_write_file_atomic(path, buf) != 0)
+        rw_log(1, "dhcp6", "cannot persist leases: %s", strerror(errno));
+    free(buf);
+}
+
+/* Restores persisted DHCPv6 leases at startup. Expired or malformed entries
+ * are ignored; the DHCPv6 server thread later drops leases whose server or
+ * prefix no longer exists. Caller must hold config_lock. */
+static void v6_leases_load_locked(void)
+{
+    size_t size = RW_V6_LEASE_MAX * V6_LEASE_LINE_MAX + 256;
+    char path[512], *buf, *line, *save = NULL;
+    time_t now = time(NULL);
+    int r, n = 0, bad = 0;
+
+    state_file_path(V6_LEASE_STATE_FILE, path, sizeof(path));
+    buf = malloc(size);
+    if (buf == NULL)
+        return;
+    r = rw_read_file(path, buf, size);
+    if (r <= 0) {
+        free(buf);
+        return;
+    }
+    for (line = strtok_r(buf, "\n", &save); line != NULL;
+         line = strtok_r(NULL, "\n", &save)) {
+        char tmp[V6_LEASE_LINE_MAX];
+        char *tok, *tsave = NULL;
+        char *iface = NULL, *osname = NULL, *duid_s = NULL, *addr_s = NULL;
+        char *host = NULL;
+        unsigned char duid[130], addr[16];
+        uint32_t iaid = 0;
+        long bound = 0, expires = -1;
+        int dlen, slot, ok = 1;
+        svc_v6_lease *l;
+
+        if (line[0] == '#' || line[0] == '\0')
+            continue;
+        if (strncmp(line, "lease ", 6) != 0 || strlen(line) >= sizeof(tmp)) {
+            bad++;
+            continue;
+        }
+        rw_strlcpy(tmp, line + 6, sizeof(tmp));
+        for (tok = strtok_r(tmp, " ", &tsave); tok != NULL;
+             tok = strtok_r(NULL, " ", &tsave)) {
+            char *eq = strchr(tok, '=');
+            if (eq == NULL)
+                continue;
+            *eq++ = '\0';
+            if (!strcmp(tok, "iface")) iface = eq;
+            else if (!strcmp(tok, "osname")) osname = eq;
+            else if (!strcmp(tok, "duid")) duid_s = eq;
+            else if (!strcmp(tok, "address")) addr_s = eq;
+            else if (!strcmp(tok, "hostname")) host = eq;
+            else if (!strcmp(tok, "iaid")) {
+                if (parse_u32_strict(eq, &iaid) != 0) ok = 0;
+            } else if (!strcmp(tok, "bound")) {
+                if (parse_long_strict(eq, &bound) != 0 || bound < 0) ok = 0;
+            } else if (!strcmp(tok, "expires")) {
+                if (parse_long_strict(eq, &expires) != 0) ok = 0;
+            }
+        }
+        dlen = hex_decode(duid_s, duid, sizeof(duid));
+        if (!ok || iface == NULL || iface[0] == '\0' || strlen(iface) >= 64 ||
+            osname == NULL || osname[0] == '\0' || strlen(osname) >= 64 ||
+            dlen <= 0 || addr_s == NULL ||
+            inet_pton(AF_INET6, addr_s, addr) != 1 ||
+            expires <= (long)now) {
+            bad++;
+            continue;
+        }
+        for (slot = 0; slot < RW_V6_LEASE_MAX; slot++) {
+            if (!g_v6_leases[slot].used)
+                break;
+        }
+        if (slot >= RW_V6_LEASE_MAX)
+            break;
+        l = &g_v6_leases[slot];
+        memset(l, 0, sizeof(*l));
+        l->used = 1;
+        memcpy(l->duid, duid, (size_t)dlen);
+        l->duid_len = dlen;
+        l->iaid = iaid;
+        memcpy(l->addr, addr, 16);
+        rw_strlcpy(l->iface, iface, sizeof(l->iface));
+        rw_strlcpy(l->osname, osname, sizeof(l->osname));
+        if (host != NULL && strcmp(host, "-") != 0)
+            rw_strlcpy(l->hostname, host, sizeof(l->hostname));
+        l->bound = (time_t)bound;
+        l->expires = (time_t)expires;
+        n++;
+    }
+    free(buf);
+    if (n > 0)
+        rw_log(0, "dhcp6", "restored %d persisted lease(s) from %s", n, path);
+    if (bad > 0)
+        rw_log(1, "dhcp6", "ignored %d invalid lease state line(s)", bad);
+}
+
 int services_dhcp6_leases(rw_dhcp6_lease *out, int max)
 {
     time_t now = time(NULL);
@@ -4312,6 +4701,7 @@ static void dhcp6_srv_handle(int fd, const dh6_srv *rt,
     struct in6_addr req;
     char hostname[64] = "";
     time_t now = time(NULL);
+    int leases_dirty = 0;
 
     if (mlen < 4)
         return;
@@ -4408,6 +4798,7 @@ static void dhcp6_srv_handle(int fd, const dh6_srv *rt,
                 olen = d6_put_iana(out, olen, (int)sizeof(out), iaid, NULL,
                                    0, 0, DHCP6_STATUS_NOADDRS);
             else {
+                leases_dirty = 1;
                 if (rapid)
                     olen = dh6_put(out, olen, (int)sizeof(out),
                                    DHCP6_OPT_RAPID, NULL, 0);
@@ -4431,10 +4822,12 @@ static void dhcp6_srv_handle(int fd, const dh6_srv *rt,
             else if (rc != 0)
                 olen = d6_put_iana(out, olen, (int)sizeof(out), iaid, NULL,
                                    0, 0, DHCP6_STATUS_NOADDRS);
-            else
+            else {
+                leases_dirty = 1;
                 olen = d6_put_iana(out, olen, (int)sizeof(out), iaid,
                                    chosen.s6_addr, (uint32_t)pref,
                                    (uint32_t)valid, -1);
+            }
         }
     } else if (mtype == DHCP6_RENEW || mtype == DHCP6_REBIND) {
         if (iana != NULL) {
@@ -4451,6 +4844,7 @@ static void dhcp6_srv_handle(int fd, const dh6_srv *rt,
                                sizeof(g_v6_leases[idx].hostname));
                 g_v6_leases[idx].bound = now;
                 g_v6_leases[idx].expires = now + lease_time;
+                leases_dirty = 1;
                 olen = d6_put_iana(out, olen, (int)sizeof(out), iaid,
                                    a.s6_addr, (uint32_t)pref,
                                    (uint32_t)valid, -1);
@@ -4470,8 +4864,12 @@ static void dhcp6_srv_handle(int fd, const dh6_srv *rt,
                                DHCP6_STATUS_NOTONLINK);
         }
     } else if (mtype == DHCP6_RELEASE || mtype == DHCP6_DECLINE) {
-        if (iana != NULL)
+        if (iana != NULL &&
+            d6_lease_find_locked(cid, cidlen, iaid,
+                                 rt->cfg.interface) >= 0) {
             d6_lease_remove_locked(cid, cidlen, iaid, rt->cfg.interface);
+            leases_dirty = 1;
+        }
         olen = d6_put_status(out, olen, (int)sizeof(out),
                              DHCP6_STATUS_SUCCESS);
     } else { /* INFORMATION-REQUEST */
@@ -4485,6 +4883,8 @@ static void dhcp6_srv_handle(int fd, const dh6_srv *rt,
             olen = d6_put_status(out, olen, (int)sizeof(out),
                                  DHCP6_STATUS_SUCCESS);
     }
+    if (leases_dirty)
+        v6_leases_save_locked();
     config_unlock();
     if (olen < 0)
         return;
@@ -4617,31 +5017,40 @@ static void *dhcp6_server_thread(void *arg)
             }
         }
         /* Drop expired leases and leases whose server was removed. */
-        config_lock();
-        for (j = 0; j < RW_V6_LEASE_MAX; j++) {
-            time_t now = time(NULL);
-            svc_v6_lease *l = &g_v6_leases[j];
-            if (!l->used)
-                continue;
-            if (l->expires <= now) {
-                memset(l, 0, sizeof(*l));
-                continue;
-            }
-            {
-                int alive = 0;
-                for (i = 0; i < n; i++) {
-                    if (!strcmp(srvs[i].cfg.interface, l->iface)) {
-                        alive = (!srvs[i].cfg.stateless &&
-                                 l->osname[0] &&
-                                 !memcmp(l->addr, srvs[i].prefix.s6_addr, 8));
-                        break;
+        {
+            int removed = 0;
+
+            config_lock();
+            for (j = 0; j < RW_V6_LEASE_MAX; j++) {
+                time_t now = time(NULL);
+                svc_v6_lease *l = &g_v6_leases[j];
+                if (!l->used)
+                    continue;
+                if (l->expires <= now) {
+                    memset(l, 0, sizeof(*l));
+                    removed = 1;
+                    continue;
+                }
+                {
+                    int alive = 0;
+                    for (i = 0; i < n; i++) {
+                        if (!strcmp(srvs[i].cfg.interface, l->iface)) {
+                            alive = (!srvs[i].cfg.stateless &&
+                                     l->osname[0] &&
+                                     !memcmp(l->addr, srvs[i].prefix.s6_addr, 8));
+                            break;
+                        }
+                    }
+                    if (!alive) {
+                        memset(l, 0, sizeof(*l));
+                        removed = 1;
                     }
                 }
-                if (!alive)
-                    memset(l, 0, sizeof(*l));
             }
+            if (removed)
+                v6_leases_save_locked();
+            config_unlock();
         }
-        config_unlock();
 
         if (nfds == 0) {
             sleep(1);
@@ -4897,6 +5306,17 @@ static void *snmp_thread(void *arg)
     return NULL;
 }
 
+/* Persists the DNS cache when it changed (at most once per second). */
+static void *state_persist_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        sleep(1);
+        dns_cache_persist_tick();
+    }
+    return NULL;
+}
+
 static int g_started;
 
 void services_start(void)
@@ -4906,6 +5326,11 @@ void services_start(void)
     if (g_started)
         return;
     g_started = 1;
+    /* Restore persisted dynamic state before the service threads start. */
+    config_lock();
+    v6_leases_load_locked();
+    config_unlock();
+    dns_cache_load();
     for (int i = 0; i < RW_MAX_DHCP_SERVER; i++)
         g_srv_socks[i].fd = -1;
     for (int i = 0; i < RW_MAX_DHCP6_SERVER; i++)
@@ -4946,6 +5371,8 @@ void services_start(void)
         pthread_detach(t);
     if (pthread_create(&t, NULL, snmp_thread, NULL) == 0)
         pthread_detach(t);
+    if (pthread_create(&t, NULL, state_persist_thread, NULL) == 0)
+        pthread_detach(t);
     ssh_start();
-    rw_log(0, "services", "DHCP, DNS, NTP, route monitor, scheduler, netwatch, SNMP and SSH services started");
+    rw_log(0, "services", "DHCP, DNS, NTP, route monitor, scheduler, netwatch, SNMP, state persistence and SSH services started");
 }
