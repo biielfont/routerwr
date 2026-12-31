@@ -39,6 +39,10 @@
 #define RW_MAX_SCHED 16
 #define RW_MAX_BACKUPS 32
 #define RW_MAX_NETWATCH 16
+#define RW_MAX_SSH_KEY 16
+#define RW_WEB_SESSION_TTL 3600
+#define RW_WEB_HTTPS_PORT 443
+#define RW_SSH_PORT 22
 
 typedef enum {
     RW_IF_ETHER = 0,
@@ -387,6 +391,33 @@ typedef struct {
 } rw_snmp;
 
 typedef struct {
+    char user[32];
+    char type[32]; /* ssh-ed25519, ecdsa-sha2-nistp256, ssh-rsa, rsa-sha2-256/512 */
+    char key[1024]; /* base64 public key blob (no options) */
+    char comment[128];
+    int disabled;
+} rw_ssh_key;
+
+typedef struct {
+    int https_enabled;
+    int https_port;
+    int redirect_http;
+    int session_timeout; /* seconds; 0 = no expiry */
+} rw_web;
+
+typedef struct {
+    int enabled;
+    int port;
+    int password_auth;
+    int public_key_auth;
+    rw_ssh_key keys[RW_MAX_SSH_KEY];
+    int nkeys;
+    /* Runtime state. Not written by /export. */
+    int active;
+    int host_key_ready;
+} rw_ssh;
+
+typedef struct {
     char identity[64];
     rw_user users[RW_MAX_USER];
     int nusers;
@@ -449,6 +480,8 @@ typedef struct {
     rw_netwatch netwatch[RW_MAX_NETWATCH];
     int nnetwatch;
     rw_snmp snmp;
+    rw_web web;
+    rw_ssh ssh;
     int firewall_enabled;
     int nat_enabled;
 } rw_config;

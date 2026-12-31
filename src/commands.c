@@ -5,6 +5,7 @@
 #include "license.h"
 #include "net.h"
 #include "services.h"
+#include "tls.h"
 #include "update.h"
 #include "util.h"
 
@@ -22,6 +23,13 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+static void print_web(void);
+static void print_web_cert(void);
+static void print_ssh(void);
+static void print_ssh_keys(void);
+static int regen_web_cert(Args *a);
+static int add_ssh_key(Args *a);
 
 static int is_valid_name(const char *s, size_t maxlen)
 {
@@ -2626,6 +2634,18 @@ int cmd_print(Menu *m, Args *a)
         return 0;
     case M_SNMP:
         print_snmp();
+        return 0;
+    case M_SYSTEM_WEB:
+        print_web();
+        return 0;
+    case M_SYSTEM_WEB_CERT:
+        print_web_cert();
+        return 0;
+    case M_SYSTEM_SSH:
+        print_ssh();
+        return 0;
+    case M_SYSTEM_SSH_KEY:
+        print_ssh_keys();
         return 0;
     case M_SYSTEM_LICENSE:
         print_license();
@@ -5695,6 +5715,8 @@ int cmd_add(Menu *m, Args *a)
     case M_SYSTEM_LOGGING_ACTION: return add_log_action(a);
     case M_SYSTEM_SCHEDULER: return add_scheduler(a);
     case M_TOOL_NETWATCH: return add_netwatch(a);
+    case M_SYSTEM_WEB_CERT: return regen_web_cert(a);
+    case M_SYSTEM_SSH_KEY: return add_ssh_key(a);
     default:
         cli_fail("add is not available in this menu");
         return -1;
@@ -6935,6 +6957,336 @@ static int set_snmp(Args *a)
     return 0;
 }
 
+/* ---- /system web and /system ssh ---------------------------------- */
+
+static void print_web(void)
+{
+    rw_web *w = &g_cfg.web;
+    char ttl[32];
+
+    rw_fmt_duration((uint64_t)(w->session_timeout > 0 ? w->session_timeout : 0),
+                    ttl, sizeof(ttl));
+    printf("https-enabled: %s\n", w->https_enabled ? "yes" : "no");
+    printf("https-port: %d\n", w->https_port);
+    printf("redirect-http: %s\n", w->redirect_http ? "yes" : "no");
+    printf("session-timeout: %s\n", w->session_timeout > 0 ? ttl : "never");
+}
+
+static void print_web_cert(void)
+{
+    rw_cert_info ci;
+
+    memset(&ci, 0, sizeof(ci));
+    if (tls_cert_info(&ci) != 0 || !ci.present) {
+        printf("certificate: not available\n");
+        return;
+    }
+    printf("subject: %s\n", ci.subject);
+    printf("serial: %s\n", ci.serial);
+    printf("not-before: %s\n", ci.not_before);
+    printf("not-after: %s\n", ci.not_after);
+    printf("fingerprint: %s\n", ci.fingerprint);
+    printf("key-alg: %s (%d bits)\n", ci.key_alg, ci.key_bits);
+}
+
+static int set_web(Args *a)
+{
+    rw_web tmp = g_cfg.web;
+    const char *v;
+    int ok;
+
+    if ((v = arg_get(a, "https-enabled")) != NULL) {
+        tmp.https_enabled = bool_value(a, "https-enabled", 0, &ok);
+        if (!ok)
+            return -1;
+    }
+    if ((v = arg_get(a, "https-port")) != NULL) {
+        tmp.https_port = int_value(a, "https-port", 443, 1, 65535, &ok);
+        if (!ok)
+            return -1;
+    }
+    if ((v = arg_get(a, "redirect-http")) != NULL) {
+        tmp.redirect_http = bool_value(a, "redirect-http", 0, &ok);
+        if (!ok)
+            return -1;
+    }
+    if ((v = arg_get(a, "session-timeout")) != NULL) {
+        int sec;
+        if (!strcmp(v, "never") || !strcmp(v, "none") || !strcmp(v, "0")) {
+            sec = 0;
+        } else if (rw_parse_duration(v, &sec) != 0) {
+            cli_fail("bad session-timeout: %s", v);
+            return -1;
+        }
+        if (sec < 0 || sec > 315360000) {
+            cli_fail("session-timeout is out of range");
+            return -1;
+        }
+        tmp.session_timeout = sec;
+    }
+    g_cfg.web = tmp;
+    maybe_save();
+    return 0;
+}
+
+static int regen_web_cert(Args *a)
+{
+    rw_cert_info ci;
+
+    (void)a;
+    if (tls_cert_regenerate() != 0) {
+        cli_fail("cannot generate the TLS certificate");
+        return -1;
+    }
+    memset(&ci, 0, sizeof(ci));
+    if (tls_cert_info(&ci) == 0 && ci.present)
+        printf("certificate regenerated: %s\n", ci.fingerprint);
+    else
+        printf("certificate regenerated\n");
+    return 0;
+}
+
+/* Key type of an SSH public key blob (first wire string). */
+static int ssh_blob_type(const uint8_t *blob, int n, char *type, size_t typen)
+{
+    uint32_t l;
+
+    if (n < 4)
+        return 0;
+    l = ((uint32_t)blob[0] << 24) | ((uint32_t)blob[1] << 16) |
+        ((uint32_t)blob[2] << 8) | blob[3];
+    if (l == 0 || l >= typen || (int)(4 + l) > n)
+        return 0;
+    memcpy(type, blob + 4, l);
+    type[l] = '\0';
+    return 1;
+}
+
+static int ssh_blob_type_supported(const char *t)
+{
+    return !strcmp(t, "ssh-ed25519") || !strcmp(t, "ecdsa-sha2-nistp256") ||
+           !strcmp(t, "ssh-rsa");
+}
+
+static int ssh_b64_type(const char *b64, char *type, size_t typen)
+{
+    uint8_t blob[1024];
+    int n;
+
+    if (b64 == NULL || b64[0] == '\0' || strlen(b64) >= 1024)
+        return 0;
+    n = rw_b64_decode(b64, strlen(b64), blob, sizeof(blob));
+    if (n <= 0)
+        return 0;
+    return ssh_blob_type(blob, n, type, typen);
+}
+
+static void print_ssh(void)
+{
+    rw_ssh *s = &g_cfg.ssh;
+
+    printf("enabled: %s\n", s->enabled ? "yes" : "no");
+    printf("port: %d\n", s->port);
+    printf("password-auth: %s\n", s->password_auth ? "yes" : "no");
+    printf("public-key-auth: %s\n", s->public_key_auth ? "yes" : "no");
+    printf("active: %s\n", s->active ? "yes" : "no");
+    printf("host-key-ready: %s\n", s->host_key_ready ? "yes" : "no");
+}
+
+static void print_ssh_keys(void)
+{
+    int i;
+
+    printf("Flags: D - disabled\n");
+    printf("%-3s %-10s %-5s %-22s %-24s %s\n", "#", "USER", "FLAGS",
+           "TYPE", "KEY", "COMMENT");
+    for (i = 0; i < g_cfg.ssh.nkeys; i++) {
+        rw_ssh_key *k = &g_cfg.ssh.keys[i];
+        char key[32];
+
+        rw_strlcpy(key, k->key, 21);
+        if (strlen(k->key) > 20)
+            rw_strlcpy(key + strlen(key), "...", sizeof(key) - strlen(key));
+        printf("%-3d %-10s %-5s %-22s %-24s %s\n", i, k->user,
+               k->disabled ? "D" : "", k->type, key,
+               k->comment[0] ? k->comment : "");
+    }
+}
+
+static int set_ssh(Args *a)
+{
+    rw_ssh tmp = g_cfg.ssh;
+    const char *v;
+    int ok;
+
+    if ((v = arg_get(a, "enabled")) != NULL) {
+        tmp.enabled = bool_value(a, "enabled", 0, &ok);
+        if (!ok)
+            return -1;
+    }
+    if ((v = arg_get(a, "port")) != NULL) {
+        tmp.port = int_value(a, "port", 22, 1, 65535, &ok);
+        if (!ok)
+            return -1;
+    }
+    if ((v = arg_get(a, "password-auth")) != NULL) {
+        tmp.password_auth = bool_value(a, "password-auth", 0, &ok);
+        if (!ok)
+            return -1;
+    }
+    if ((v = arg_get(a, "public-key-auth")) != NULL) {
+        tmp.public_key_auth = bool_value(a, "public-key-auth", 0, &ok);
+        if (!ok)
+            return -1;
+    }
+    g_cfg.ssh.enabled = tmp.enabled;
+    g_cfg.ssh.port = tmp.port;
+    g_cfg.ssh.password_auth = tmp.password_auth;
+    g_cfg.ssh.public_key_auth = tmp.public_key_auth;
+    maybe_save();
+    return 0;
+}
+
+static int add_ssh_key(Args *a)
+{
+    const char *user = arg_get(a, "user");
+    const char *key = arg_get(a, "key");
+    const char *type = arg_get(a, "type");
+    const char *comment = arg_get(a, "comment");
+    char tmp[1400], b64[1024], blobtype[32];
+    rw_ssh_key *k;
+    int ok, disabled = 0, i;
+
+    if (user == NULL || user[0] == '\0') {
+        cli_fail("user is required");
+        return -1;
+    }
+    if (config_find_user(user) == NULL) {
+        cli_fail("no such user: %s", user);
+        return -1;
+    }
+    if (key == NULL || key[0] == '\0') {
+        cli_fail("key is required");
+        return -1;
+    }
+    if (strlen(key) >= sizeof(tmp)) {
+        cli_fail("key is too long");
+        return -1;
+    }
+    rw_strlcpy(tmp, key, sizeof(tmp));
+    /* Accept either a bare base64 blob or "type base64 [comment]". */
+    {
+        char *sp = strpbrk(tmp, " \t");
+
+        if (sp != NULL) {
+            char *rest;
+
+            *sp++ = '\0';
+            while (*sp == ' ' || *sp == '\t')
+                sp++;
+            if (type == NULL || type[0] == '\0')
+                type = tmp;
+            rest = strpbrk(sp, " \t");
+            if (rest != NULL) {
+                *rest++ = '\0';
+                while (*rest == ' ' || *rest == '\t')
+                    rest++;
+                if ((comment == NULL || comment[0] == '\0') &&
+                    rest[0] != '\0')
+                    comment = rest;
+            }
+            rw_strlcpy(b64, sp, sizeof(b64));
+        } else {
+            rw_strlcpy(b64, key, sizeof(b64));
+        }
+    }
+    if (!ssh_b64_type(b64, blobtype, sizeof(blobtype))) {
+        cli_fail("malformed public key");
+        return -1;
+    }
+    if (!ssh_blob_type_supported(blobtype)) {
+        cli_fail("unsupported key type: %s", blobtype);
+        return -1;
+    }
+    if (type != NULL && type[0] != '\0') {
+        int rsa_ok = (!strcmp(type, "rsa-sha2-256") ||
+                      !strcmp(type, "rsa-sha2-512")) &&
+                     !strcmp(blobtype, "ssh-rsa");
+
+        if (strcmp(type, blobtype) != 0 && !rsa_ok) {
+            cli_fail("key type %s does not match the key", type);
+            return -1;
+        }
+    }
+    for (i = 0; i < g_cfg.ssh.nkeys; i++) {
+        if (!strcmp(g_cfg.ssh.keys[i].user, user) &&
+            !strcmp(g_cfg.ssh.keys[i].key, b64)) {
+            cli_fail("key already exists");
+            return -1;
+        }
+    }
+    if (g_cfg.ssh.nkeys >= RW_MAX_SSH_KEY) {
+        cli_fail("too many SSH keys (max %d)", RW_MAX_SSH_KEY);
+        return -1;
+    }
+    if (arg_has(a, "disabled")) {
+        disabled = bool_value(a, "disabled", 0, &ok);
+        if (!ok)
+            return -1;
+    }
+    k = &g_cfg.ssh.keys[g_cfg.ssh.nkeys];
+    memset(k, 0, sizeof(*k));
+    rw_strlcpy(k->user, user, sizeof(k->user));
+    rw_strlcpy(k->type, blobtype, sizeof(k->type));
+    rw_strlcpy(k->key, b64, sizeof(k->key));
+    if (comment != NULL)
+        rw_strlcpy(k->comment, comment, sizeof(k->comment));
+    k->disabled = disabled;
+    g_cfg.ssh.nkeys++;
+    maybe_save();
+    return 0;
+}
+
+static int set_ssh_key(Args *a)
+{
+    int nums[4];
+    int n = parse_item_numbers(a, nums, 4);
+    rw_ssh_key *k;
+    const char *v;
+    int ok;
+
+    if (n != 1) {
+        cli_fail("exactly one SSH key must be specified");
+        return -1;
+    }
+    if (nums[0] < 0 || nums[0] >= g_cfg.ssh.nkeys) {
+        cli_fail("no such SSH key %d", nums[0]);
+        return -1;
+    }
+    k = &g_cfg.ssh.keys[nums[0]];
+    if ((v = arg_get(a, "user")) != NULL) {
+        if (config_find_user(v) == NULL) {
+            cli_fail("no such user: %s", v);
+            return -1;
+        }
+        rw_strlcpy(k->user, v, sizeof(k->user));
+    }
+    if ((v = arg_get(a, "comment")) != NULL) {
+        if (strlen(v) >= sizeof(k->comment)) {
+            cli_fail("comment is too long");
+            return -1;
+        }
+        rw_strlcpy(k->comment, v, sizeof(k->comment));
+    }
+    if ((v = arg_get(a, "disabled")) != NULL) {
+        k->disabled = bool_value(a, "disabled", 0, &ok);
+        if (!ok)
+            return -1;
+    }
+    maybe_save();
+    return 0;
+}
+
 int cmd_set(Menu *m, Args *a)
 {
     switch (m->id) {
@@ -7001,6 +7353,14 @@ int cmd_set(Menu *m, Args *a)
         return set_netwatch(a);
     case M_SNMP:
         return set_snmp(a);
+    case M_SYSTEM_WEB:
+        return set_web(a);
+    case M_SYSTEM_WEB_CERT:
+        return regen_web_cert(a);
+    case M_SYSTEM_SSH:
+        return set_ssh(a);
+    case M_SYSTEM_SSH_KEY:
+        return set_ssh_key(a);
     case M_USER:
         return set_users(a);
     case M_SYSTEM_IDENTITY: {
@@ -7672,6 +8032,20 @@ int cmd_remove(Menu *m, Args *a)
         maybe_save();
         return 0;
     }
+    if (m->id == M_SYSTEM_SSH_KEY) {
+        for (i = n - 1; i >= 0; i--) {
+            if (nums[i] < 0 || nums[i] >= g_cfg.ssh.nkeys) {
+                cli_fail("no such SSH key %d", nums[i]);
+                return -1;
+            }
+            memmove(&g_cfg.ssh.keys[nums[i]], &g_cfg.ssh.keys[nums[i] + 1],
+                    sizeof(g_cfg.ssh.keys[0]) *
+                    (size_t)(g_cfg.ssh.nkeys - nums[i] - 1));
+            g_cfg.ssh.nkeys--;
+        }
+        maybe_save();
+        return 0;
+    }
     cli_fail("remove is not available in this menu");
     return -1;
 }
@@ -7695,6 +8069,17 @@ int cmd_toggle(Menu *m, Args *a, int enable)
     if (n <= 0) {
         cli_fail("no item specified");
         return -1;
+    }
+    if (m->id == M_SYSTEM_SSH_KEY) {
+        for (i = 0; i < n; i++) {
+            if (nums[i] < 0 || nums[i] >= g_cfg.ssh.nkeys) {
+                cli_fail("no such SSH key %d", nums[i]);
+                return -1;
+            }
+            g_cfg.ssh.keys[nums[i]].disabled = !enable;
+        }
+        maybe_save();
+        return 0;
     }
     if (m->id == M_INTERFACE || m->id == M_IF_ETHERNET ||
         m->id == M_IF_BRIDGE || m->id == M_IF_VLAN) {

@@ -6,6 +6,7 @@
 #include "license.h"
 #include "net.h"
 #include "snmp.h"
+#include "ssh.h"
 #include "util.h"
 
 #include <arpa/inet.h>
@@ -4945,5 +4946,6 @@ void services_start(void)
         pthread_detach(t);
     if (pthread_create(&t, NULL, snmp_thread, NULL) == 0)
         pthread_detach(t);
-    rw_log(0, "services", "DHCP, DNS, NTP, route monitor, scheduler, netwatch and SNMP services started");
+    ssh_start();
+    rw_log(0, "services", "DHCP, DNS, NTP, route monitor, scheduler, netwatch, SNMP and SSH services started");
 }

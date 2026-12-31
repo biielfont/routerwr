@@ -1,8 +1,10 @@
 # RouterWR — Gap Assessment vs MikroTik RouterOS / OPNsense / OpenWrt
 
-Date: 2026-12-30. Version assessed: **v0.29.0** (x86_64 installer ISO with
-persistent disk install, login empty-user rejection, releases publishing only
-`.rw` packages + ISO, on top of v0.28.0 `.rw` packages and live ISO).
+Date: 2026-12-31. Version assessed: **v0.30.0** (HTTPS/TLS 1.3 on the web UI
+with a self-signed ECDSA P-256 certificate and session timeout, pure-C SSH-2
+server with password/public key auth, shell and exec; on top of v0.29.0 x86_64
+installer ISO with persistent disk install, login empty-user rejection,
+`.rw`-only releases and v0.28.0 `.rw` packages + live ISO).
 
 Legend: **[x] done** (implemented with real backend and reproducible test) ·
 **[~] partial** · **[ ] not done**.
@@ -19,15 +21,17 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
   is built by `scripts/mkimage-x86.sh`; it installs RouterWR on a disk (FAT32
   partition, GRUB BIOS+UEFI) and the installed system keeps configuration,
   users and logs across reboots in `/persist`.
-- **Source (`src/`):** `board`, `cli`, `commands`, `config`, `license`, `main`,
-  `net`, `rsa`, `services`, `sha256`, `snmp`, `update`, `util`, `web`,
-  `web_assets` (C modules) plus embedded production/test keys headers.
+- **Source (`src/`):** `board`, `cli`, `commands`, `config`, `crypto`,
+  `license`, `main`, `net`, `rsa`, `services`, `sha256`, `snmp`, `ssh`, `tls`,
+  `update`, `util`, `web`, `web_assets` (C modules) plus embedded
+  production/test keys headers. No external crypto/TLS/SSH library.
 - **Web UI (`web/`):** `app.js`, `app.css`, `login.html`, `index.html`,
   embedded into `src/web_assets.c` by `scripts/mkweb.py`.
 - **Tests:** `tests/test_host.py`, `tests/dhcp_selftest.py`,
   `tests/dns_selftest.py`, `tests/ipv6_selftest.py`,
   `tests/ipv6_phase2_selftest.py`, `tests/snmp_selftest.py`,
-  `tests/arch_selftest.py`, `tests/image_selftest.py`, `scripts/qemu-demo.py`,
+  `tests/arch_selftest.py`, `tests/image_selftest.py`,
+  `tests/tls_ssh_selftest.py`, `scripts/qemu-demo.py`,
   `scripts/qemu-multiwan-demo.py`, `scripts/qemu-net-demo.py`.
 - **Target hardware:** ED500 (MIPS) and QEMU Malta for validation; x86_64 PCs,
   routers and VMs via the installer ISO; any Linux host via service mode.
@@ -40,8 +44,11 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
   (cache, static), firewall (filter, nat, address-list)), `/ipv6` (address,
   route, neighbor, nd, dhcp-client, dhcp-server, firewall filter/nat),
   `/system` (identity, resource, clock, routerboard, logging, ntp, backup,
-  license, package update, scheduler, snmp), `/user`, `/log`, `/snmp`,
+  license, package update, scheduler, snmp, web, ssh), `/user`, `/log`, `/snmp`,
   `/tool` (ping, traceroute, dns-lookup, wol, netwatch), `/export`, `/import`.
+- [x] SSH-2 server exposing the same CLI (shell and `exec`, password and
+  public key auth; read-only group limited to shell); interactive ANSI/VT100
+  terminal shared by serial console, web terminal and SSH shell (v0.30.0).
 - [x] Tokenizer with quotes, backslash escaping, `[find ...]`.
 - [x] `key=value` args, item numbers/ranges, `print where key=value` and
   `key~text`, `print detail`, `export`, `import`, `move` (firewall filter/nat,
@@ -174,8 +181,11 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 - [x] `add/set/remove/enable/disable/print`; groups `full`, `read`, `write`;
   iterated SHA-256 (2000 rounds, `p2` salt) with constant-time compare; legacy
   hashes verify and migrate; `read` enforced (web `/api/exec` 403, CLI limited
-  to print/monitor/export/ping/info/help/quit); web login lockout (5 failures
-  → 60 s, HTTP 429 + log).
+  to print/monitor/export/ping/info/help/quit, SSH `exec` rejected with
+  `permission denied: read-only user` while the SSH shell stays available);
+  web login lockout (5 failures → 60 s, HTTP 429 + log); SSH password and
+  public key authentication against the same users, disabled users rejected
+  (v0.30.0).
 - [ ] Argon2/PBKDF2 KDF.
 - [ ] Console login lockout.
 - [ ] Per-command permissions for `write` group (currently `write` == `full`).
@@ -189,7 +199,10 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
   then locked, no revocation, free updates), `/system package update`
   (GitHub release check, signed `SHA256SUMS`, `.rw` package validation,
   staging and boot extraction/apply, installing to `/routerwr` on the
-  installed x86_64 system), reboot/shutdown/reset-configuration as PID 1.
+  installed x86_64 system), reboot/shutdown/reset-configuration as PID 1,
+  `/system web` (HTTPS/TLS, redirect, session timeout, certificate print/add)
+  and `/system ssh` (enabled, port, auth methods, authorized keys), both
+  applied live (v0.30.0).
 - [x] Persistent configuration, users, license and logs on disk (v0.29.0): the
   installer ISO creates a FAT32 partition mounted at `/persist` with bind
   mounts for `/etc`, `/var/log` and `/routerwr`; atomic writers fsync the
@@ -207,16 +220,26 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
   DHCP/Networks/Option/Option Sets/Relay/Leases tabs, DNS, Firewall, Pool,
   Routes), IPv6 (Addresses/Routes/Neighbors/ND/DHCP Client/DHCP Server/
   Firewall), System (Backup, Export, Identity, License, Logging, NTP Client,
-  NTP Server, Password, Resources, Scheduler, SNMP, Update, Users), Log,
-  Tools (Ping, Traceroute, DNS Lookup, Wake-on-LAN, Netwatch), Quick Set,
+  NTP Server, Password, Resources, Scheduler, SNMP, SSH, Update, Users, Web),
+  Log, Tools (Ping, Traceroute, DNS Lookup, Wake-on-LAN, Netwatch), Quick Set,
   Terminal.
 - [x] Security headers (CSP, X-Frame-Options DENY, Referrer-Policy,
   Permissions-Policy, nosniff), same-origin POST check, read-only group,
   default-password warning, ETag/304, keep-alive, per-connection threads,
   light state polling (1 s) and one-request-per-action `exec` with `state`.
-- [ ] HTTPS / TLS (HTTP only).
+- [x] HTTPS / TLS 1.3 (v0.30.0): own pure-C TLS 1.3 server
+  (`TLS_AES_128_GCM_SHA256`, X25519 + HelloRetryRequest), self-signed ECDSA
+  P-256 certificate generated at start (`etc/routerwr-tls.crt`/`.key`, key
+  0600) or replaced on demand, HTTPS on 443 by default, HTTP 80 always on with
+  optional 308 redirect, configurable session timeout (`never`/durations),
+  System → Web page with certificate details and Regenerate button; verified
+  with OpenSSL/curl/paramiko-style clients and headless Chrome.
+- [x] Web UI pages for System → SSH (server settings, auth toggles, host key
+  status, authorized keys table with New/Enable/Disable/Remove).
 - [ ] Authenticated REST CRUD API (only `/api/state`, `/api/exec`,
   `/api/export`), WebSocket live updates, Winbox, mobile-specific layout.
+- [ ] User-installable CA-signed certificate upload (currently place
+  `etc/routerwr-tls.crt`/`.key` yourself or use the generated self-signed one).
 
 ### 2.14 Export / Import / Backup
 - [x] Atomic save (temp file, fsync, rename), config as console commands,
@@ -259,50 +282,60 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 - [ ] Pinned SHA-256 checksums for the downloaded Alpine kernel/initramfs files
   (currently fetched over HTTPS from the pinned `v3.25` branch and cached).
 
-## 3. Build and test results (v0.29.0, 2026-12-30)
+## 3. Build and test results (v0.30.0, 2026-12-31)
 
 ### Build
-- `python3 scripts/mkweb.py` → `src/web_assets.c` regenerated (login page and
-  rendering changes).
+- `python3 scripts/mkweb.py` → `src/web_assets.c` regenerated (System → Web
+  and System → SSH pages).
 - `sh scripts/build.sh`: SUCCESS, 0 errors (only the known static
   `getaddrinfo` MIPS warning): `out/routerwr-host`, `out/routerwr-mips`,
   initramfs images.
-- `RW_NO_INITRAMFS=1 sh scripts/build-arch.sh`: 7 static binaries + 7 `.rw`
-  packages, 0 warnings (`out/routerwr-x86_64.rw` 3 280 056 B).
-- `sh scripts/mkimage-x86.sh`: `out/routerwr-x86_64.iso` 70 408 192 B
-  (Alpine 7.3.9-0-virt + modloop modules, installer initramfs
-  31 837 071 B, system initramfs 7 767 792 B, BIOS `bios-grub.bin` 148093 core
-  bytes, `BOOTX64.EFI`, single-entry GRUB ISO, BIOS+UEFI).
-- CI release now stages only the 7 `.rw` + ISO + `SHA256SUMS` +
+- `sh scripts/build-arch.sh`: 7 static binaries + 7 `.rw` packages, 0 warnings
+  (`out/routerwr-x86_64.rw` 3 691 152 B, `out/routerwr-mips.rw` 3 710 292 B).
+- `sh scripts/mkimage-x86.sh`: `out/routerwr-x86_64.iso` 70 785 024 B (Alpine
+  7.3.9-0-virt + modloop modules, installer initramfs 32 211 328 B, system
+  initramfs 7 955 619 B, single-entry GRUB ISO, BIOS+UEFI).
+- CI release stages only the 7 `.rw` + ISO + `SHA256SUMS` +
   `SHA256SUMS.sig`.
 
 ### Tests
-- `tests/test_host.py`: **435 PASS** (including `.rw` builder validation,
-  malformed/wrong-identity/non-package rejection, staging `.rw` and boot
-  extraction).
-- `tests/image_selftest.py`: **28 PASS / 0 FAIL** (14 BIOS + 14 UEFI checks:
-  installer prompts, disk write + reboot, disk-only boot, web login/state/DHCP
-  lease/CLI, identity+password change, clean `/system reboot`, old empty
-  password rejected, new password and identity persist, CLI works).
+- `tests/tls_ssh_selftest.py` (new): **61 PASS / 0 SKIP / 0 FAIL** — CLI
+  validation/set/export/import, certificate and host key files 0600, HTTPS
+  TLS 1.3 handshake and fingerprint served == CLI, HTTPS login + cookie,
+  `/api/state` web/certificate/ssh blocks, 308 redirect on/off, session-timeout
+  expiry and never, live certificate regeneration, HTTPS disable/enable live,
+  SSH host key, `ssh-keyscan` banner, OpenSSH login with ed25519/ecdsa/rsa
+  keys, public-key-auth on/off, disabled key rejected, OpenSSH rekey with
+  `RekeyLimit=512` in exec and shell, SSH disable/enable live, paramiko
+  password OK/bad, read-only group exec denial, logs.
+- Web UI (headless Chrome 1440×900 over HTTPS, CDP): **24 PASS / 0 FAIL** —
+  System → Web and System → SSH forms, certificate details, Regenerate,
+  invalid port rejection with error toast, New SSH Key form, row
+  Disable/Enable/Remove, live on/off of SSH and auth toggles, search, 0
+  console errors; screenshots `docs/screenshots/12-system-web.png` and
+  `13-system-ssh.png`.
+- `tests/test_host.py`: **435 PASS**.
+- `tests/image_selftest.py`: **28 PASS / 0 FAIL** (14 BIOS + 14 UEFI: installer
+  prompts, disk write + reboot, disk-only boot, web login/state/DHCP lease/CLI,
+  identity+password change, clean `/system reboot`, old empty password
+  rejected, new password and identity persist, CLI works).
 - `tests/dhcp_selftest.py`: **64 / 0**; `tests/dns_selftest.py`: **66 / 0**;
   `tests/ipv6_selftest.py`: **68 / 0 / 1 skipped**;
   `tests/ipv6_phase2_selftest.py`: **131 / 0 / 1 skipped**;
   `tests/snmp_selftest.py`: **15 / 0**; `tests/arch_selftest.py`: **48 / 0**
   (7 binaries via qemu-user); `tools/license.py selftest`: ok.
 - `scripts/qemu-demo.py`: **309 PASS / 0 FAIL** (Malta + TAP/socket + multi-WAN,
-  including signed malformed/wrong-identity/non-`.rw` package rejection and
-  the 3 new login checks: no prefill, web empty username rejected, serial
-  empty username rejected).
+  including signed package checks and login checks).
 - `node --check web/app.js`: OK.
 
 ## 4. Gap table vs MikroTik / OPNsense / OpenWrt
 
 ### 4.1 Critical gaps (block production use)
 
-| Capability | MikroTik | OPNsense | OpenWrt | RouterWR v0.29.0 |
+| Capability | MikroTik | OPNsense | OpenWrt | RouterWR v0.30.0 |
 |---|---|---|---|---|
-| HTTPS / TLS | Yes | Yes | Yes | **[ ] Missing** (HTTP only) |
-| SSH | Yes | Yes | Yes | **[ ] Missing** |
+| HTTPS / TLS | Yes | Yes | Yes | **[x] Done** (v0.30.0): TLS 1.3 server in pure C, self-signed ECDSA P-256 cert, HTTPS 443 default, redirect from HTTP, session timeout; no CA-signed cert upload UI |
+| SSH | Yes | Yes | Yes | **[x] Done** (v0.30.0): SSH-2 server, password + public key (ed25519/ecdsa/rsa), shell + exec, rekey, read-only group; no SFTP/SCP, port forwarding or agent forwarding |
 | VPN (WireGuard/IPsec/OVPN/L2TP) | Full | Full | Full | **[ ] Missing entirely** |
 | Persistent storage (config, leases) | Yes (flash) | Yes (disk) | Yes (overlay) | **[~] Partial**: config/users/license/logs persist on the installer disk (QEMU BIOS+UEFI verified); DHCP/DHCPv6 leases still in RAM; no NAND/ED500 test |
 | Own firewall backend (no iptables) | Yes | Yes (pf) | Yes (nftables) | **[ ] Missing** (external iptables/ip6tables) |
@@ -315,8 +348,10 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 
 ### 4.2 High-value gaps (expected by users) — done ✅ / partial 🟡 / missing ❌
 
-| Capability | Status in RouterWR v0.29.0 |
+| Capability | Status in RouterWR v0.30.0 |
 |---|---|
+| HTTPS / TLS | ✅ TLS 1.3 server in pure C, self-signed ECDSA P-256 cert, HTTPS on 443, optional HTTP→HTTPS 308 redirect, configurable session timeout (v0.30.0) |
+| SSH server | ✅ SSH-2, password + public key auth, CLI shell + exec, rekey, host key persistent, read-only group restricted from exec (v0.30.0) |
 | SNMP monitoring | ✅ read-only v2c agent (system + ifTable, v0.20.0) |
 | NTP server | ✅ NTPv4 UDP 123 IPv4+IPv6, no auth/broadcast (v0.26.0) |
 | Scheduler / cron | ✅ `/system scheduler` interval/on-event/runs (v0.19.0) |
@@ -402,14 +437,22 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 8. **Bootable installer ISO with disk persistence** — BIOS+UEFI x86_64 image
    that installs RouterWR on disk and keeps configuration, users and logs
    across reboots, verified end-to-end in QEMU (v0.29.0).
-9. **End-to-end tested** — see `docs/TESTING.md` v0.29.0 for real figures.
+9. **Self-contained security stack** — TLS 1.3 and an SSH-2 server implemented
+   in pure C inside the same static binary (no OpenSSL, no libssh, no
+   daemon), configured live from CLI/web and covered by an end-to-end test
+   with OpenSSH/paramiko/TLS clients (v0.30.0).
+10. **End-to-end tested** — see `docs/TESTING.md` v0.30.0 for real figures.
 
 ## 5. Roadmap (ordered priority) — done / pending
 
 ### Phase A — production safety (bloqueantes)
-- [ ] HTTPS/TLS for the web UI (own TLS or cert + key files, self-signed
-  generator), HSTS-like headers, session expiration/idle timeout.
-- [ ] SSH server (password + public key, restricted CLI commands).
+- [x] HTTPS/TLS for the web UI (v0.30.0): own pure-C TLS 1.3 server with
+  self-signed ECDSA P-256 certificate, HTTPS on 443 by default, optional
+  HTTP→HTTPS redirect, configurable session timeout; CA-signed certificate
+  upload and HSTS header still pending.
+- [x] SSH server (v0.30.0): SSH-2, password + public key authentication,
+  full CLI shell + captured `exec`, read-only group restricted from `exec`;
+  SFTP/SCP, port forwarding and per-command perms for `write` still pending.
 - [x] Persistent storage for config, users, license and logs on disk, tested
   across a clean reboot in QEMU BIOS+UEFI, with an x86_64 installer ISO (v0.29.0).
 - [ ] Persistent leases + DNS cache on disk/NAND (leases and DNS cache are
@@ -436,6 +479,31 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 - [ ] IPv6 phase 4: NPTv6, static NDP, IA_PD server, per-prefix preference,
   NAT66 hardware verification.
 - [ ] ED500 profile QEMU test with `lan1..lan4`; real NAND persistence test.
+
+### Done in v0.30.0
+- [x] Pure-C crypto primitives (`src/crypto.c`: SHA-512, HMAC-SHA256, HKDF,
+  AES-128 CTR/GCM, X25519, Ed25519, P-256 ECDSA) and RSA verification
+  generalized to 2048–4096 bit keys; no external TLS/SSH/crypto library.
+- [x] TLS 1.3 web server (`src/tls.c`, `src/web.c`): `TLS_AES_128_GCM_SHA256`,
+  X25519 with HelloRetryRequest, self-signed ECDSA P-256 certificate in
+  `etc/routerwr-tls.crt`/`.key` (key 0600), HTTPS on 443 by default (live
+  enable/disable and port change), HTTP 80 kept with optional 308 redirect,
+  configurable `session-timeout` checked on every request, `/system web
+  print|set|certificate print|add`, `/api/state` `web`/`certificate` blocks.
+- [x] SSH-2 server (`src/ssh.c`): `SSH-2.0-RouterWR_<ver>`, curve25519-sha256
+  KEX, persistent ECDSA P-256 host key, aes128-ctr + hmac-sha2-256, password
+  and public key auth (ed25519/ecdsa/rsa), shell + exec, rekey, 8 attempts /
+  8 connections / 60 s handshake, read-only group exec denial, live
+  enable/disable and port change, `/system ssh print|set|key ...`.
+- [x] Web UI pages System → Web and System → SSH (settings, certificate
+  details + Regenerate, authorized keys table with New/Enable/Disable/Remove),
+  search entries, new screenshots.
+- [x] Tests: `tests/tls_ssh_selftest.py` 61 PASS / 0 SKIP / 0 FAIL; Chrome
+  headless UI test 24 PASS / 0 FAIL; regression `tests/test_host.py` 435,
+  `scripts/qemu-demo.py` 309 PASS, `tests/arch_selftest.py` 48,
+  `tests/dhcp_selftest.py` 64, `tests/dns_selftest.py` 66,
+  `tests/ipv6_selftest.py` 68, `tests/ipv6_phase2_selftest.py` 131,
+  `tests/snmp_selftest.py` 15.
 
 ### Done in v0.29.0
 - [x] x86_64 installer ISO (BIOS+UEFI, single GRUB entry, BusyBox installer):

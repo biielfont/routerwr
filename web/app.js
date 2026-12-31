@@ -251,8 +251,10 @@ const MENU = [
     { label: "Resources", route: "system/resources" },
     { label: "Scheduler", route: "system/scheduler" },
     { label: "SNMP", route: "system/snmp" },
+    { label: "SSH", route: "system/ssh" },
     { label: "Update", route: "system/update" },
-    { label: "Users", route: "users" }
+    { label: "Users", route: "users" },
+    { label: "Web", route: "system/web" }
   ]},
   { label: "Log", icon: "Log", route: "logs" },
   { label: "Tools", icon: "Tools", children: [
@@ -303,6 +305,7 @@ const ALIASES = {
   "System:Package_Update": "system/update", "System:Logging": "system/logging",
   "System:Logging.Actions": "system/logging-actions", "System:Backup": "system/backup",
   "System:Scheduler": "system/scheduler", "System:SNMP": "system/snmp",
+  "System:SSH": "system/ssh", "System:Web": "system/web",
   "Tools:Ping": "ping", "Tools:Traceroute": "traceroute", "Tools:DNS_Lookup": "dns-lookup",
   "Tools:DNS Lookup": "dns-lookup", "Tools:Wake-on-LAN": "wol", "Tools:WOL": "wol",
   "Tools:Netwatch": "netwatch",
@@ -1391,6 +1394,83 @@ function renderSnmp() {
   });
 }
 
+function durStr(sec) {
+  sec = Math.floor(Number(sec) || 0);
+  if (sec <= 0) return "never";
+  if (sec % 86400 === 0) return (sec / 86400) + "d";
+  if (sec % 3600 === 0) return (sec / 3600) + "h";
+  if (sec % 60 === 0) return (sec / 60) + "m";
+  return sec + "s";
+}
+
+function renderWeb() {
+  const w = S.web || {};
+  const cert = w.certificate || {};
+  const ttl = Number(w.sessionTimeout) || 0;
+  const curTtl = durStr(ttl);
+  const ttlOpts = ["never", "5m", "15m", "30m", "1h", "4h", "12h", "1d", "7d"];
+  if (ttlOpts.indexOf(curTtl) === -1) ttlOpts.unshift(curTtl);
+  const ttlSel = '<select name="sessionTimeout">' + ttlOpts.map((v) =>
+    '<option value="' + esc(v) + '"' + (v === curTtl ? " selected" : "") + ">" + esc(v) + "</option>").join("") + "</select>";
+  const httpsStatus = w.httpsEnabled ? (w.httpsActive ? "running" : "starting") : "stopped";
+  const settings = accBody(
+    fItem("HTTPS Enabled", '<div class="check"><input class="switch" type="checkbox" id="web-https" name="httpsEnabled"' + (w.httpsEnabled ? " checked" : "") + '><label for="web-https">Enabled</label></div>') +
+    fItem("HTTPS Port", '<input type="number" name="httpsPort" min="1" max="65535" value="' + esc(w.httpsPort || 443) + '">') + sep() +
+    fItem("Redirect HTTP to HTTPS", '<div class="check"><input class="switch" type="checkbox" id="web-redirect" name="redirectHttp"' + (w.redirectHttp ? " checked" : "") + '><label for="web-redirect">Enabled</label></div>') + sep() +
+    fItem("Session Timeout", ttlSel) + sep() +
+    roItem("HTTP Port", w.httpPort || 80) + sep() +
+    fItem("HTTPS Status", '<span class="rovalue" id="web-https-status">' + esc(httpsStatus) + "</span>") + sep() +
+    roItem("TLS Version", "TLS 1.3"));
+  const certSection = acc("Certificate",
+    roItem("Certificate Present", cert.present ? "yes" : "no") + sep() +
+    roItem("Subject", cert.subject || "-") + sep() +
+    roItem("Serial", cert.serial || "-") + sep() +
+    roItem("Not Before", cert.notBefore || "-") + sep() +
+    roItem("Not After", cert.notAfter || "-") + sep() +
+    roItem("Key", cert.present ? ((cert.keyAlg || "") + " (" + (cert.keyBits || 0) + " bits)") : "-") + sep() +
+    roItem("Fingerprint (SHA-256)", cert.fingerprint || "-") + sep() +
+    fItem("Action", '<button type="button" class="btn btn-red" data-cmd="/system web certificate add">Regenerate Self-Signed Certificate</button>'));
+  return formPage({
+    title: "Web", icon: "System", action: "web-set",
+    sectionsHtml: settings + certSection, ok: "Apply",
+    status: "HTTP " + (w.httpPort || 80) + " · HTTPS " + httpsStatus
+  });
+}
+
+function sshKeyTable(keys) {
+  if (!keys.length) return '<span class="rovalue">No authorized keys. Use New to add a public key.</span>';
+  const rows = keys.map((k) => {
+    const full = String(k.key || "");
+    const short = full.length > 28 ? full.slice(0, 24) + "..." : full;
+    return "<tr><td>" + esc(k.i) + "</td><td>" + esc(k.user) + "</td><td>" + esc(k.type) + '</td><td title="' + esc(full) + '">' + esc(short) +
+      "</td><td>" + esc(k.comment || "") + "</td><td>" + (k.disabled ? "disabled" : "enabled") + '</td><td style="white-space:nowrap">' +
+      '<button type="button" class="btn" data-cmd="/system ssh key ' + (k.disabled ? "enable" : "disable") + " " + k.i + '">' + (k.disabled ? "Enable" : "Disable") + "</button> " +
+      '<button type="button" class="btn btn-red" data-cmd="/system ssh key remove ' + k.i + '">Remove</button></td></tr>';
+  }).join("");
+  return '<table class="table" style="table-layout:auto"><thead><tr><th>#</th><th>User</th><th>Type</th><th>Key</th><th>Comment</th><th>Status</th><th></th></tr></thead><tbody>' + rows + "</tbody></table>";
+}
+
+function renderSsh() {
+  const s = S.ssh || {};
+  const keys = s.keys || [];
+  const status = s.enabled ? (s.active ? "running" : "starting") : "stopped";
+  const sections = accBody(
+    fItem("Enabled", '<div class="check"><input class="switch" type="checkbox" id="ssh-enabled" name="enabled"' + (s.enabled ? " checked" : "") + '><label for="ssh-enabled">Enabled</label></div>') +
+    fItem("Port", '<input type="number" name="port" min="1" max="65535" value="' + esc(s.port || 22) + '">') + sep() +
+    fItem("Password Authentication", '<div class="check"><input class="switch" type="checkbox" id="ssh-pwauth" name="passwordAuth"' + (s.passwordAuth ? " checked" : "") + '><label for="ssh-pwauth">Enabled</label></div>') + sep() +
+    fItem("Public Key Authentication", '<div class="check"><input class="switch" type="checkbox" id="ssh-pkauth" name="publicKeyAuth"' + (s.publicKeyAuth ? " checked" : "") + '><label for="ssh-pkauth">Enabled</label></div>') + sep() +
+    fItem("Status", '<span class="rovalue" id="ssh-status">' + esc(status) + "</span>") + sep() +
+    fItem("Host Key", '<span class="rovalue" id="ssh-hostkey">' + esc(s.hostKeyReady ? "ready (ECDSA P-256)" : "not generated") + "</span>")) +
+    acc("Authorized Keys",
+      '<div class="d-flex gap-inner-sm align-items-center" style="margin-bottom:8px">' +
+      '<button type="button" class="btn btn-icon-txt" data-add="ssh-key"><span class="icon icon-New"></span>New</button>' +
+      '<span class="rovalue">' + keys.length + " / 16 keys</span></div>" + sshKeyTable(keys));
+  return formPage({
+    title: "SSH", icon: "System", action: "ssh-set", sectionsHtml: sections, ok: "Apply",
+    status: "SSH " + status + " · TCP " + (s.port || 22)
+  });
+}
+
 function renderPing() {
   const sections =
     acc("General",
@@ -1468,6 +1548,8 @@ function renderSystem(tab) {
   if (activeTab === "scheduler") return renderScheduler();
   if (activeTab === "backup") return renderBackup();
   if (activeTab === "snmp") return renderSnmp();
+  if (activeTab === "web") return renderWeb();
+  if (activeTab === "ssh") return renderSsh();
   if (activeTab === "password") {
     const sections = accBody(
       roItem("User", S.user || "admin") + sep() +
@@ -1825,6 +1907,8 @@ const SEARCH_INDEX = [
   { title: "Scheduler", route: "system/scheduler", menu: "System", desc: "Scheduled tasks: interval, on-event command, runs and next run", keywords: "system scheduler schedule cron task timer on-event interval" },
   { title: "Backup", route: "system/backup", menu: "System", desc: "Save, list, restore and remove configuration backups", keywords: "system backup save restore load configuration" },
   { title: "SNMP", route: "system/snmp", menu: "System", desc: "Read-only SNMPv2c agent: enabled, port, community, contact and location", keywords: "system snmp v2c community agent mib monitoring port 161" },
+  { title: "Web", route: "system/web", menu: "System", desc: "Management web server: HTTPS, ports, HTTP to HTTPS redirect, session timeout and TLS certificate", keywords: "system web https tls ssl certificate redirect session timeout http port 443" },
+  { title: "SSH", route: "system/ssh", menu: "System", desc: "SSH server: enabled, port, password and public key authentication, authorized keys and host key", keywords: "system ssh server shell cli public key authorized ed25519 ecdsa rsa host key port 22" },
   { title: "Netwatch", route: "netwatch", menu: "Tools", desc: "Monitor hosts with periodic ICMP probes, up/down scripts and status history", keywords: "tool tools netwatch monitor host ping icmp up down script availability" },
   { title: "License", route: "system/license", menu: "System", desc: "Router license status, software id, features and key import", keywords: "system license key software-id hwid upgrade update" },
   { title: "Update", route: "system/update", menu: "System", desc: "Check for RouterWR updates and install the latest release", keywords: "system update upgrade package version release check-for-updates" },
@@ -2040,6 +2124,12 @@ function addFormDef(key) {
       fItem("Comment", '<input type="text" name="comment" placeholder="">') },
     backup: { title: "New Backup", icon: "System", action: "backup-save", fields:
       fItem("Name", '<input type="text" name="name" placeholder="before-upgrade" required>') },
+    "ssh-key": { title: "New SSH Key", icon: "System", action: "ssh-key-add", fields:
+      fItem("User", '<select name="user">' + ((S.users || []).map((u) =>
+        '<option value="' + esc(u.name) + '">' + esc(u.name) + "</option>").join("") || '<option value="">(no users)</option>') + "</select>") +
+      fItem("Public Key", '<textarea name="key" rows="3" placeholder="ssh-ed25519 AAAA... comment" required></textarea>') +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') +
+      fItem("Disabled", switchControl("disabled", false, "sshkey-disabled")) },
     netwatch: { title: "New Netwatch Entry", icon: "Tools", action: "netwatch-add", fields:
       fItem("Host", '<input type="text" name="host" placeholder="10.0.2.2 or gateway.example" required>') +
       fItem("Interval", '<input type="text" name="interval" value="30s" placeholder="30s, 1m, 5m" required>') +
@@ -2543,6 +2633,20 @@ async function handleForm(form) {
     cmd = "/snmp set enabled=" + (form.querySelector("[name=enabled]").checked ? "yes" : "no") +
       " port=" + q(d.port || "161") + " community=" + q(d.community || "public") +
       " contact=" + q(d.contact || "") + " location=" + q(d.location || "");
+  } else if (action === "web-set") {
+    cmd = "/system web set https-enabled=" + (form.querySelector("[name=httpsEnabled]").checked ? "yes" : "no") +
+      " https-port=" + q(d.httpsPort || "443") +
+      " redirect-http=" + (form.querySelector("[name=redirectHttp]").checked ? "yes" : "no") +
+      " session-timeout=" + q(d.sessionTimeout || "1h");
+  } else if (action === "ssh-set") {
+    cmd = "/system ssh set enabled=" + (form.querySelector("[name=enabled]").checked ? "yes" : "no") +
+      " port=" + q(d.port || "22") +
+      " password-auth=" + (form.querySelector("[name=passwordAuth]").checked ? "yes" : "no") +
+      " public-key-auth=" + (form.querySelector("[name=publicKeyAuth]").checked ? "yes" : "no");
+  } else if (action === "ssh-key-add") {
+    cmd = "/system ssh key add user=" + q(d.user) + " key=" + q(String(d.key || "").trim()) +
+      (d.comment ? " comment=" + q(d.comment) : "") +
+      (form.querySelector("[name=disabled]") && form.querySelector("[name=disabled]").checked ? " disabled=yes" : "");
   } else if (action === "password-set") {
     if (!d.password || d.password !== d.confirm) throw new Error("Passwords do not match.");
     const me = (S.users || []).find((u) => u.name === (S.user || "admin"));
@@ -2652,6 +2756,27 @@ async function pollTraffic() {
           const cb = document.querySelector('#main-table [data-select="' + i + '"]');
           if (cb) { cb.checked = true; cb.dispatchEvent(new Event("change", { bubbles: true })); }
         });
+      }
+    }
+    // System -> Web / SSH: refresh only the service status texts (httpsActive,
+    // ssh active/host key) without re-rendering, so edits in the form survive.
+    const info = routeInfo();
+    if (!addMode && info.page === "system" && (info.tab === "ssh" || info.tab === "web")) {
+      const full = await api("/api/state");
+      const sb = $("#statusbar");
+      if (info.tab === "ssh") {
+        const sh = full.ssh || {};
+        S.ssh = sh;
+        const st = sh.enabled ? (sh.active ? "running" : "starting") : "stopped";
+        const el = $("#ssh-status"); if (el) el.textContent = st;
+        const hk = $("#ssh-hostkey"); if (hk) hk.textContent = sh.hostKeyReady ? "ready (ECDSA P-256)" : "not generated";
+        if (sb) sb.innerHTML = "<span>" + esc("SSH " + st + " · TCP " + (sh.port || 22)) + "</span>";
+      } else {
+        const w = full.web || {};
+        S.web = w;
+        const st = w.httpsEnabled ? (w.httpsActive ? "running" : "starting") : "stopped";
+        const el = $("#web-https-status"); if (el) el.textContent = st;
+        if (sb) sb.innerHTML = "<span>" + esc("HTTP " + (w.httpPort || 80) + " · HTTPS " + st) + "</span>";
       }
     }
   } catch (e) {

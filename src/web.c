@@ -6,6 +6,7 @@
 #include "license.h"
 #include "net.h"
 #include "services.h"
+#include "tls.h"
 #include "update.h"
 #include "util.h"
 #include "web_assets.h"
@@ -14,6 +15,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -44,10 +46,17 @@ static pthread_mutex_t g_login_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* Per-connection keep-alive flag (each connection runs in its own thread). */
 static _Thread_local int t_keepalive = 0;
+/* TLS state of the current connection (NULL for plain HTTP). */
+static _Thread_local rw_tls *t_tls = NULL;
 #define WEB_MAX_CONNS 16
 #define WEB_IDLE_TIMEOUT 20
 static int g_web_active;
 static pthread_mutex_t g_web_active_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_https_active;
+static int g_web_http_port = WEB_PORT;
+static int g_web_https_port;
+static char g_web_bind[64] = "";
+static int session_ttl(void);
 
 typedef struct {
     int used;
@@ -158,6 +167,18 @@ static void send_all(int fd, const void *buf, size_t n)
     const char *p = buf;
     size_t done = 0;
 
+    if (t_tls != NULL) {
+        while (done < n) {
+            ssize_t r = rw_tls_write(t_tls, p + done, n - done);
+            if (r <= 0) {
+                if (r < 0 && errno == EINTR)
+                    continue;
+                break;
+            }
+            done += (size_t)r;
+        }
+        return;
+    }
     while (done < n) {
         ssize_t r = send(fd, p + done, n - done, MSG_NOSIGNAL);
         if (r <= 0) {
@@ -167,6 +188,14 @@ static void send_all(int fd, const void *buf, size_t n)
         }
         done += (size_t)r;
     }
+}
+
+/* Reads from the current connection, transparently decrypting TLS. */
+static ssize_t web_recv(int fd, void *buf, size_t n)
+{
+    if (t_tls != NULL)
+        return rw_tls_read(t_tls, buf, n);
+    return recv(fd, buf, n, 0);
 }
 
 static void send_response(int fd, int code, const char *reason,
@@ -399,9 +428,28 @@ static void new_token(char out[33])
     out[32] = '\0';
 }
 
+/* Session TTL in seconds from /system web session-timeout; 0 = no expiry. */
+static int session_ttl(void)
+{
+    int ttl;
+
+    config_lock();
+    ttl = g_cfg.web.session_timeout;
+    config_unlock();
+    return ttl;
+}
+
+static time_t session_expiry(time_t now, int ttl)
+{
+    /* "Never" is represented by a far-future timestamp that still fits in
+     * 32-bit time_t (about ten years). */
+    return now + (ttl > 0 ? ttl : 315360000);
+}
+
 static int session_new(const char *user, char token[33])
 {
     time_t now = time(NULL);
+    int ttl = session_ttl();
     int i;
 
     new_token(token);
@@ -422,7 +470,7 @@ static int session_new(const char *user, char token[33])
             g_sessions[i].used = 1;
             rw_strlcpy(g_sessions[i].token, token, sizeof(g_sessions[i].token));
             rw_strlcpy(g_sessions[i].user, user, sizeof(g_sessions[i].user));
-            g_sessions[i].expires = now + WEB_SESSION_TTL;
+            g_sessions[i].expires = session_expiry(now, ttl);
             pthread_mutex_unlock(&g_session_lock);
             return 1;
         }
@@ -434,6 +482,7 @@ static int session_new(const char *user, char token[33])
 static int session_check(const char *token, char *user, size_t usern)
 {
     time_t now = time(NULL);
+    int ttl = session_ttl();
     int i;
     int ok = 0;
 
@@ -442,7 +491,7 @@ static int session_check(const char *token, char *user, size_t usern)
         if (g_sessions[i].used && !strcmp(g_sessions[i].token, token) &&
             g_sessions[i].expires > now) {
             rw_strlcpy(user, g_sessions[i].user, usern);
-            g_sessions[i].expires = now + WEB_SESSION_TTL;
+            g_sessions[i].expires = session_expiry(now, ttl);
             ok = 1;
             break;
         }
@@ -1207,6 +1256,91 @@ static void state_snmp(jbuf *b)
     jlit(b, "},");
 }
 
+static void state_cert(jbuf *b, const rw_cert_info *c)
+{
+    jbuf_add(b, "{", 1);
+    json_key(b, "present");
+    jbuf_add(b, c->present ? "true" : "false", c->present ? 4 : 5);
+    jbuf_add(b, ",", 1);
+    json_key(b, "subject"); json_str(b, c->subject); jbuf_add(b, ",", 1);
+    json_key(b, "serial"); json_str(b, c->serial); jbuf_add(b, ",", 1);
+    json_key(b, "notBefore"); json_str(b, c->not_before); jbuf_add(b, ",", 1);
+    json_key(b, "notAfter"); json_str(b, c->not_after); jbuf_add(b, ",", 1);
+    json_key(b, "fingerprint"); json_str(b, c->fingerprint); jbuf_add(b, ",", 1);
+    json_key(b, "keyAlg"); json_str(b, c->key_alg); jbuf_add(b, ",", 1);
+    json_key(b, "keyBits"); jbuf_printf(b, "%d", c->key_bits);
+    jbuf_add(b, "}", 1);
+}
+
+static void state_web(jbuf *b)
+{
+    rw_web *w = &g_cfg.web;
+    rw_cert_info ci;
+
+    memset(&ci, 0, sizeof(ci));
+    if (tls_cert_info(&ci) != 0)
+        memset(&ci, 0, sizeof(ci));
+    jlit(b, "\"web\":{");
+    json_key(b, "httpsEnabled");
+    jbuf_add(b, w->https_enabled ? "true" : "false", w->https_enabled ? 4 : 5);
+    jbuf_add(b, ",", 1);
+    json_key(b, "httpsPort"); jbuf_printf(b, "%d", w->https_port); jbuf_add(b, ",", 1);
+    json_key(b, "redirectHttp");
+    jbuf_add(b, w->redirect_http ? "true" : "false", w->redirect_http ? 4 : 5);
+    jbuf_add(b, ",", 1);
+    json_key(b, "sessionTimeout");
+    jbuf_printf(b, "%d", w->session_timeout);
+    jbuf_add(b, ",", 1);
+    json_key(b, "httpPort"); jbuf_printf(b, "%d", g_web_http_port); jbuf_add(b, ",", 1);
+    json_key(b, "httpsActive");
+    jbuf_add(b, g_https_active ? "true" : "false", g_https_active ? 4 : 5);
+    jbuf_add(b, ",", 1);
+    json_key(b, "certificate");
+    state_cert(b, &ci);
+    jlit(b, "},");
+}
+
+static void state_ssh(jbuf *b)
+{
+    rw_ssh *s = &g_cfg.ssh;
+    int i;
+
+    jlit(b, "\"ssh\":{");
+    json_key(b, "enabled");
+    jbuf_add(b, s->enabled ? "true" : "false", s->enabled ? 4 : 5);
+    jbuf_add(b, ",", 1);
+    json_key(b, "port"); jbuf_printf(b, "%d", s->port); jbuf_add(b, ",", 1);
+    json_key(b, "passwordAuth");
+    jbuf_add(b, s->password_auth ? "true" : "false", s->password_auth ? 4 : 5);
+    jbuf_add(b, ",", 1);
+    json_key(b, "publicKeyAuth");
+    jbuf_add(b, s->public_key_auth ? "true" : "false",
+             s->public_key_auth ? 4 : 5);
+    jbuf_add(b, ",", 1);
+    json_key(b, "active");
+    jbuf_add(b, s->active ? "true" : "false", s->active ? 4 : 5);
+    jbuf_add(b, ",", 1);
+    json_key(b, "hostKeyReady");
+    jbuf_add(b, s->host_key_ready ? "true" : "false", s->host_key_ready ? 4 : 5);
+    jbuf_add(b, ",", 1);
+    json_key(b, "keys"); jbuf_add(b, "[", 1);
+    for (i = 0; i < s->nkeys; i++) {
+        rw_ssh_key *k = &s->keys[i];
+        if (i)
+            jbuf_add(b, ",", 1);
+        jbuf_add(b, "{", 1);
+        json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+        json_key(b, "user"); json_str(b, k->user); jbuf_add(b, ",", 1);
+        json_key(b, "type"); json_str(b, k->type); jbuf_add(b, ",", 1);
+        json_key(b, "key"); json_str(b, k->key); jbuf_add(b, ",", 1);
+        json_key(b, "comment"); json_str(b, k->comment); jbuf_add(b, ",", 1);
+        json_key(b, "disabled");
+        jbuf_add(b, k->disabled ? "true" : "false", k->disabled ? 4 : 5);
+        jbuf_add(b, "}", 1);
+    }
+    jlit(b, "]},");
+}
+
 static void state_backups(jbuf *b)
 {
     rw_backup_info list[RW_MAX_BACKUPS];
@@ -1523,6 +1657,8 @@ static int state_json(jbuf *b, const char *user)
     state_scheduler(b);
     state_netwatch(b);
     state_snmp(b);
+    state_web(b);
+    state_ssh(b);
     state_backups(b);
     state_ntp(b);
     state_addr_lists(b);
@@ -2006,6 +2142,35 @@ static void web_dispatch(int fd, char *req, char *body)
             if_none_match[vlen] = '\0';
         }
     }
+    if (t_tls == NULL) {
+        int redir, hp;
+
+        config_lock();
+        redir = g_cfg.web.redirect_http && g_cfg.web.https_enabled;
+        hp = g_cfg.web.https_port;
+        config_unlock();
+        if (redir) {
+            char hostname[256], loc[700], extra[760];
+            char *colon;
+
+            rw_strlcpy(hostname, host, sizeof(hostname));
+            colon = strrchr(hostname, ':');
+            if (colon != NULL)
+                *colon = '\0';
+            if (hostname[0] == '\0')
+                rw_strlcpy(hostname, "localhost", sizeof(hostname));
+            if (hp == 443)
+                snprintf(loc, sizeof(loc), "https://%s%s", hostname, rawpath);
+            else
+                snprintf(loc, sizeof(loc), "https://%s:%d%s", hostname, hp,
+                         rawpath);
+            snprintf(extra, sizeof(extra), "Location: %s\r\nCache-Control: no-store\r\n",
+                     loc);
+            send_response(fd, 308, "Permanent Redirect", "text/html", extra,
+                          "redirecting to HTTPS\n", 21);
+            return;
+        }
+    }
     if (!strcmp(method, "POST") &&
         !post_is_same_origin(host, origin, referer, sec_fetch_site)) {
         /* Browsers send Origin (or Referer) on cross-site POSTs. Reject
@@ -2157,7 +2322,7 @@ static void web_conn_loop(int fd)
             hdr_end = find_hdr_end(req, len);
             if (hdr_end != NULL || len >= sizeof(req) - 1)
                 break;
-            r = recv(fd, req + len, sizeof(req) - 1 - len, 0);
+            r = web_recv(fd, req + len, sizeof(req) - 1 - len);
             if (r < 0 && errno == EINTR)
                 continue;
             if (r <= 0)
@@ -2180,7 +2345,7 @@ static void web_conn_loop(int fd)
         while ((size_t)(body - req) + (size_t)clen > len) {
             if (len >= sizeof(req) - 1)
                 break;
-            r = recv(fd, req + len, sizeof(req) - 1 - len, 0);
+            r = web_recv(fd, req + len, sizeof(req) - 1 - len);
             if (r < 0 && errno == EINTR)
                 continue;
             if (r <= 0)
@@ -2233,26 +2398,43 @@ static void web_slot_put(void)
     pthread_mutex_unlock(&g_web_active_mu);
 }
 
+/* Serves one accepted connection, optionally wrapping it in TLS 1.3. */
+static void web_conn_serve(int fd, int use_tls)
+{
+    t_tls = NULL;
+    if (use_tls) {
+        rw_tls *t = rw_tls_accept(fd);
+        if (t == NULL)
+            return;
+        t_tls = t;
+    }
+    web_conn_loop(fd);
+    if (t_tls != NULL) {
+        rw_tls_close(t_tls);
+        t_tls = NULL;
+    }
+}
+
 static void *web_conn_thread(void *arg)
 {
-    int fd = (int)(intptr_t)arg;
+    uintptr_t v = (uintptr_t)arg;
+    int fd = (int)(v >> 1);
+    int use_tls = (int)(v & 1);
     struct timeval tv = { WEB_IDLE_TIMEOUT, 0 };
 
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    web_conn_loop(fd);
+    web_conn_serve(fd, use_tls);
+    shutdown(fd, SHUT_RDWR);
     close(fd);
     web_slot_put();
     return NULL;
 }
 
-static int g_web_port = WEB_PORT;
-static char g_web_bind[64] = "";
-
 void web_set_port(int port)
 {
     if (port >= 1 && port <= 65535)
-        g_web_port = port;
+        g_web_http_port = port;
 }
 
 void web_set_bind(const char *addr)
@@ -2261,18 +2443,14 @@ void web_set_bind(const char *addr)
         rw_strlcpy(g_web_bind, addr, sizeof(g_web_bind));
 }
 
-static void *web_thread(void *arg)
+static int web_listen(int port)
 {
     struct sockaddr_in addr;
-    int fd;
-    int one = 1;
+    int fd, one = 1;
 
-    (void)arg;
     fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        rw_log(2, "web", "cannot create socket: %s", strerror(errno));
-        return NULL;
-    }
+    if (fd < 0)
+        return -1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -2282,44 +2460,134 @@ static void *web_thread(void *arg)
         rw_log(2, "web", "bad bind address %s, using any", g_web_bind);
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
     }
-    addr.sin_port = htons((uint16_t)g_web_port);
+    addr.sin_port = htons((uint16_t)port);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
         listen(fd, 32) != 0) {
-        rw_log(2, "web", "cannot listen on TCP %d: %s", g_web_port,
-               strerror(errno));
         close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void web_handle_accept(int lfd, int use_tls)
+{
+    struct sockaddr_in from;
+    socklen_t flen = sizeof(from);
+    int c = accept(lfd, (struct sockaddr *)&from, &flen);
+
+    if (c < 0)
+        return;
+    if (web_slot_take()) {
+        pthread_t th;
+        uintptr_t arg = ((uintptr_t)(unsigned)c << 1) | (uintptr_t)(use_tls ? 1 : 0);
+        if (pthread_create(&th, NULL, web_conn_thread, (void *)arg) == 0) {
+            pthread_detach(th);
+            return;
+        }
+        web_slot_put();
+    }
+    /* Connection limit reached: serve this one inline rather than dropping
+     * it. */
+    {
+        struct timeval tv = { WEB_IDLE_TIMEOUT, 0 };
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        web_conn_serve(c, use_tls);
+        close(c);
+    }
+}
+
+static void *web_thread(void *arg)
+{
+    int fd;
+
+    (void)arg;
+    fd = web_listen(g_web_http_port);
+    if (fd < 0) {
+        rw_log(2, "web", "cannot listen on TCP %d: %s", g_web_http_port,
+               strerror(errno));
         return NULL;
     }
-    rw_log(0, "web", "management UI listening on TCP %d", g_web_port);
+    rw_log(0, "web", "management UI listening on TCP %d", g_web_http_port);
     for (;;) {
-        struct sockaddr_in from;
-        socklen_t flen = sizeof(from);
-        int c = accept(fd, (struct sockaddr *)&from, &flen);
-        if (c < 0) {
-            if (errno == EINTR)
-                continue;
-            break;
-        }
-        if (web_slot_take()) {
-            pthread_t th;
-            if (pthread_create(&th, NULL, web_conn_thread,
-                               (void *)(intptr_t)c) == 0) {
-                pthread_detach(th);
-                continue;
-            }
-            web_slot_put();
-        }
-        /* Connection limit reached: serve this one inline rather than
-         * dropping it. */
-        {
-            struct timeval tv = { WEB_IDLE_TIMEOUT, 0 };
-            setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-            web_conn_loop(c);
-            close(c);
-        }
+        struct pollfd pfd;
+
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 500) > 0 && (pfd.revents & POLLIN))
+            web_handle_accept(fd, 0);
     }
     close(fd);
+    return NULL;
+}
+
+/* Supervises the HTTPS listener: follows /system web settings at runtime
+ * (enable/disable, port changes) and reloads the certificate for new
+ * connections. */
+static void *web_https_thread(void *arg)
+{
+    int fd = -1, bound_port = 0, failed_port = 0;
+
+    (void)arg;
+    for (;;) {
+        int want, port;
+
+        config_lock();
+        want = g_cfg.web.https_enabled;
+        port = g_cfg.web.https_port;
+        config_unlock();
+        if (!want || port < 1 || port > 65535) {
+            if (fd >= 0) {
+                close(fd);
+                fd = -1;
+                bound_port = 0;
+                g_https_active = 0;
+                rw_log(0, "web", "HTTPS management UI stopped");
+            }
+            failed_port = 0;
+            usleep(250000);
+            continue;
+        }
+        if (fd < 0 || port != bound_port) {
+            if (fd >= 0) {
+                close(fd);
+                fd = -1;
+                bound_port = 0;
+                g_https_active = 0;
+            }
+            if (tls_cert_ensure() != 0) {
+                rw_log(2, "web", "cannot load or generate the TLS certificate");
+                usleep(1000000);
+                continue;
+            }
+            fd = web_listen(port);
+            if (fd < 0) {
+                if (failed_port != port) {
+                    rw_log(2, "web", "cannot listen on TCP %d (HTTPS): %s",
+                           port, strerror(errno));
+                    failed_port = port;
+                }
+                usleep(1000000);
+                continue;
+            }
+            failed_port = 0;
+            bound_port = port;
+            g_web_https_port = port;
+            g_https_active = 1;
+            rw_log(0, "web",
+                   "HTTPS management UI listening on TCP %d (TLS 1.3)", port);
+        }
+        {
+            struct pollfd pfd;
+
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            if (poll(&pfd, 1, 300) > 0 && (pfd.revents & POLLIN))
+                web_handle_accept(fd, 1);
+        }
+    }
     return NULL;
 }
 
@@ -2331,4 +2599,8 @@ void web_start(void)
         pthread_detach(t);
     else
         rw_log(2, "web", "cannot start web thread");
+    if (pthread_create(&t, NULL, web_https_thread, NULL) == 0)
+        pthread_detach(t);
+    else
+        rw_log(2, "web", "cannot start HTTPS thread");
 }

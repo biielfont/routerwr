@@ -275,6 +275,77 @@ int rw_random_bytes(void *buf, size_t n)
     return 0;
 }
 
+int rw_b64_encode(const uint8_t *in, size_t n, char *out, size_t outn)
+{
+    static const char tab[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t i, o = 0;
+
+    if (outn == 0)
+        return -1;
+    for (i = 0; i < n; i += 3) {
+        size_t rem = n - i;
+        uint32_t v = (uint32_t)in[i] << 16;
+
+        if (rem > 1)
+            v |= (uint32_t)in[i + 1] << 8;
+        if (rem > 2)
+            v |= in[i + 2];
+        if (o + 4 >= outn)
+            return -1;
+        out[o++] = tab[(v >> 18) & 63];
+        out[o++] = tab[(v >> 12) & 63];
+        out[o++] = rem > 1 ? tab[(v >> 6) & 63] : '=';
+        out[o++] = rem > 2 ? tab[v & 63] : '=';
+    }
+    out[o] = '\0';
+    return (int)o;
+}
+
+static int b64val(char c)
+{
+    if (c >= 'A' && c <= 'Z')
+        return c - 'A';
+    if (c >= 'a' && c <= 'z')
+        return c - 'a' + 26;
+    if (c >= '0' && c <= '9')
+        return c - '0' + 52;
+    if (c == '+')
+        return 62;
+    if (c == '/')
+        return 63;
+    return -1;
+}
+
+int rw_b64_decode(const char *in, size_t inlen, uint8_t *out, size_t outn)
+{
+    uint32_t acc = 0;
+    int bits = 0;
+    size_t i, o = 0;
+
+    for (i = 0; i < inlen; i++) {
+        char c = in[i];
+        int v;
+
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+            continue;
+        if (c == '=')
+            break;
+        v = b64val(c);
+        if (v < 0)
+            return -1;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (o >= outn)
+                return -1;
+            out[o++] = (uint8_t)((acc >> bits) & 0xff);
+        }
+    }
+    return (int)o;
+}
+
 int rw_parse_ipv4(const char *s, uint32_t *out)
 {
     struct in_addr a;

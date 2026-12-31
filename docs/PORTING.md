@@ -53,14 +53,22 @@ sudo sh scripts/install.sh --uninstall
 
 `--service` activa el acceso a hardware (netlink, iptables, sysctls) sin exigir
 PID 1 — hay que lanzarlo como root — y arranca lo mismo que en PID 1: firewall,
-interfaces, rutas, licencia, DHCP, DNS, NTP, scheduler, netwatch, SNMP y web.
-La configuración vive en `/etc/routerwr.conf` y el log en
-`/var/log/routerwr.log`. `scripts/routerwr.service` es la unidad systemd de
-referencia (admite `NetworkNamespacePath=/run/netns/routerwr` para no tocar la
-red del host). Sin systemd/OpenRC el instalador deja el comando manual.
+interfaces, rutas, licencia, DHCP, DNS, NTP, scheduler, netwatch, SNMP, web
+(HTTP + HTTPS) y SSH (si está habilitado). La configuración vive en
+`/etc/routerwr.conf` y el log en `/var/log/routerwr.log`.
+`scripts/routerwr.service` es la unidad systemd de referencia (admite
+`NetworkNamespacePath=/run/netns/routerwr` para no tocar la red del host). Sin
+systemd/OpenRC el instalador deja el comando manual.
 
-La web escucha por defecto en TCP 80 (todas las direcciones); `--web-port` y
-`--web-bind` permiten cambiarlo sin tocar el código ni la configuración.
+La web escucha por defecto en TCP 80 (todas las direcciones) y HTTPS en TCP 443
+con un certificado autofirmado ECDSA P-256 propio generado en
+`etc/routerwr-tls.crt`/`.key` (clave 0600); el SSH escucha en TCP 22 solo si se
+habilita con `/system ssh set enabled=yes` (host key ECDSA P-256 en
+`etc/routerwr-ssh-host.key`). `--web-port` y `--web-bind` cambian el puerto y la
+dirección del HTTP; HTTPS, SSH, redirect y expiración de sesión se configuran
+en caliente con `/system web set` y `/system ssh set` sin tocar el código. TLS
+y SSH son C puro dentro del binario: no necesitan OpenSSL, libssh ni ningún
+demonio externo en la placa.
 
 ## Contrato de hardware
 

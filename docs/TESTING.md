@@ -3,6 +3,115 @@
 > La revocación de licencias se eliminó por completo en v0.17.0; las
 > menciones de entradas anteriores se retiraron al quitar la función.
 
+## 2026-12-31 — v0.30.0: HTTPS/TLS en la web y servidor SSH
+
+**Cambios probados**
+
+- **Criptografía propia (`src/crypto.c`/`.h`, `src/util.c`/`.h`, `src/rsa.c`/`.h`)**:
+  SHA-512, HMAC-SHA256, HKDF, AES-128 CTR/GCM, X25519, Ed25519, P-256 ECDSA
+  sign/verify y comparación en tiempo constante en C puro sin dependencias;
+  `rw_random_bytes()` y base64 en `util.c`; verificación RSA generalizada a
+  claves de 2048–4096 bits (`BN_LIMBS 128`). `src/tls.c`/`.h`: TLS 1.3
+  (`TLS_AES_128_GCM_SHA256`, X25519 con HelloRetryRequest, HKDF-SHA256,
+  certificado autofirmado ECDSA P-256 `ecdsa_secp256r1_sha256`,
+  Finished/CertificateVerify), PEM y gestión del certificado.
+- **Web HTTPS (`src/web.c`, `src/config.h`/`.c`, `web/app.js`)**: estado TLS
+  thread-local, `web_conn_serve(fd, use_tls)`, `web_https_thread` supervisora
+  que sigue en caliente `config.web.https_enabled/https_port` y llama a
+  `tls_cert_ensure()` (`etc/routerwr-tls.crt`/`.key`, clave 0600, logs
+  `generated self-signed ECDSA P-256 TLS certificate` /
+  `regenerated self-signed TLS certificate`); HTTP 80 sigue activo y con
+  `redirect-http=yes` responde 308 a la URL HTTPS. HTTPS activo por defecto en
+  TCP 443 (`RW_WEB_HTTPS_PORT`), `session-timeout` configurable (`never` o
+  duración; `session_expiry()` y expiración evaluada en cada `session_check`).
+  `/api/state` añade `web` (`httpsEnabled`, `httpsPort`, `redirectHttp`,
+  `sessionTimeout`, `httpPort`, `httpsActive`, `certificate{present,subject,
+  serial,notBefore,notAfter,fingerprint,keyAlg,keyBits}`) y `ssh`.
+  CLI `/system web print|set|certificate print|add` (`M_SYSTEM_WEB`,
+  `M_SYSTEM_WEB_CERT`); `set` sobre `certificate` regenera en vivo e imprime
+  `certificate regenerated: <fp>`.
+- **SSH (`src/ssh.c`/`.h`, `src/services.c`, `src/config.h`/`.c`)**:
+  `SSH-2.0-RouterWR_<ver>` (`ssh-keyscan` lo lee), KEX
+  `curve25519-sha256[@libssh.org]`, host key ECDSA P-256 persistente en
+  `etc/routerwr-ssh-host.key` (hex 64, 0600), `aes128-ctr` + `hmac-sha2-256`
+  (encrypt-and-MAC), EXT_INFO `server-sig-algs`, userauth `password`
+  (`config_check_password` y usuario no `disabled`) y `publickey`
+  (`ssh-ed25519`, `ecdsa-sha2-nistp256`, `ssh-rsa` con firma `rsa-sha2-256`),
+  máximo 8 intentos, canal `session` (`pty-req`/`env`/`window-change`,
+  `shell` con `cli_term_create(user,0,1)` + `cli_io_lock`, `exec` con memfd
+  32768 B), rekey por KEXINIT, máximo 8 conexiones, timeout de handshake 60 s;
+  `exec` denegado al grupo `read` (`permission denied: read-only user`) pero
+  el shell funciona. `ssh_thread` sigue `enabled/port` en caliente;
+  `ssh_start()` se llama desde `services_start()`. CLI `/system ssh
+  print|set|key add|set|remove|print|enable|disable` (`M_SYSTEM_SSH`,
+  `M_SYSTEM_SSH_KEY`); `add_ssh_key` acepta `type base64 [comment]` en `key=` y
+  exporta RSA como `type="ssh-rsa"`; errores `key already exists`,
+  `malformed public key`, `no such user`, type mismatch, `no such SSH key`.
+- **UI web (System → Web y System → SSH)**: `renderWeb()` (HTTPS enable, puerto,
+  redirect, session timeout, estado HTTP/HTTPS, versión TLS, datos del
+  certificado y botón Regenerate) y `renderSsh()` (enabled, puerto,
+  password/public-key auth, estado, host key, tabla de claves con
+  New/Enable/Disable/Remove), formulario `ssh-key` en `addFormDef`, ramas
+  `web-set`/`ssh-set`/`ssh-key-add` en `handleForm`, entradas en `MENU`,
+  `ALIASES` y `SEARCH_INDEX`, y refresco de solo los textos de estado en
+  `pollTraffic`. `web_assets.c` regenerado con `scripts/mkweb.py`;
+  `node --check web/app.js` OK.
+
+**Pruebas**
+
+- **`tests/tls_ssh_selftest.py` (nuevo)**: **61 PASS / 0 SKIP / 0 FAIL** con
+  `routerwr-host` compilado con `-DRW_LICENSE_TEST_KEY` en `ROUTERWR_ROOT`
+  temporal: defaults y errores de `/system web`/`/system ssh` por CLI, `set`
+  persistente, claves add/print/disable/enable y todos los errores anteriores,
+  `certificate add/print` y ficheros 0600, export/import (incluido
+  `disabled=yes comment=...` con `type="ssh-rsa"`), arranque `--service
+  --web-port --web-bind 127.0.0.1`, handshake TLS 1.3 por HTTPS y huella servida
+  == CLI, `GET /login` HTTPS, login HTTPS + cookie, `/api/state` con bloques
+  `web`/`certificate`/`ssh`, redirect 308 y vuelta a 200, `session-timeout=2s`
+  expira la cookie y `never` no expira, regeneración de certificado en vivo
+  (huella servida/state/CLI nueva, serial nuevo, clave 0600), HTTPS
+  disable/enable en caliente (API por HTTP cuando HTTPS está apagado), host key
+  0600 de 64 hex, `ssh-keyscan` con `SSH-2.0-RouterWR_0.30.0`, login OpenSSH con
+  claves ed25519/ecdsa/rsa, `public-key-auth=no` rechaza y `=yes` restaura,
+  clave deshabilitada rechaza y re-habilitada funciona, rekey OpenSSH
+  `RekeyLimit=512` en exec (`newkeys >= 3`) y en shell (`newkeys >= 4`, dos
+  identidades) con la misma host key, SSH disable/enable en caliente (conexión
+  rechazada), paramiko: password OK, password mala rechazada, `op` (grupo
+  `read`) exec denegado rc 1 y shell print OK, `password-auth=no` rechaza y
+  `=yes` restaura, y log con `HTTPS management UI listening on TCP <p>`,
+  `SSH server listening on TCP <p>`, `ssh user admin logged in`,
+  `regenerated self-signed TLS certificate` y `SSH server stopped`.
+  (Diagnóstico durante la prueba: con umbrales de rekey extremos
+  `REKEY_PACKETS=2/3` el cliente paramiko se bloquea en su propio hilo lector
+  al recibir `CHANNEL_CLOSE`; no es un fallo del servidor — el rekey se
+  verificó con OpenSSH `RekeyLimit=512` en shell y exec.)
+- **UI web con Chrome headless 1440×900** (CDP sobre HTTPS, certificado
+  autofirmado ignorado): **24 PASS / 0 FAIL**, sin errores de consola ni
+  excepciones: login HTTPS, System → Web muestra ajustes y certificado (huella
+  de 64 hex, Subject/Serial/Not Before/Not After/Key/Fingerprint), `web-set`
+  aplica `redirect-http=yes` y lo quita, botón Regenerate cambia la huella,
+  puerto inválido `70000` se rechaza con toast de error y la config no cambia,
+  System → SSH muestra ajustes y 3 claves con botones Disable/Remove, el
+  formulario New SSH Key lista usuarios y añade la 4.ª clave (`ui-extra`,
+  `ssh-ed25519`), Disable/Enable/Remove por fila, `ssh-set` apaga y enciende el
+  servidor en caliente (estado `stopped`/`running`), alterna password/public-key
+  auth, y la búsqueda encuentra SSH y Web. Capturas nuevas:
+  `docs/screenshots/12-system-web.png` y `docs/screenshots/13-system-ssh.png`.
+- **Regresión completa (build v0.30.0)**:
+  `sh scripts/build.sh` rc=0, `sh scripts/build-arch.sh` rc=0 (7 binarios +
+  7 `.rw` + initramfs), `tests/test_host.py` **435 PASS**,
+  `tests/snmp_selftest.py` 15/0, `tests/ipv6_selftest.py` 68/0/1,
+  `tests/ipv6_phase2_selftest.py` 131/0/1, `tests/dns_selftest.py` 66/0,
+  `tests/dhcp_selftest.py` 64/0, `tests/arch_selftest.py` 48/0,
+  `scripts/qemu-demo.py` **309 PASS / 0 FAIL**, `tools/license.py selftest` ok,
+  `node --check web/app.js` OK; sin procesos `routerwr-host`/QEMU residuales.
+- **ISO instalador y persistencia (regresión)**: `sh scripts/mkimage-x86.sh`
+  rc=0 (`out/routerwr-x86_64.iso` 70 785 024 B, initramfs instalador
+  32 211 328 B, initramfs sistema 7 955 619 B) y `tests/image_selftest.py`
+  **28 PASS / 0 FAIL** (14 BIOS + 14 UEFI con el binario v0.30.0: instalación
+  en disco virtual, arranque de disco, login web/estado/DHCP/CLI, cambio de
+  identidad y contraseña, `/system reboot` y persistencia).
+
 ## 2026-12-30 — v0.29.0: ISO instalador con disco persistente, login vacío rechazado y release solo `.rw`
 
 **Cambios probados**

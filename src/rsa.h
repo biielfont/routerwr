@@ -4,7 +4,7 @@
 #include <stddef.h>
 
 /* Verify an RSA PKCS#1 v1.5 SHA-256 signature.
- * n_be is the big-endian modulus (k bytes, k must be 256), e the public
+ * n_be is the big-endian modulus (k bytes, 2048 to 4096 bit keys), e the public
  * exponent, msg/msglen the signed bytes and sig/siglen the signature.
  * Returns 1 when valid, 0 otherwise. */
 int rw_rsa_verify_sha256(const unsigned char *n_be, int k, unsigned long e,

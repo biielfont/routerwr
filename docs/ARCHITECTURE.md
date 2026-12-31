@@ -210,9 +210,17 @@ traducen con la HAL.
 
 ### Interfaz web (`src/web.c` y `web/`)
 
-`web_start()` crea un hilo POSIX que escucha en TCP 80. El servidor HTTP es
-propio y pequeño: atiende una conexión cada vez, con tiempos límite de lectura
-y escritura.
+`web_start()` lanza dos hilos: `web_thread` escucha en TCP 80 y
+`web_https_thread` supervisa el servidor TLS: sigue en caliente
+`config.web.https_enabled` y `https_port` (443 por defecto), llama a
+`tls_cert_ensure()` para generar o cargar el certificado autofirmado
+ECDSA P-256 en `etc/routerwr-tls.crt`/`.key` (clave 0600) y escucha con
+`rw_tls_accept()`. El servidor HTTP/HTTPS es propio y pequeño: un hilo por
+conexión (máximo 16, fallback inline), keep-alive, ETag/304 y tiempos límite
+de lectura/escritura; `web_conn_serve(fd, use_tls)` atiende cada conexión con
+o sin TLS. Con `redirect-http=yes`, una petición HTTP normal responde 308 a la
+URL HTTPS. Las sesiones tienen TTL configurable (`session-timeout`); la
+expiración se comprueba en cada petición.
 
 - **Login**: valida contra los usuarios de RouterWR con
   `config_check_password()`. Crea una sesión y envía la cookie `rw_sid` con
@@ -248,15 +256,44 @@ y escritura.
   CHR; `login.html`, `index.html`, `app.js`, la API y la lógica son propios de
   RouterWR. El menú contiene solo funciones reales: Search, Interfaces, Bridge,
   IP (ARP, Addresses, DHCP Client, DHCP Server, DNS, Firewall, Pool, Routes),
-  System (Export, Identity, NTP Client, Password, Resources, Users), Log y Tools
-  (Ping). Las pantallas usan solo pestañas, columnas, campos y botones con
-  backend: Interfaces (Interface/Ethernet/VLAN), Bridge (Bridge/Ports), DNS
+  System (Backup, Export, Identity, License, Logging, NTP Client, NTP Server,
+  Password, Resources, Scheduler, SNMP, SSH, Update, Users, Web), Log y Tools
+  (Ping, Traceroute, DNS Lookup, Wake-on-LAN, Netwatch). Las pantallas usan solo
+  pestañas, columnas, campos y botones con backend: Interfaces (Interface/Ethernet/VLAN), Bridge (Bridge/Ports), DNS
   Settings/Static/Cache, DHCP Server (DHCP/Networks/Leases), Firewall (Filter
   Rules/NAT/Address Lists), Users, Log, Quick Set, Ping, System y Terminal. No hay menús ni
   pestañas vacías. Las rutas usan `#pagina/pestana` para enlazar cada pestaña.
 
 El servidor web usa el mismo modelo de configuración y la misma HAL que la
 consola: no tiene nombres de placa ni rutas de plataforma cableadas.
+
+### Criptografía, TLS y SSH (`src/crypto.c`, `src/tls.c`, `src/ssh.c`)
+
+Todo es C puro y estático, sin OpenSSL ni librerías externas:
+
+- **`crypto.c`**: SHA-512, HMAC-SHA256, HKDF, AES-128 CTR y GCM, X25519,
+  Ed25519, P-256 ECDSA (firma y verificación) y comparación en tiempo
+  constante (`rw_ct_equal`). `rsa.c` verifica RSA PKCS#1 v1.5 SHA-256 de 2048
+  a 4096 bits. `util.c` aporta `rw_random_bytes()` (`getrandom`/`/dev/urandom`)
+  y base64.
+- **`tls.c`**: servidor TLS 1.3 con `TLS_AES_128_GCM_SHA256`, X25519 con
+  HelloRetryRequest, agenda de claves HKDF-SHA256, certificado autofirmado
+  ECDSA P-256 (`ecdsa_secp256r1_sha256`), Finished/CertificateVerify, PEM y
+  gestión del certificado en `etc/routerwr-tls.crt`/`.key`.
+- **`ssh.c`**: servidor SSH-2 (`SSH-2.0-RouterWR_<ver>`) con KEX
+  `curve25519-sha256[@libssh.org]`, host key ECDSA P-256 persistente en
+  `etc/routerwr-ssh-host.key` (hex 64, 0600), `aes128-ctr` + `hmac-sha2-256`
+  (encrypt-and-MAC, MAC sobre `seq || paquete plano`), EXT_INFO
+  `server-sig-algs`, userauth `password` (usuarios de RouterWR, no
+  deshabilitados) y `publickey` (`ssh-ed25519`, `ecdsa-sha2-nistp256`,
+  `ssh-rsa` con firma `rsa-sha2-256`), máximo 8 intentos, canal `session`
+  (`pty-req`/`env`/`window-change`, `shell` con el terminal ANSI compartido
+  `cli_term_create()` + `cli_io_lock`, `exec` con `memfd` de 32768 B),
+  rekey por KEXINIT, máximo 8 conexiones simultáneas y timeout de handshake
+  de 60 s. El grupo `read` puede abrir shell pero `exec` se rechaza con
+  `permission denied: read-only user`. `ssh_thread` sigue en caliente
+  `config.ssh.enabled`/`port` (por defecto deshabilitado, puerto 22) y
+  `services_start()` lanza `ssh_start()`.
 
 ## Arranque como PID 1
 
@@ -330,7 +367,7 @@ incrustada. El paquete `.rw` es un contenedor propio:
 ```text
 RWRW1
 asset=routerwr-x86_64.rw
-version=0.29.0
+version=0.30.0
 arch=x86_64
 size=<bytes del payload>
 sha256=<sha256 del payload>
@@ -439,9 +476,17 @@ habla con el mismo modelo de configuración protegido por `g_cfg_mutex`.
 
 ## Seguridad
 
-- La contraseña se guarda con sal y SHA-256. Para producción hay que migrar a
-  PBKDF2/scrypt/argon2 y añadir bloqueo por intentos.
-- La administración está disponible por consola serie y por HTTP en TCP 80.
-  No hay SSH ni HTTPS. La API HTTP usa la sesión por cookie del login web.
-- La contraseña viaja sin cifrar por HTTP; no se debe exponer TCP 80 a una red
-  no confiable hasta añadir HTTPS.
+- La contraseña se guarda con sal y SHA-256 iterado (2000 rondas). Para
+  producción hay que migrar a PBKDF2/scrypt/argon2 y añadir bloqueo por
+  intentos en consola.
+- La administración está disponible por consola serie, por la web con HTTPS
+  (TLS 1.3, certificado autofirmado ECDSA P-256 propio, HTTPS en 443 activo
+  por defecto) y por SSH (deshabilitado por defecto; contraseña o clave
+  pública). La API usa la sesión por cookie del login web, con TTL
+  configurable.
+- HTTP en TCP 80 sigue activo para compatibilidad; con `redirect-http=yes`
+  responde 308 a HTTPS. No se debe exponer TCP 80 a una red no confiable sin
+  activar el redirect.
+- El certificado autofirmado no valida contra una CA: el navegador muestra un
+  aviso hasta instalar un certificado propio en `etc/routerwr-tls.crt`/`.key`.
+  El host key de SSH es ECDSA P-256 y persiste en `etc/routerwr-ssh-host.key`.

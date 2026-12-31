@@ -7,7 +7,7 @@ RouterWR es un sistema de router **propio**, con una consola y un modelo de
 configuración inspirados en RouterOS. No contiene código de MikroTik y no
 necesita licencia de MikroTik.
 
-> **Estado real:** es una **base funcional v0.29**, no un clon completo de
+> **Estado real:** es una **base funcional v0.30**, no un clon completo de
 > RouterOS. La consola, la configuración, las interfaces, las direcciones IPv4
 > e **IPv6 dual-stack real** (fase 1: direcciones y rutas IPv6 en el kernel por
 > netlink, vecinos NDP y firewall IPv6; fase 2: `ping` IPv6,
@@ -23,16 +23,20 @@ necesita licencia de MikroTik.
 > caché y registros estáticos, el cliente y el servidor NTP (IPv4/IPv6), el logging configurable con
 > syslog UDP, el scheduler, el backup/restore real, Netwatch, el agente SNMP
 > v2c, las **licencias firmadas con RSA-2048 ligadas al hardware**, las
-> **actualizaciones .rw desde los releases de GitHub con verificación SHA-256**
-> y una **interfaz web de gestión en TCP 80 que es una copia visual exacta de
-> WebFig 7.17** ya funcionan. El **mismo código se compila para siete
+> **actualizaciones .rw desde los releases de GitHub con verificación SHA-256**,
+> **HTTPS con TLS 1.3** (certificado autofirmado ECDSA P-256 propio, sin
+> dependencias externas), un **servidor SSH** (contraseña y clave pública
+> ed25519/ecdsa/rsa, shell del CLI, `exec`, rekey) y una **interfaz web de
+> gestión (HTTP 80 + HTTPS 443) que es una copia visual exacta de WebFig 7.17**
+> ya funcionan. El **mismo código se compila para siete
 > arquitecturas** (x86_64, MIPS BE, ARM64, ARMhf, i686, RISC-V y PowerPC) y
 > puede correr como `init` (PID 1) o como **servicio (`--service`) en cualquier
 > Linux**; además se publica una **ISO instalador x86_64** arrancable en BIOS y
 > UEFI que instala RouterWR en disco con configuración persistente entre
 > reinicios (pensada para virtualizar o instalar en PCs/routers x64). Winbox,
-> HTTPS, VPN y una API REST completa son los siguientes bloques. La tabla
-> exacta está en [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+> VPN (WireGuard), persistencia de leases y una API REST completa son los
+> siguientes bloques. La tabla exacta está en
+> [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 Probado en **QEMU Malta, MIPS big-endian** con el kernel Linux 5.6.3 que ya usa
 el proyecto del ED500, los binarios de las otras seis arquitecturas en
@@ -55,10 +59,13 @@ python3 tests/image_selftest.py       # instala en disco virtual y valida persis
 ```
 
 - `--service` arranca firewall, interfaces, rutas, licencia, DHCP, DNS, NTP,
-  scheduler, netwatch, SNMP y web sin ser PID 1 (systemd, OpenRC, contenedor,
-  VM). Requiere root para tocar la red.
+  scheduler, netwatch, SNMP, web (HTTP + HTTPS) y SSH (si está habilitado) sin
+  ser PID 1 (systemd, OpenRC, contenedor, VM). Requiere root para tocar la red.
 - `--web-port` / `--web-bind` cambian el puerto (80 por defecto) y la dirección
-  de escucha de la web.
+  de escucha de la web. HTTPS escucha en 443 por defecto y SSH en 22 si se
+  habilita; se configuran en caliente con `/system web set https-enabled=yes
+  https-port=443 redirect-http=no session-timeout=1h` y `/system ssh set
+  enabled=yes port=22 password-auth=yes public-key-auth=yes`.
 - El auto-actualizador elige el paquete `.rw` de la arquitectura en ejecución
   (`routerwr-arm64.rw`, `routerwr-armhf.rw`, `routerwr-i686.rw`,
   `routerwr-riscv64.rw`, `routerwr-powerpc.rw`, `routerwr-mips.rw`,
@@ -390,7 +397,7 @@ python3 scripts/qemu-demo.py
 El registro de la consola queda en `out/qemu-demo.log`; las pruebas de red
 escriben `out/qemu-net-demo-tap.log`, `out/qemu-net-demo-socket.log` y
 `out/qemu-multiwan-demo.log`. Resultado actual: **309 PASS, 0 FAIL**
-(v0.29.0, 2026-12-30), incluyendo actualizaciones `.rw` firmadas y rechazo de
+(v0.30.0, 2026-12-31), incluyendo actualizaciones `.rw` firmadas y rechazo de
 paquetes manipulados o con identidad incorrecta, login web/consola con usuario
 vacío rechazado (sin prefill `admin`), `connection-state` en
 filtros, reserva DHCP estática entregada a un cliente real fuera del pool,
@@ -412,9 +419,15 @@ netlink), `tests/ipv6_phase2_selftest.py` (131 checks en `unshare -n`: ping
 IPv6, RA real capturado con RDNSS/DNSSL, DHCPv6 cliente y servidor,
 `check-gateway=ping` y NAT66), `tests/dns_selftest.py` (66 checks: DNS
 IPv4/IPv6 UDP/TCP, PTR/SRV, upstream IPv6, `allow-remote-requests` con cliente
-en otro netns y servidor NTPv4) y `tests/dhcp_selftest.py` (64 checks en
+en otro netns y servidor NTPv4), `tests/dhcp_selftest.py` (64 checks en
 `unshare -n`: opciones personalizadas, option sets, emisión en Offer/Ack,
-relay cliente→servidor y vuelta, web).
+relay cliente→servidor y vuelta, web) y `tests/tls_ssh_selftest.py`
+(**61 PASS**: HTTPS TLS 1.3 con certificado propio, huella, login y cookie
+HTTPS, redirect 308, TTL de sesión, regeneración de certificado y HTTPS
+on/off en caliente; SSH con host key persistente, `ssh-keyscan`, login OpenSSH
+con claves ed25519/ecdsa/rsa, public-key-auth on/off, clave deshabilitada,
+rekey `RekeyLimit=512` en exec y shell, SSH on/off en caliente, paramiko
+password y grupo `read`, logs).
 
 La prueba de red crea un puente temporal en el host con dos TAP y conecta dos
 QEMU Malta: RouterWR y un cliente BusyBox real (`udhcpc`, `ping`, `nslookup`,
@@ -499,7 +512,12 @@ reflejan el estado real del router:
   importar clave y quitar), NTP Client (Enabled, Servers, Status, Synced, Synced Server,
   Synced Stratum, Last Sync), NTP Server (Enabled, Status, Port, Stratum,
   Requests Served, Time Source), Password (New/Confirm), Resources (uptime,
-  memoria, CPU, disco, arquitectura, placa, versión) y Update (versión
+  memoria, CPU, disco, arquitectura, placa, versión), SSH (Enabled, Port,
+  Password Authentication, Public Key Authentication, Status, Host Key y
+  Authorized Keys con New / Enable / Disable / Remove), Web (HTTPS Enabled,
+  HTTPS Port, Redirect HTTP to HTTPS, Session Timeout, HTTP Port, HTTPS
+  Status, certificado con Subject/Serial/Not Before/Not After/Key/Fingerprint
+  SHA-256 y botón Regenerate) y Update (versión
   instalada, última disponible, estado, staged, "Updates: Free for everyone" y
   check-for-updates / install).
 - **Terminal**: consola web con salida real de comandos e historial.
@@ -519,6 +537,8 @@ Validada en Chromium real a 1440x900 contra RouterWR en QEMU:
 - [Firewall: Address Lists](docs/screenshots/09-firewall-address-lists.png)
 - [Firewall: NAT](docs/screenshots/10-firewall-nat.png)
 - [IP → Routes](docs/screenshots/11-ip-routes.png)
+- [System → Web](docs/screenshots/12-system-web.png)
+- [System → SSH](docs/screenshots/13-system-ssh.png)
 
 En QEMU se accede con `hostfwd` a TCP 80:
 

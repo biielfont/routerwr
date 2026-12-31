@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define RW_VERSION "0.29.0"
+#define RW_VERSION "0.30.0"
 #define RW_NAME "RouterWR"
 #define RW_BUILD_DATE "2026-12-30"
 
@@ -36,6 +36,11 @@ void rw_fsync_parent(const char *path);
 int rw_mkdir_p(const char *path, int mode);
 int rw_file_exists(const char *path);
 int rw_random_bytes(void *buf, size_t n);
+/* Standard base64. Encode returns the number of characters written (without
+ * the terminator) or -1; decode ignores whitespace and '=', returns the
+ * number of decoded bytes or -1. */
+int rw_b64_encode(const uint8_t *in, size_t n, char *out, size_t outn);
+int rw_b64_decode(const char *in, size_t inlen, uint8_t *out, size_t outn);
 uint32_t rw_crc32(const void *data, size_t len);
 int rw_run(char *const argv[], char *out, size_t outn);
 /* Like rw_run, but executes the exact path with an explicit argv[0] (used by

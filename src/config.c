@@ -389,6 +389,24 @@ static void config_snmp_defaults(void)
     rw_strlcpy(g_cfg.snmp.community, "public", sizeof(g_cfg.snmp.community));
 }
 
+static void config_web_defaults(void)
+{
+    memset(&g_cfg.web, 0, sizeof(g_cfg.web));
+    g_cfg.web.https_enabled = 1;
+    g_cfg.web.https_port = RW_WEB_HTTPS_PORT;
+    g_cfg.web.redirect_http = 0;
+    g_cfg.web.session_timeout = RW_WEB_SESSION_TTL;
+}
+
+static void config_ssh_defaults(void)
+{
+    memset(&g_cfg.ssh, 0, sizeof(g_cfg.ssh));
+    g_cfg.ssh.enabled = 0;
+    g_cfg.ssh.port = RW_SSH_PORT;
+    g_cfg.ssh.password_auth = 1;
+    g_cfg.ssh.public_key_auth = 1;
+}
+
 static void reset_keep_physical(void)
 {
     int i;
@@ -437,6 +455,8 @@ static void reset_keep_physical(void)
     g_cfg.nnetwatch = 0;
     memset(g_cfg.netwatch, 0, sizeof(g_cfg.netwatch));
     config_snmp_defaults();
+    config_web_defaults();
+    config_ssh_defaults();
     memset(&g_cfg.ntp, 0, sizeof(g_cfg.ntp));
     rw_strlcpy(g_cfg.ntp.status, "disabled", sizeof(g_cfg.ntp.status));
     memset(&g_cfg.dns, 0, sizeof(g_cfg.dns));
@@ -540,6 +560,8 @@ void config_init_defaults(void)
     memset(&g_cfg, 0, sizeof(g_cfg));
     config_log_defaults();
     config_snmp_defaults();
+    config_web_defaults();
+    config_ssh_defaults();
     rw_strlcpy(g_cfg.identity, RW_NAME, sizeof(g_cfg.identity));
     g_cfg.firewall_enabled = 1;
     g_cfg.nat_enabled = 1;
@@ -1577,6 +1599,38 @@ void config_export(FILE *out)
         export_kv(out, "community", g_cfg.snmp.community);
         export_kv(out, "contact", g_cfg.snmp.contact);
         export_kv(out, "location", g_cfg.snmp.location);
+        fprintf(out, "\n");
+    }
+    if (g_cfg.web.https_enabled != 1 ||
+        g_cfg.web.https_port != RW_WEB_HTTPS_PORT ||
+        g_cfg.web.redirect_http ||
+        g_cfg.web.session_timeout != RW_WEB_SESSION_TTL) {
+        char ttl[32];
+        rw_fmt_duration((uint64_t)(g_cfg.web.session_timeout > 0 ?
+                                   g_cfg.web.session_timeout : 0),
+                        ttl, sizeof(ttl));
+        fprintf(out,
+                "/system web set https-enabled=%s https-port=%d redirect-http=%s session-timeout=%s\n",
+                g_cfg.web.https_enabled ? "yes" : "no", g_cfg.web.https_port,
+                g_cfg.web.redirect_http ? "yes" : "no", ttl);
+    }
+    if (g_cfg.ssh.enabled || g_cfg.ssh.port != RW_SSH_PORT ||
+        !g_cfg.ssh.password_auth || !g_cfg.ssh.public_key_auth) {
+        fprintf(out,
+                "/system ssh set enabled=%s port=%d password-auth=%s public-key-auth=%s\n",
+                g_cfg.ssh.enabled ? "yes" : "no", g_cfg.ssh.port,
+                g_cfg.ssh.password_auth ? "yes" : "no",
+                g_cfg.ssh.public_key_auth ? "yes" : "no");
+    }
+    for (i = 0; i < g_cfg.ssh.nkeys; i++) {
+        rw_ssh_key *k = &g_cfg.ssh.keys[i];
+        fprintf(out, "/system ssh key add");
+        export_kv(out, "user", k->user);
+        export_kv(out, "type", k->type);
+        export_kv(out, "key", k->key);
+        if (k->disabled)
+            fprintf(out, " disabled=yes");
+        export_comment(out, k->comment);
         fprintf(out, "\n");
     }
 }

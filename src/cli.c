@@ -61,6 +61,10 @@ Menu g_menus[M_COUNT] = {
     [M_SYSTEM_BACKUP] = { M_SYSTEM_BACKUP, "backup", M_SYSTEM },
     [M_SYSTEM_SCHEDULER] = { M_SYSTEM_SCHEDULER, "scheduler", M_SYSTEM },
     [M_SYSTEM_LICENSE] = { M_SYSTEM_LICENSE, "license", M_SYSTEM },
+    [M_SYSTEM_WEB] = { M_SYSTEM_WEB, "web", M_SYSTEM },
+    [M_SYSTEM_WEB_CERT] = { M_SYSTEM_WEB_CERT, "certificate", M_SYSTEM_WEB },
+    [M_SYSTEM_SSH] = { M_SYSTEM_SSH, "ssh", M_SYSTEM },
+    [M_SYSTEM_SSH_KEY] = { M_SYSTEM_SSH_KEY, "key", M_SYSTEM_SSH },
     [M_SYSTEM_PACKAGE] = { M_SYSTEM_PACKAGE, "package", M_SYSTEM },
     [M_SYSTEM_PACKAGE_UPDATE] = { M_SYSTEM_PACKAGE_UPDATE, "update", M_SYSTEM_PACKAGE },
     [M_USER] = { M_USER, "user", M_ROOT },
@@ -511,6 +515,14 @@ static int resolve_find(Menu *m, const char *expr)
     } else if (m->id == M_TOOL_NETWATCH) {
         for (i = 0; i < g_cfg.nnetwatch; i++) {
             if (!strcmp(key, "host") && !strcmp(g_cfg.netwatch[i].host, val))
+                return i;
+        }
+    } else if (m->id == M_SYSTEM_SSH_KEY) {
+        for (i = 0; i < g_cfg.ssh.nkeys; i++) {
+            rw_ssh_key *k = &g_cfg.ssh.keys[i];
+            if ((!strcmp(key, "user") && !strcmp(k->user, val)) ||
+                (!strcmp(key, "key") && !strcmp(k->key, val)) ||
+                (!strcmp(key, "comment") && !strcmp(k->comment, val)))
                 return i;
         }
     } else if (m->id == M_IP_DHCP_SERVER_LEASE) {
@@ -1258,6 +1270,10 @@ static const char *term_menu_desc(int id)
     case M_SYSTEM_BACKUP: return "Configuration backup and restore";
     case M_SYSTEM_SCHEDULER: return "Scheduled tasks";
     case M_SYSTEM_LICENSE: return "Software license";
+    case M_SYSTEM_WEB: return "Management web server (HTTP/HTTPS)";
+    case M_SYSTEM_WEB_CERT: return "HTTPS certificate";
+    case M_SYSTEM_SSH: return "SSH server";
+    case M_SYSTEM_SSH_KEY: return "Authorized SSH public keys";
     case M_SYSTEM_PACKAGE: return "Software packages";
     case M_SYSTEM_PACKAGE_UPDATE: return "System software updates";
     case M_USER: return "Router users";
@@ -1353,7 +1369,9 @@ static void term_collect_values(Menu *m, const char *key, const char *val_pfx,
     }
     if (!strcmp(key, "disabled") || !strcmp(key, "enabled") ||
         !strcmp(key, "blackhole") || !strcmp(key, "allow-remote-requests") ||
-        !strcmp(key, "use-peer-dns") || !strcmp(key, "add-default-route")) {
+        !strcmp(key, "use-peer-dns") || !strcmp(key, "add-default-route") ||
+        !strcmp(key, "https-enabled") || !strcmp(key, "redirect-http") ||
+        !strcmp(key, "password-auth") || !strcmp(key, "public-key-auth")) {
         vals[nvals++] = "yes";
         vals[nvals++] = "no";
     } else if (!strcmp(key, "chain")) {
@@ -1412,6 +1430,10 @@ static void term_collect_values(Menu *m, const char *key, const char *val_pfx,
         vals[nvals++] = "full";
         vals[nvals++] = "write";
         vals[nvals++] = "read";
+    } else if (!strcmp(key, "type") && m->id == M_SYSTEM_SSH_KEY) {
+        vals[nvals++] = "ssh-ed25519";
+        vals[nvals++] = "ecdsa-sha2-nistp256";
+        vals[nvals++] = "ssh-rsa";
     } else if (!strcmp(key, "type") && m->id == M_IP_DNS_STATIC) {
         vals[nvals++] = "A";
         vals[nvals++] = "AAAA";
@@ -1659,6 +1681,19 @@ static void term_collect_params(Menu *m, const char *cmd, char **toks, int nt,
             params[np++] = "enabled="; params[np++] = "port=";
             params[np++] = "community="; params[np++] = "contact=";
             params[np++] = "location=";
+            break;
+        case M_SYSTEM_WEB:
+            params[np++] = "https-enabled="; params[np++] = "https-port=";
+            params[np++] = "redirect-http="; params[np++] = "session-timeout=";
+            break;
+        case M_SYSTEM_SSH:
+            params[np++] = "enabled="; params[np++] = "port=";
+            params[np++] = "password-auth="; params[np++] = "public-key-auth=";
+            break;
+        case M_SYSTEM_SSH_KEY:
+            params[np++] = "user="; params[np++] = "type=";
+            params[np++] = "key="; params[np++] = "comment=";
+            params[np++] = "disabled=";
             break;
         case M_USER:
             params[np++] = "name="; params[np++] = "password=";

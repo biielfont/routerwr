@@ -1,8 +1,9 @@
-/* RouterWR RSA-2048 PKCS#1 v1.5 SHA-256 verification.
+/* RouterWR RSA PKCS#1 v1.5 SHA-256 verification (2048 to 4096 bit keys).
  *
- * Pure C big-integer arithmetic (64 32-bit limbs) so licenses and update
- * manifests can be verified on the router without OpenSSL or any other
- * external library. Only the public operation (s^e mod n) is implemented.
+ * Pure C big-integer arithmetic (128 32-bit limbs) so licenses, update
+ * manifests and SSH public keys can be verified on the router without
+ * OpenSSL or any other external library. Only the public operation
+ * (s^e mod n) is implemented.
  */
 #include "rsa.h"
 #include "sha256.h"
@@ -10,7 +11,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define BN_LIMBS 64 /* 2048 bits, 32-bit limbs */
+#define BN_LIMBS 128 /* up to 4096 bits, 32-bit limbs */
 
 static int bn_cmp(const uint32_t *a, const uint32_t *b, int n)
 {
@@ -131,15 +132,16 @@ int rw_rsa_verify_sha256(const unsigned char *n_be, int k, unsigned long e,
         0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20
     };
     uint32_t mod[BN_LIMBS], s[BN_LIMBS], m[BN_LIMBS];
-    unsigned char em[256];
-    unsigned char expected[256];
+    unsigned char em[512];
+    unsigned char expected[512];
     unsigned char digest[32];
     size_t ps_len;
     int n;
 
-    if (k != 256 || k > (int)sizeof(em) || (int)siglen != k)
+    if (k < 11 + (int)sizeof(digest_info) + 32 + 2 || k > (int)sizeof(em) ||
+        (int)siglen != k || k > BN_LIMBS * 4)
         return 0;
-    n = k / 4;
+    n = (k + 3) / 4;
     bn_from_be(mod, n, n_be, k);
     if (mod[n - 1] == 0)
         return 0;
