@@ -1,5 +1,19 @@
 # RouterWR Changelog
 
+## RouterWR 0.32.0 build (2027-01-01)
+
+RouterWR 0.32.0 build
+
+Architectures: mipsbe, x86_64, arm64, armhf, i686, riscv64, powerpc (all static).
+
+What's new in 0.32.0 (2027-01-01):
+
+*) wireguard - built-in WireGuard VPN in pure C (src/wg.c on top of src/crypto.c, no external dependency): Noise_IKpsk2 (Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s) handshake with initiation (148 bytes), response (92 bytes), cookie messages and transport packets, MAC1 against the recipient public key, TAI64N timestamps with replay rejection, 64-bit transport anti-replay counter, rekey after 120 s, reject after 180 s, retry every 5 s and passive keepalive every 10 s; real TUN device (/dev/net/tun, MTU 1420, max 15 chars), UDP listener on IPv4 and IPv6 (IPV6_V6ONLY), persistent keepalive, endpoint roaming, and allowed-address routes installed/removed in the main routing table (IPv4 and IPv6) that follow peer and interface changes; up to 16 WireGuard interfaces and 32 peers each;
+*) cli - /interface wireguard add/set/remove/enable/disable/print/print detail with name (1-15 chars), listen-port (default 13231), mtu (576-9000, default 1420), private-key (generated when omitted) and comment, and /interface wireguard peers add/set/remove/enable/disable/print/print detail with interface, public-key, preshared-key, allowed-address (CSV of IPv4/IPv6 CIDRs), endpoint-address, endpoint-port, persistent-keepalive, comment and disabled; [find name=wg0] / [find interface=wg0] / [find public-key=<b64>] selectors, 32-byte base64 key validation, atomic set, explicit errors and full export/import (/interface wireguard add ... and /interface wireguard peers add ... omitting default listen-port/mtu and disabled=no);
+*) web-ui - new WireGuard menu (after Bridge) with WireGuard and Peers tabs: interfaces table (status, name, listen port, MTU, public key, private key, comment) and peers table (interface, public key, preshared key, allowed address, endpoint, keepalive, last handshake, Rx, Tx, comment), New WireGuard Interface and New WireGuard Peer native forms, Enable/Disable/Remove toolbar and a refresh after changes so the running state appears; /api/state adds wgIfs and wgPeers; /api/state?light=1 unchanged;
+*) tests - new tests/wg_selftest.py (56 checks, root, unshare -n): offline CLI/export/import checks, crypto KATs (ChaCha20-Poly1305, BLAKE2s, SipHash, X25519 via tests/crypto_selftest.c), live TUN links with MTU 1420 and addresses, UDP sockets on both listen ports, RouterWR-initiated handshake with PSK against the kernel WireGuard peer configured through generic netlink and real ping with 0% loss, kernel-initiated handshake with endpoint roaming and ping, independent Python peer with PSK and 1 s keepalive receiving keepalives and an encrypted ICMP echo through the RouterWR TUN, state counters, negative handshakes (bad MAC1, unknown static key, replayed timestamp get no response), live print detail/print/export, removing a peer removes its allowed-address route, and disable/enable/remove of wg1; web UI checked with headless Chrome at 1440x900 (14 PASS, no console errors, screenshot docs/screenshots/14-wireguard.png); regression green: tests/test_host.py 435 PASS, scripts/qemu-demo.py 309 PASS, tests/arch_selftest.py 48 PASS, tests/dhcp_selftest.py 69 PASS, tests/dns_selftest.py 68 PASS, tests/ipv6_selftest.py 68 PASS, tests/ipv6_phase2_selftest.py 136 PASS, tests/tls_ssh_selftest.py 61 PASS, tests/snmp_selftest.py 15 PASS, tools/license.py selftest ok;
+*) docs - README, CHANGELOG, COMPATIBILITY, ARCHITECTURE, PORTING, GAP_ASSESSMENT, TESTING and AGENTS updated;
+
 ## RouterWR 0.31.0 build (2026-12-31)
 
 RouterWR 0.31.0 build

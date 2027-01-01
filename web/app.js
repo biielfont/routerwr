@@ -215,6 +215,13 @@ async function exec(cmd) {
   const res = await execRaw(cmd, true);
   if (res && res.state) applyState(res.state);
   else await load();
+  // WireGuard devices are opened/closed by a background thread, so refresh
+  // once more shortly after a command to pick up the live running state.
+  if (routeInfo().page === "wireguard") {
+    setTimeout(() => {
+      if (!addMode && routeInfo().page === "wireguard") load().catch(() => {});
+    }, 500);
+  }
 }
 
 /* --------------------------------------------------------------- menu */
@@ -222,6 +229,7 @@ const MENU = [
   { label: "Search", icon: "Find", route: "search" },
   { label: "Interfaces", icon: "Interfaces", route: "interfaces/interface" },
   { label: "Bridge", icon: "Bridge", route: "bridges/bridge" },
+  { label: "WireGuard", icon: "Interfaces", route: "wireguard/interface" },
   { label: "IP", icon: "IP", children: [
     { label: "ARP", route: "arp" },
     { label: "Addresses", route: "addresses" },
@@ -286,7 +294,7 @@ function renderMenu() {
 }
 
 const DEFAULT_TABS = {
-  interfaces: "interface", bridges: "bridge", firewall: "filter", dns: "settings",
+  interfaces: "interface", bridges: "bridge", wireguard: "interface", firewall: "filter", dns: "settings",
   routes: "list", "dhcp-server": "server", "dhcp-client": "list",
   pools: "pools", users: "users", logs: "log", arp: "arp"
 };
@@ -332,6 +340,7 @@ function currentMenuRoute(info) {
   if (p === "search") return "search";
   if (p === "interfaces" || p === "vlans") return "interfaces/interface";
   if (p === "bridges") return "bridges/bridge";
+  if (p === "wireguard") return "wireguard/interface";
   if (p === "addresses") return "addresses";
   if (p === "routes") return "routes/list";
   if (p === "ipv6") {
@@ -588,6 +597,7 @@ function tableWindow(o) {
 function tabHash(page, tab) {
   if (page === "interfaces") return "interfaces/" + tab;
   if (page === "bridges") return "bridges/" + tab;
+  if (page === "wireguard") return "wireguard/" + tab;
   if (page === "firewall") return "firewall/" + tab;
   if (page === "dns") return "dns/" + tab;
   if (page === "dhcp-server") return "dhcp-server/" + tab;
@@ -728,6 +738,72 @@ function renderInterfaces(tab) {
 
 function renderVlans() {
   return renderInterfaces("vlan");
+}
+
+function wgEndpointText(p) {
+  if (p.currentEndpoint) return p.currentEndpoint;
+  if (p.endpointAddress) {
+    const a = String(p.endpointAddress);
+    return (a.indexOf(":") !== -1 ? "[" + a + "]" : a) + ":" + (p.endpointPort || 0);
+  }
+  return "";
+}
+
+function wgHandshakeText(ts) {
+  if (!ts) return "never";
+  const d = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  if (d < 60) return d + "s ago";
+  if (d < 3600) return Math.floor(d / 60) + "m" + (d % 60) + "s ago";
+  return Math.floor(d / 3600) + "h" + Math.floor((d % 3600) / 60) + "m ago";
+}
+
+function renderWg(tab) {
+  const ifs = S.wgIfs || [];
+  const peers = S.wgPeers || [];
+  const tabs = [
+    { id: "interface", label: "WireGuard" },
+    { id: "peers", label: "Peers" }
+  ];
+  let activeTab = tab || "interface";
+  if (!tabs.some((t) => t.id === activeTab)) activeTab = "interface";
+  let headers, rowsHtml = "", base = "/interface wireguard";
+  let actions = { enable: true, disable: true, remove: true };
+  let newOptions = [{ key: "wireguard", label: "WireGuard" }];
+  let status = ifs.length + " items";
+  if (activeTab === "interface") {
+    headers = ["Select", "Status", "Name", "Listen Port", "MTU", "Public Key", "Private Key", "Comment", ""];
+    rowsHtml = ifs.map((w, n) => rowHtml([
+      '<span class="icon icon-tbl icon-Interface_12x12"></span>' + esc(w.name),
+      esc(w.listenPort), esc(w.mtu), esc(w.publicKey || ""), esc(w.privateKey || "")
+    ], {
+      index: w.i !== undefined ? w.i : n, disabled: !!w.disabled,
+      flags: w.disabled ? "X" : (w.active ? "R" : ""),
+      flagsTitle: w.disabled ? "disabled" : (w.active ? "running" : "not running"),
+      comment: w.comment || ""
+    })).join("");
+  } else {
+    headers = ["Select", "Status", "Interface", "Public Key", "Preshared Key", "Allowed Address", "Endpoint", "Keepalive", "Last Handshake", "Rx", "Tx", "Comment", ""];
+    rowsHtml = peers.map((p, n) => rowHtml([
+      esc(p.interface), esc(p.publicKey || ""), esc(p.presharedKey || ""),
+      esc(p.allowedAddress || ""), esc(wgEndpointText(p)),
+      esc(p.persistentKeepalive ? p.persistentKeepalive + "s" : ""),
+      esc(wgHandshakeText(p.lastHandshake)),
+      esc(fmtBytes(p.rxBytes || 0)), esc(fmtBytes(p.txBytes || 0))
+    ], {
+      index: p.i !== undefined ? p.i : n, disabled: !!p.disabled,
+      flags: p.disabled ? "X" : (p.lastHandshake ? "R" : ""),
+      flagsTitle: p.disabled ? "disabled" : (p.lastHandshake ? "handshake ok" : "no handshake"),
+      comment: p.comment || ""
+    })).join("");
+    base = "/interface wireguard peers";
+    newOptions = [{ key: "wg-peer", label: "WireGuard Peer" }];
+    status = peers.length + " items";
+  }
+  return tableWindow({
+    page: "wireguard", title: "WireGuard", icon: "Interfaces", tabs: tabs, activeTab: activeTab,
+    headers: headers, rowsHtml: rowsHtml, base: base, newOptions: newOptions, status: status,
+    actions: actions, empty: "No entries to show"
+  });
 }
 
 function renderBridges(tab) {
@@ -1874,6 +1950,7 @@ const SEARCH_INDEX = [
   { title: "Interfaces", route: "interfaces/interface", menu: "Interfaces", desc: "Interface list: type, MTU, MAC, speed, duplex, traffic, enable and disable", keywords: "ether ethernet traffic rx tx speed duplex loopback" },
   { title: "Bridge", route: "bridges/bridge", menu: "Bridge", desc: "Bridge list and bridge ports", keywords: "bridge port ports br" },
   { title: "VLAN", route: "vlans", menu: "Interfaces", desc: "VLAN interfaces: parent, VLAN ID, running and disabled", keywords: "vlan 802.1q tag" },
+  { title: "WireGuard", route: "wireguard/interface", menu: "WireGuard", desc: "WireGuard interfaces and peers: keys, listen port, allowed addresses, endpoints, keepalive, handshake and traffic", keywords: "wireguard vpn tunnel peer noise wg keys handshake allowed-address endpoint keepalive" },
   { title: "Addresses", route: "addresses", menu: "IP", desc: "IPv4 addresses on interfaces", keywords: "ip address ipv4" },
   { title: "Routes", route: "routes/list", menu: "IP", desc: "IPv4 static, connected and blackhole routes with distance, check-gateway, interface and comment", keywords: "ip route gateway dst distance check-gateway ping failover multi-wan blackhole interface" },
   { title: "Pool", route: "pools", menu: "IP", desc: "IP address pools used by DHCP servers", keywords: "pool pools dhcp range ranges address" },
@@ -2100,6 +2177,22 @@ function addFormDef(key) {
       fItem("Name", '<input type="text" name="name" placeholder="vlan10" required>') +
       fItem("Interface", '<select name="parent">' + ifaceOptions("") + "</select>") +
       fItem("VLAN ID", '<input type="number" name="vlan" min="1" max="4094" placeholder="10" required>') },
+    wireguard: { title: "New WireGuard Interface", icon: "Interfaces", action: "wireguard-add", fields:
+      fItem("Name", '<input type="text" name="name" placeholder="wg0" maxlength="15" required>') +
+      fItem("Listen Port", '<input type="number" name="listenPort" min="1" max="65535" value="13231">') +
+      fItem("MTU", '<input type="number" name="mtu" min="576" max="9000" value="1420">') +
+      fItem("Private Key", '<input type="text" name="privateKey" placeholder="leave empty to generate a key">') +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') },
+    "wg-peer": { title: "New WireGuard Peer", icon: "Interfaces", action: "wg-peer-add", fields:
+      fItem("Interface", '<select name="iface">' + ((S.wgIfs || []).map((w) =>
+        '<option value="' + esc(w.name) + '">' + esc(w.name) + "</option>").join("") || '<option value="">(no WireGuard interface)</option>') + "</select>") +
+      fItem("Public Key", '<input type="text" name="publicKey" placeholder="peer public key (base64, 44 chars)" required>') +
+      fItem("Preshared Key", '<input type="text" name="presharedKey" placeholder="optional">') +
+      fItem("Allowed Address", '<input type="text" name="allowedAddress" placeholder="10.0.0.2/32, fd00::2/128">') +
+      fItem("Endpoint Address", '<input type="text" name="endpointAddress" placeholder="198.51.100.2 or 2001:db8::2">') +
+      fItem("Endpoint Port", '<input type="number" name="endpointPort" min="1" max="65535" placeholder="51820">') +
+      fItem("Persistent Keepalive", '<input type="text" name="persistentKeepalive" placeholder="25s (empty = off)">') +
+      fItem("Comment", '<input type="text" name="comment" placeholder="">') },
     user: { title: "New User", icon: "System", action: "user-add", fields:
       fItem("Name", '<input type="text" name="name" placeholder="operator" required>') +
       fItem("Group", '<select name="group"><option value="full">full</option><option value="write">write</option><option value="read">read</option></select>') +
@@ -2164,6 +2257,7 @@ function render() {
       case "interfaces": html = renderInterfaces(info.tab); break;
       case "vlans": html = renderVlans(); break;
       case "bridges": html = renderBridges(info.tab); break;
+      case "wireguard": html = renderWg(info.tab); break;
       case "addresses": html = renderAddresses(); break;
       case "routes": html = renderRoutes(); break;
       case "ipv6":
@@ -2589,6 +2683,21 @@ async function handleForm(form) {
     cmd = "/interface bridge port add bridge=" + q(d.bridge) + " interface=" + q(d.iface);
   } else if (action === "vlan-add") {
     cmd = "/interface vlan add name=" + q(d.name) + " interface=" + q(d.parent) + " vlan-id=" + q(d.vlan);
+  } else if (action === "wireguard-add") {
+    cmd = "/interface wireguard add name=" + q(d.name) +
+      " listen-port=" + q(d.listenPort || "13231") +
+      " mtu=" + q(d.mtu || "1420") +
+      (d.privateKey ? " private-key=" + q(d.privateKey) : "") +
+      (d.comment ? " comment=" + q(d.comment) : "");
+  } else if (action === "wg-peer-add") {
+    cmd = "/interface wireguard peers add interface=" + q(d.iface || "") +
+      " public-key=" + q(String(d.publicKey || "").trim()) +
+      (d.presharedKey ? " preshared-key=" + q(String(d.presharedKey).trim()) : "") +
+      (d.allowedAddress ? " allowed-address=" + q(d.allowedAddress) : "") +
+      (d.endpointAddress ? " endpoint-address=" + q(d.endpointAddress.trim()) : "") +
+      (d.endpointPort ? " endpoint-port=" + q(d.endpointPort) : "") +
+      (d.persistentKeepalive ? " persistent-keepalive=" + q(d.persistentKeepalive) : "") +
+      (d.comment ? " comment=" + q(d.comment) : "");
   } else if (action === "nat-add") {
     cmd = "/ip firewall nat add chain=" + q(d.chain) + " action=" + q(d.action) +
       (d.src ? " src-address=" + q(d.src) : "") +

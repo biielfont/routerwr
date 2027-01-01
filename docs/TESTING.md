@@ -3,6 +3,86 @@
 > La revocación de licencias se eliminó por completo en v0.17.0; las
 > menciones de entradas anteriores se retiraron al quitar la función.
 
+## 2027-01-01 — v0.32.0: WireGuard (interfaces, peers, handshake real y rutas)
+
+**Cambios probados**
+
+- **Implementación (`src/wg.c`/`.h`, nuevo)**: WireGuard completo en C puro
+  sobre `crypto.c`, sin dependencias. Noise_IKpsk2
+  (`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`, `WireGuard v1 zx2c4
+  Jason@zx2c4.com`), mensajes de iniciación (148 B), respuesta (92 B), cookie
+  (64 B, MAC2 con ceros) y transporte (cabecera 16 B, nonce = 4 ceros +
+  contador LE64). MAC1 con la clave pública del destinatario, MAC2 y límite
+  `WG_INIT_RATE` (10 ms) contra floods, TAI64N con rechazo de timestamps
+  repetidos, contador anti-replay de 64 bits, `WG_REKEY_AFTER` 120 s,
+  `WG_REJECT_AFTER` 180 s, reintento cada 5 s, keepalive pasivo 10 s.
+  Dispositivo TUN real (`/dev/net/tun`, `IFF_TUN|IFF_NO_PI`, MTU 1420),
+  UDP IPv4+IPv6 (`IPV6_V6ONLY`), hilo propio con `poll()` sobre TUN y ambos
+  sockets (20 ms), keepalive persistente por peer, roaming de endpoint cuando
+  no está configurado y rutas `allowed-address` en la tabla principal
+  (`net_route_add`/`net_route6_add`/del, métrica 0) que se retiran al borrar
+  el peer o la interfaz.
+- **Configuración (`src/config.h`/`.c`)**: `RW_IF_WIREGUARD`,
+  `rw_iface.listen_port/private_key/comment` y estado en ejecución
+  `wg_public`/`wg_active`; `rw_wg_peer` (`interface`, `public_key`,
+  `preshared_key`, `allowed_address`, `endpoint_address`, `endpoint_port`,
+  `persistent_keepalive`, `comment`, `disabled`) con hasta 32 peers por
+  interfaz y 16 dispositivos. Export/import con `/interface wireguard add
+  name=... listen-port=... mtu=... private-key="..." comment="..."` y
+  `/interface wireguard peers add interface=... public-key="..."
+  preshared-key="..." allowed-address=... endpoint-address=...
+  endpoint-port=... persistent-keepalive=... disabled=no comment="..."`,
+  omitiendo los valores por defecto (13231/1420) y `disabled=no`.
+- **CLI (`src/cli.c`, `src/cli_internal.h`, `src/commands.c`)**:
+  `/interface wireguard print|print detail|add|set|remove|enable|disable` y
+  `/interface wireguard peers print|print detail|add|set|remove|enable|disable`,
+  con `[find name=wg0]` / `[find interface=wg0]` / `[find public-key=<b64>]`,
+  claves base64 de 32 B validadas, `name is required and must have 1-15
+  characters`, `cannot rename a WireGuard interface; remove and re-add`,
+  `bad allowed-address`, `endpoint-port requires endpoint-address`,
+  `bad persistent-keepalive`, y `set` atómico que no deja cambios parciales.
+- **Web (`src/web.c`, `web/app.js`, `src/web_assets.c`)**: `/api/state` añade
+  `wgIfs` (nombre, puerto, MTU, claves, comentario, disabled, active) y
+  `wgPeers` (interface, claves, allowed-address, endpoint, keepalive,
+  handshake, rx/tx, comentario, disabled); menú WireGuard con pestañas
+  WireGuard/Peers, formularios New WireGuard Interface y New WireGuard Peer,
+  toolbar Enable/Disable/Remove y refresco del estado en ejecución tras aplicar
+  un cambio. `web_assets.c` regenerado (1639276 B).
+- **Servicios (`src/services.c`)**: `wg_thread_start()` en `services_start()`.
+- **Versión**: `RW_VERSION` → `0.32.0` (`src/util.h`, fecha 2027-01-01).
+- **Pruebas**: `tests/crypto_selftest.c` (nuevo) valida los KAT de
+  ChaCha20-Poly1305, BLAKE2s, SipHash-2-4 y X25519 usados por WireGuard
+  (vectores conocidos y derivación RFC 7748).
+- **Pruebas**: `tests/wg_selftest.py` (nuevo, `unshare -n`, root)
+  **56 PASS / 0 FAIL**: CLI/print/detail/export/import offline con claves
+  explícitas y generadas (la pública se deriva de la privada), rechazos y
+  `set` atómico, alta/baja de wg0/wg1, peers y protecciones; después en vivo:
+  enlaces TUN `wg0`/`wg1` con MTU 1420 y direcciones aplicadas, sockets UDP
+  ligados a 13231/13232, peer de kernel configurado por netlink, **handshake
+  iniciado por RouterWR con PSK y ping real 10.9.0.2 → 0 % loss**,
+  **handshake iniciado por el kernel con roaming del endpoint y ping a
+  10.10.0.1**, peer Python independiente (PSK, keepalive 1 s) con keepalives
+  tras el handshake y eco ICMP cifrado a través del TUN, contadores
+  `lastHandshake`/`rxBytes`/`txBytes`/`currentEndpoint` en `/api/state`, logs
+  del listener y de los rechazos, negativos (MAC1 incorrecto, clave estática
+  desconocida, timestamp repetido → sin respuesta), `print detail`/peers en
+  vivo, borrar un peer retira su ruta `allowed-address`, y disable/enable/
+  remove de `wg1` recrea el dispositivo y reaplica dirección y ruta.
+- **Pruebas**: UI web con Chrome headless 1440×900 **14 PASS / 0 FAIL**
+  (menú y página WireGuard, tabla vacía con columnas reales, formulario New
+  Interface → dispositivo activo con claves, captura en
+  `docs/screenshots/14-wireguard.png`, pestaña Peers con columnas y
+  formulario, fila del peer con endpoint/keepalive/`never`, toolbar
+  Enable/Disable/Remove, búsqueda, 0 errores de consola).
+- **Regresión**: `tests/test_host.py` **435 PASS**, `scripts/qemu-demo.py`
+  **309 PASS / 0 FAIL**, `tests/dhcp_selftest.py` 69/0,
+  `tests/dns_selftest.py` 68/0, `tests/ipv6_selftest.py` 68/0/1,
+  `tests/ipv6_phase2_selftest.py` 136/0/1, `tests/tls_ssh_selftest.py` 61/0,
+  `tests/snmp_selftest.py` 15/0, `tests/arch_selftest.py` 48/0,
+  `sh scripts/build.sh` rc=0 (solo el aviso conocido de `getaddrinfo` en
+  MIPS), `sh scripts/build-arch.sh` rc=0 (7 binarios + 7 `.rw`),
+  `tools/license.py selftest` ok, `node --check web/app.js` OK.
+
 ## 2026-12-31 — v0.31.0: persistencia de leases DHCPv6 y caché DNS
 
 **Cambios probados**

@@ -40,6 +40,9 @@
 #define RW_MAX_BACKUPS 32
 #define RW_MAX_NETWATCH 16
 #define RW_MAX_SSH_KEY 16
+#define RW_MAX_WG_PEER 32
+#define RW_WG_LISTEN_PORT 13231
+#define RW_WG_MTU 1420
 #define RW_WEB_SESSION_TTL 3600
 #define RW_WEB_HTTPS_PORT 443
 #define RW_SSH_PORT 22
@@ -48,7 +51,8 @@ typedef enum {
     RW_IF_ETHER = 0,
     RW_IF_BRIDGE,
     RW_IF_VLAN,
-    RW_IF_LOOPBACK
+    RW_IF_LOOPBACK,
+    RW_IF_WIREGUARD
 } rw_if_type;
 
 typedef struct {
@@ -61,7 +65,31 @@ typedef struct {
     int vlan_id;
     char parent[64];
     int present;
+    /* WireGuard interface settings (type RW_IF_WIREGUARD). */
+    int listen_port;
+    char private_key[64];
+    char comment[128];
+    /* Runtime state. Not written by /export. */
+    char wg_public[64];
+    int wg_active;
 } rw_iface;
+
+typedef struct {
+    char interface[64];
+    char public_key[64];
+    char preshared_key[64];
+    char allowed_address[512];
+    char endpoint_address[64];
+    int endpoint_port;
+    int persistent_keepalive;
+    int disabled;
+    char comment[128];
+    /* Runtime state. Not written by /export. */
+    uint64_t last_handshake;
+    uint64_t rx_bytes;
+    uint64_t tx_bytes;
+    char current_endpoint[80];
+} rw_wg_peer;
 
 typedef struct {
     char bridge[64];
@@ -425,6 +453,8 @@ typedef struct {
     int nifs;
     rw_bport bports[RW_MAX_BPORT];
     int nbports;
+    rw_wg_peer wg_peers[RW_MAX_WG_PEER];
+    int nwg_peers;
     rw_addr addrs[RW_MAX_ADDR];
     int naddrs;
     rw_route routes[RW_MAX_ROUTE];

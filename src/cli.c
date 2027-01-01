@@ -28,6 +28,8 @@ Menu g_menus[M_COUNT] = {
     [M_IF_BRIDGE] = { M_IF_BRIDGE, "bridge", M_INTERFACE },
     [M_IF_BRIDGE_PORT] = { M_IF_BRIDGE_PORT, "port", M_IF_BRIDGE },
     [M_IF_VLAN] = { M_IF_VLAN, "vlan", M_INTERFACE },
+    [M_IF_WIREGUARD] = { M_IF_WIREGUARD, "wireguard", M_INTERFACE },
+    [M_IF_WIREGUARD_PEER] = { M_IF_WIREGUARD_PEER, "peers", M_IF_WIREGUARD },
     [M_IP] = { M_IP, "ip", M_ROOT },
     [M_IP_ADDRESS] = { M_IP_ADDRESS, "address", M_IP },
     [M_IP_ROUTE] = { M_IP_ROUTE, "route", M_IP },
@@ -420,11 +422,20 @@ static int resolve_find(Menu *m, const char *expr)
 
     if (m->id == M_INTERFACE || m->id == M_IF_ETHERNET ||
         m->id == M_IF_BRIDGE || m->id == M_IF_VLAN ||
-        m->id == M_IF_BRIDGE_PORT) {
+        m->id == M_IF_WIREGUARD || m->id == M_IF_BRIDGE_PORT) {
         for (i = 0; i < g_cfg.nifs; i++) {
             rw_iface *ifp = &g_cfg.ifs[i];
             if ((!strcmp(key, "name") && !strcmp(ifp->name, val)) ||
                 (!strcmp(key, "default-name") && !strcmp(ifp->default_name, val)))
+                return i;
+        }
+    } else if (m->id == M_IF_WIREGUARD_PEER) {
+        for (i = 0; i < g_cfg.nwg_peers; i++) {
+            rw_wg_peer *p = &g_cfg.wg_peers[i];
+            if ((!strcmp(key, "interface") && !strcmp(p->interface, val)) ||
+                (!strcmp(key, "public-key") && !strcmp(p->public_key, val)) ||
+                (!strcmp(key, "endpoint-address") &&
+                 !strcmp(p->endpoint_address, val)))
                 return i;
         }
     } else if (m->id == M_IP_ADDRESS) {
@@ -1238,6 +1249,8 @@ static const char *term_menu_desc(int id)
     case M_IF_BRIDGE: return "Bridge interfaces";
     case M_IF_BRIDGE_PORT: return "Bridge ports";
     case M_IF_VLAN: return "VLAN interfaces";
+    case M_IF_WIREGUARD: return "WireGuard interfaces";
+    case M_IF_WIREGUARD_PEER: return "WireGuard peers";
     case M_IP: return "IP configuration";
     case M_IP_ADDRESS: return "IP addresses";
     case M_IP_ROUTE: return "Routing table";
@@ -1639,6 +1652,18 @@ static void term_collect_params(Menu *m, const char *cmd, char **toks, int nt,
         case M_IF_VLAN:
             params[np++] = "name="; params[np++] = "interface=";
             params[np++] = "vlan-id="; params[np++] = "disabled=";
+            break;
+        case M_IF_WIREGUARD:
+            params[np++] = "name="; params[np++] = "listen-port=";
+            params[np++] = "private-key="; params[np++] = "mtu=";
+            params[np++] = "comment="; params[np++] = "disabled=";
+            break;
+        case M_IF_WIREGUARD_PEER:
+            params[np++] = "interface="; params[np++] = "public-key=";
+            params[np++] = "preshared-key="; params[np++] = "allowed-address=";
+            params[np++] = "endpoint-address="; params[np++] = "endpoint-port=";
+            params[np++] = "persistent-keepalive="; params[np++] = "comment=";
+            params[np++] = "disabled=";
             break;
         case M_IF_ETHERNET:
         case M_INTERFACE:

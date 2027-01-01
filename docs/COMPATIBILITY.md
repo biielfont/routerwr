@@ -26,6 +26,7 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 | Bridge | `add`, `remove`, `print` | Funciona |
 | Bridge port | `add`, `remove`, `print`, `enable`, `disable` | Funciona |
 | VLAN | `add`, `remove`, `print` | Funciona |
+| WireGuard | `/interface wireguard print`, `print detail`, `add`, `set`, `remove`, `enable`, `disable`; `/interface wireguard peers ...` | Funciona (v0.32.0): implementación propia en C puro (`src/wg.c`: Noise_IKpsk2 con X25519/ChaCha20-Poly1305/BLAKE2s, MAC1/MAC2, TAI64N, anti-replay 64 bits, rekey 120 s, reject 180 s), dispositivo TUN real (`/dev/net/tun`, MTU 1420), UDP IPv4/IPv6 en `listen-port` (13231 por defecto), `private-key` (generada si se omite) y `public-key` derivada, peers con `public-key`, `preshared-key`, `allowed-address` (CSV IPv4/IPv6), `endpoint-address`/`endpoint-port`, `persistent-keepalive`, roaming de endpoint y contadores; rutas `allowed-address` en la tabla principal que se retiran al borrar el peer/interfaz; CLI con `[find name=...]`/`[find interface=...]`/`[find public-key=...]`, `export`/`import`, `/api/state` (`wgIfs`/`wgPeers`) y página web WireGuard (pestañas WireGuard/Peers, alta, Enable/Disable/Remove); sin gate de licencia |
 | IPv4 | `/ip address add/remove/set/print` | Funciona (varias por interfaz) |
 | Rutas | `/ip route add/set/remove/enable/disable/print/export` | Funciona: IPv4 reales en la tabla principal del kernel con `dst-address`, `gateway`, `interface`, `distance` (métrica), `check-gateway=ping`, `blackhole`, `comment` y `disabled`; `print detail`/`print where`, rutas conectadas y dinámicas DHCP, reconciliación sin rutas huérfanas y multi-WAN con failover/retorno automático |
 | IPv6 | `/ipv6 address`, `/ipv6 route`, `/ipv6 neighbor`, `/ipv6 nd`, `/ipv6 dhcp-client`, `/ipv6 dhcp-server`, `/ipv6 firewall filter`, `/ipv6 firewall nat` | Funciona (v0.25.0): dual-stack real; direcciones y rutas IPv6 aplicadas en el kernel por netlink `AF_INET6` y reconciliadas sin estado (quitar/deshabilitar una entrada la retira del kernel), `forwarding` IPv6 activado mientras hay IPv6 configurado, vecinos NDP leídos en vivo (`print`), `check-gateway=ping` IPv6 con sondeo ICMPv6 real y retirada tras 2 fallos (feature `multiwan`), `ping` IPv6 desde CLI y web, `print detail`/`print where`/`export`/`import`/`move` |
@@ -172,7 +173,7 @@ RouterWR copia **la forma de trabajar**: consola por menús, comandos
 - NPTv6.
 - NAT avanzado (`redirect`, `netmap`, helpers de conntrack FTP/SIP) y mangle.
 - Cortafuegos con `connection-mark`, raw, queues y cadenas propias.
-- VPN (WireGuard, IPsec, L2TP, PPTP, OpenVPN).
+- VPN distintas de WireGuard (IPsec, L2TP, PPTP, OpenVPN).
 - Routing dinámico (OSPF, BGP, RIP).
 - Wireless y hotspot.
 - NTP autenticado (claves simétricas/modo 6), modo broadcast y paquetes propios con dependencias.

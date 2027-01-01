@@ -8,6 +8,7 @@
 #include "snmp.h"
 #include "ssh.h"
 #include "util.h"
+#include "wg.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -5374,5 +5375,6 @@ void services_start(void)
     if (pthread_create(&t, NULL, state_persist_thread, NULL) == 0)
         pthread_detach(t);
     ssh_start();
-    rw_log(0, "services", "DHCP, DNS, NTP, route monitor, scheduler, netwatch, SNMP, state persistence and SSH services started");
+    wg_thread_start();
+    rw_log(0, "services", "DHCP, DNS, NTP, route monitor, scheduler, netwatch, SNMP, state persistence, SSH and WireGuard services started");
 }

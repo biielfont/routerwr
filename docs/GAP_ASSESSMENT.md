@@ -1,12 +1,13 @@
 # RouterWR — Gap Assessment vs MikroTik RouterOS / OPNsense / OpenWrt
 
-Date: 2026-12-31. Version assessed: **v0.31.0** (dynamic state persistence:
-DHCPv6 leases in `etc/routerwr-dhcp6-leases.state`, DNS cache in
-`etc/routerwr-dns-cache.state`, DHCPv4 dynamic leases in `routerwr.conf`, all
-restored across restarts with malformed/expired entries ignored; on top of
-v0.30.0 HTTPS/TLS 1.3 web UI and pure-C SSH-2 server, v0.29.0 x86_64 installer
-ISO with persistent disk install, login empty-user rejection, `.rw`-only
-releases and v0.28.0 `.rw` packages + live ISO).
+Date: 2027-01-01. Version assessed: **v0.32.0** (WireGuard in pure C:
+Noise_IKpsk2 handshake, TUN device, UDP IPv4+IPv6, peers, preshared keys,
+allowed-address routes and endpoint roaming with real handshake/ping tests
+against the Linux kernel implementation and an independent Python peer; on top
+of v0.31.0 dynamic state persistence, v0.30.0 HTTPS/TLS 1.3 web UI and pure-C
+SSH-2 server, v0.29.0 x86_64 installer ISO with persistent disk install,
+login empty-user rejection, `.rw`-only releases and v0.28.0 `.rw` packages +
+live ISO).
 
 Legend: **[x] done** (implemented with real backend and reproducible test) ·
 **[~] partial** · **[ ] not done**.
@@ -25,7 +26,7 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
   users and logs across reboots in `/persist`.
 - **Source (`src/`):** `board`, `cli`, `commands`, `config`, `crypto`,
   `license`, `main`, `net`, `rsa`, `services`, `sha256`, `snmp`, `ssh`, `tls`,
-  `update`, `util`, `web`, `web_assets` (C modules) plus embedded
+  `update`, `util`, `web`, `web_assets`, `wg` (C modules) plus embedded
   production/test keys headers. No external crypto/TLS/SSH library.
 - **Web UI (`web/`):** `app.js`, `app.css`, `login.html`, `index.html`,
   embedded into `src/web_assets.c` by `scripts/mkweb.py`.
@@ -338,17 +339,17 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
   (7 binaries via qemu-user); `tools/license.py selftest`: ok.
 - `scripts/qemu-demo.py`: **309 PASS / 0 FAIL** (Malta + TAP/socket + multi-WAN,
   including signed package checks and login checks).
-- `node --check web/app.js`: OK.
+- `node --check web/app.js`: OK. New: `tests/wg_selftest.py`: **56 / 0**; headless Chrome WireGuard UI: **14 / 0**.
 
 ## 4. Gap table vs MikroTik / OPNsense / OpenWrt
 
 ### 4.1 Critical gaps (block production use)
 
-| Capability | MikroTik | OPNsense | OpenWrt | RouterWR v0.31.0 |
+| Capability | MikroTik | OPNsense | OpenWrt | RouterWR v0.32.0 |
 |---|---|---|---|---|
 | HTTPS / TLS | Yes | Yes | Yes | **[x] Done** (v0.30.0): TLS 1.3 server in pure C, self-signed ECDSA P-256 cert, HTTPS 443 default, redirect from HTTP, session timeout; no CA-signed cert upload UI |
 | SSH | Yes | Yes | Yes | **[x] Done** (v0.30.0): SSH-2 server, password + public key (ed25519/ecdsa/rsa), shell + exec, rekey, read-only group; no SFTP/SCP, port forwarding or agent forwarding |
-| VPN (WireGuard/IPsec/OVPN/L2TP) | Full | Full | Full | **[ ] Missing entirely** |
+| VPN (WireGuard/IPsec/OVPN/L2TP) | Full | Full | Full | **[~] Partial**: WireGuard done (v0.32.0): real TUN devices, peers with preshared key, allowed-address routes, UDP IPv4/IPv6, Noise_IKpsk2 handshake, keepalive and roaming, tested against the kernel implementation and a Python peer; IPsec/OVPN/L2TP missing |
 | Persistent storage (config, leases) | Yes (flash) | Yes (disk) | Yes (overlay) | **[~] Partial**: config/users/license/logs/leases/DNS cache persist on the installer disk (v0.31.0; restart-verified in selftests, QEMU BIOS+UEFI verified for config/users/logs); no NAND/ED500 test |
 | Own firewall backend (no iptables) | Yes | Yes (pf) | Yes (nftables) | **[ ] Missing** (external iptables/ip6tables) |
 | Dynamic routing (OSPF/BGP/RIP) | Full | Full (FRR) | Partial | **[ ] Missing entirely** |
@@ -360,10 +361,11 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 
 ### 4.2 High-value gaps (expected by users) — done ✅ / partial 🟡 / missing ❌
 
-| Capability | Status in RouterWR v0.31.0 |
+| Capability | Status in RouterWR v0.32.0 |
 |---|---|
 | HTTPS / TLS | ✅ TLS 1.3 server in pure C, self-signed ECDSA P-256 cert, HTTPS on 443, optional HTTP→HTTPS 308 redirect, configurable session timeout (v0.30.0) |
 | SSH server | ✅ SSH-2, password + public key auth, CLI shell + exec, rekey, host key persistent, read-only group restricted from exec (v0.30.0) |
+| WireGuard VPN | ✅ pure-C Noise_IKpsk2 handshake, TUN device, UDP IPv4+IPv6, peers with preshared key/allowed-address/endpoint/keepalive, roaming, kernel routes, CLI + web page; verified against the Linux kernel WireGuard and a Python peer (v0.32.0) |
 | SNMP monitoring | ✅ read-only v2c agent (system + ifTable, v0.20.0) |
 | NTP server | ✅ NTPv4 UDP 123 IPv4+IPv6, no auth/broadcast (v0.26.0) |
 | Scheduler / cron | ✅ `/system scheduler` interval/on-event/runs (v0.19.0) |
@@ -419,7 +421,7 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 | NTP authentication / broadcast | ❌ |
 | NTP multiple servers fallback | 🟡 list of servers, no health selection |
 | Certificates management | ❌ |
-| IPsec / IKE, WireGuard, OpenVPN, L2TP, PPTP, SSTP | ❌ |
+| IPsec / IKE, WireGuard, OpenVPN, L2TP, PPTP, SSTP | ❌ (WireGuard done in v0.32.0) |
 | GRE / IPIP / EoIP / VXLAN tunnels | ❌ |
 | VPLS / MPLS | ❌ |
 | OSPF / BGP / RIP / BFD / Babel | ❌ |
@@ -454,7 +456,7 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
    in pure C inside the same static binary (no OpenSSL, no libssh, no
    daemon), configured live from CLI/web and covered by an end-to-end test
    with OpenSSH/paramiko/TLS clients (v0.30.0).
-10. **End-to-end tested** — see `docs/TESTING.md` v0.31.0 for real figures.
+10. **End-to-end tested** — see `docs/TESTING.md` v0.32.0 for real figures.
 
 ## 5. Roadmap (ordered priority) — done / pending
 
@@ -478,7 +480,13 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 - [ ] Console login lockout; Argon2/PBKDF2 KDF; per-command `write` perms.
 
 ### Phase B — connectivity
-- [ ] WireGuard (peer config, keys, UDP listen, real handshake/route tests).
+- [x] WireGuard (v0.32.0): interfaces and peers in the configuration and CLI,
+  own Noise_IKpsk2 handshake in pure C, real TUN device, UDP listener on IPv4
+  and IPv6, preshared keys, persistent keepalive, endpoint roaming,
+  allowed-address routes (IPv4/IPv6) removed with the peer, web page with
+  interfaces/peers tabs; verified end to end against the Linux kernel
+  WireGuard (both handshake directions, real ping) and an independent Python
+  peer.
 - [ ] VPN: IPsec/OVPN/L2TP later.
 - [ ] PPPoE client/server, DDNS, UPnP/NAT-PMP.
 - [ ] Policy routing / alternate tables / ECMP / VRF.
@@ -495,6 +503,41 @@ Legend: **[x] done** (implemented with real backend and reproducible test) ·
 - [ ] IPv6 phase 4: NPTv6, static NDP, IA_PD server, per-prefix preference,
   NAT66 hardware verification.
 - [ ] ED500 profile QEMU test with `lan1..lan4`; real NAND persistence test.
+
+### Done in v0.32.0
+- [x] WireGuard core (`src/wg.c`/`.h`, new): Noise_IKpsk2
+  (`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`) initiation (148 B), response
+  (92 B), cookie and transport messages on pure-C crypto, MAC1/MAC2, TAI64N
+  timestamps with replay rejection, 64-bit anti-replay, rekey 120 s / reject
+  180 s / retry 5 s / passive keepalive 10 s, real TUN device
+  (`/dev/net/tun`, MTU 1420), UDP listener on IPv4 and IPv6, persistent
+  keepalive, endpoint roaming, cryptokey routing by `allowed-address` with
+  real kernel routes (IPv4 and IPv6) removed when the peer or interface goes
+  away; dedicated poll thread per device.
+- [x] Config, CLI and web: `RW_IF_WIREGUARD`, `rw_wg_peer` (up to 16 devices
+  and 32 peers each), export/import with `/interface wireguard add ...` and
+  `/interface wireguard peers add ...` (defaults omitted), full CLI
+  (`print`, `print detail`, `add`, `set`, `remove`, `enable`, `disable`,
+  `[find name=...]`, `[find interface=...]`, `[find public-key=...]`) with key
+  and address validation and atomic `set`, `/api/state` `wgIfs`/`wgPeers`
+  and a WireGuard menu in the web UI (WireGuard/Peers tabs, New forms,
+  Enable/Disable/Remove, refresh after changes).
+- [x] Tests: `tests/crypto_selftest.c` (KATs for ChaCha20-Poly1305, BLAKE2s,
+  SipHash-2-4, X25519); new `tests/wg_selftest.py` **56 PASS / 0 FAIL** (CLI
+  and export/import offline, TUN/UDP/addresses, RouterWR-initiated handshake
+  with PSK against the kernel WireGuard peer configured via generic netlink +
+  real ping 0% loss, kernel-initiated handshake with roaming + ping,
+  independent Python peer with PSK and 1 s keepalive + encrypted ICMP echo
+  through the TUN, counters, negative handshakes, live print detail/peers/
+  export, route removal on peer delete, disable/enable/remove); headless
+  Chrome UI test 14 PASS / 0 FAIL, screenshot
+  `docs/screenshots/14-wireguard.png`; regression green:
+  `tests/test_host.py` 435, `scripts/qemu-demo.py` 309 PASS,
+  `tests/dhcp_selftest.py` 69, `tests/dns_selftest.py` 68,
+  `tests/ipv6_selftest.py` 68, `tests/ipv6_phase2_selftest.py` 136,
+  `tests/tls_ssh_selftest.py` 61, `tests/snmp_selftest.py` 15,
+  `tests/arch_selftest.py` 48, `scripts/build.sh` and
+  `scripts/build-arch.sh` clean.
 
 ### Done in v0.31.0
 - [x] DHCPv6 lease persistence (`src/services.c`): `v6_leases_save_locked()`

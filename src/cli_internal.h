@@ -22,6 +22,8 @@ enum {
     M_IF_BRIDGE,
     M_IF_BRIDGE_PORT,
     M_IF_VLAN,
+    M_IF_WIREGUARD,
+    M_IF_WIREGUARD_PEER,
     M_IP,
     M_IP_ADDRESS,
     M_IP_ROUTE,

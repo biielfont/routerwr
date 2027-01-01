@@ -1690,4 +1690,556 @@ void rw_random(void *buf, size_t n)
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* ChaCha20-Poly1305, BLAKE2s, HMAC-BLAKE2s, SipHash-2-4 (WireGuard)   */
+/* ------------------------------------------------------------------ */
+
+static uint32_t ld32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static void st32le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static uint64_t ld64le(const uint8_t *p)
+{
+    return (uint64_t)ld32le(p) | ((uint64_t)ld32le(p + 4) << 32);
+}
+
+static void st64le(uint8_t *p, uint64_t v)
+{
+    st32le(p, (uint32_t)v);
+    st32le(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint32_t lrot32(uint32_t x, int n)
+{
+    return (x << n) | (x >> (32 - n));
+}
+
+static uint64_t lrot64_32(uint64_t x, int n)
+{
+    return (x << n) | (x >> (64 - n));
+}
+
+static uint32_t rrot32(uint32_t x, int n)
+{
+    return (x >> n) | (x << (32 - n));
+}
+
+/* ---- ChaCha20 ---- */
+
+#define CHACHA_QR(a, b, c, d)                                               \
+    do {                                                                    \
+        a += b; d ^= a; d = lrot32(d, 16);                                  \
+        c += d; b ^= c; b = lrot32(b, 12);                                  \
+        a += b; d ^= a; d = lrot32(d, 8);                                   \
+        c += d; b ^= c; b = lrot32(b, 7);                                   \
+    } while (0)
+
+static void chacha20_block(const uint8_t key[32], const uint8_t nonce[12],
+                           uint32_t counter, uint8_t out[64])
+{
+    uint32_t st[16], x[16];
+    int i;
+
+    st[0] = 0x61707865u;
+    st[1] = 0x3320646eu;
+    st[2] = 0x79622d32u;
+    st[3] = 0x6b206574u;
+    for (i = 0; i < 8; i++)
+        st[4 + i] = ld32le(key + 4 * i);
+    st[12] = counter;
+    st[13] = ld32le(nonce);
+    st[14] = ld32le(nonce + 4);
+    st[15] = ld32le(nonce + 8);
+    memcpy(x, st, sizeof(x));
+    for (i = 0; i < 10; i++) {
+        CHACHA_QR(x[0], x[4], x[8], x[12]);
+        CHACHA_QR(x[1], x[5], x[9], x[13]);
+        CHACHA_QR(x[2], x[6], x[10], x[14]);
+        CHACHA_QR(x[3], x[7], x[11], x[15]);
+        CHACHA_QR(x[0], x[5], x[10], x[15]);
+        CHACHA_QR(x[1], x[6], x[11], x[12]);
+        CHACHA_QR(x[2], x[7], x[8], x[13]);
+        CHACHA_QR(x[3], x[4], x[9], x[14]);
+    }
+    for (i = 0; i < 16; i++)
+        st32le(out + 4 * i, x[i] + st[i]);
+}
+
+static void chacha20_xor(const uint8_t key[32], const uint8_t nonce[12],
+                         uint32_t counter, const uint8_t *in, uint8_t *out,
+                         size_t len)
+{
+    uint8_t block[64];
+    size_t off = 0;
+
+    while (off < len) {
+        size_t n = len - off, i;
+        if (n > 64)
+            n = 64;
+        chacha20_block(key, nonce, counter++, block);
+        for (i = 0; i < n; i++)
+            out[off + i] = (uint8_t)(in[off + i] ^ block[i]);
+        off += n;
+    }
+}
+
+/* ---- Poly1305 (5 x 26-bit limbs, portable 32-bit arithmetic) ---- */
+
+typedef struct {
+    uint32_t r[5];
+    uint32_t h[5];
+    uint32_t pad[4];
+    uint8_t buf[16];
+    size_t leftover;
+} rw_poly1305_ctx;
+
+static void poly1305_init(rw_poly1305_ctx *ctx, const uint8_t key[32])
+{
+    ctx->r[0] = ld32le(key + 0) & 0x3ffffffu;
+    ctx->r[1] = (ld32le(key + 3) >> 2) & 0x3ffff03u;
+    ctx->r[2] = (ld32le(key + 6) >> 4) & 0x3ffc0ffu;
+    ctx->r[3] = (ld32le(key + 9) >> 6) & 0x3f03fffu;
+    ctx->r[4] = (ld32le(key + 12) >> 8) & 0x00fffffu;
+    memset(ctx->h, 0, sizeof(ctx->h));
+    ctx->pad[0] = ld32le(key + 16);
+    ctx->pad[1] = ld32le(key + 20);
+    ctx->pad[2] = ld32le(key + 24);
+    ctx->pad[3] = ld32le(key + 28);
+    ctx->leftover = 0;
+}
+
+static void poly1305_blocks(rw_poly1305_ctx *ctx, const uint8_t *m,
+                            size_t bytes, uint32_t hibit)
+{
+    uint32_t r0 = ctx->r[0], r1 = ctx->r[1], r2 = ctx->r[2],
+             r3 = ctx->r[3], r4 = ctx->r[4];
+    uint32_t s1 = r1 * 5, s2 = r2 * 5, s3 = r3 * 5, s4 = r4 * 5;
+    uint32_t h0 = ctx->h[0], h1 = ctx->h[1], h2 = ctx->h[2],
+             h3 = ctx->h[3], h4 = ctx->h[4];
+
+    while (bytes >= 16) {
+        uint64_t d0, d1, d2, d3, d4;
+        uint32_t c;
+
+        h0 += ld32le(m + 0) & 0x3ffffffu;
+        h1 += (ld32le(m + 3) >> 2) & 0x3ffffffu;
+        h2 += (ld32le(m + 6) >> 4) & 0x3ffffffu;
+        h3 += (ld32le(m + 9) >> 6) & 0x3ffffffu;
+        h4 += (ld32le(m + 12) >> 8) | hibit;
+
+        d0 = (uint64_t)h0 * r0 + (uint64_t)h1 * s4 + (uint64_t)h2 * s3 +
+             (uint64_t)h3 * s2 + (uint64_t)h4 * s1;
+        d1 = (uint64_t)h0 * r1 + (uint64_t)h1 * r0 + (uint64_t)h2 * s4 +
+             (uint64_t)h3 * s3 + (uint64_t)h4 * s2;
+        d2 = (uint64_t)h0 * r2 + (uint64_t)h1 * r1 + (uint64_t)h2 * r0 +
+             (uint64_t)h3 * s4 + (uint64_t)h4 * s3;
+        d3 = (uint64_t)h0 * r3 + (uint64_t)h1 * r2 + (uint64_t)h2 * r1 +
+             (uint64_t)h3 * r0 + (uint64_t)h4 * s4;
+        d4 = (uint64_t)h0 * r4 + (uint64_t)h1 * r3 + (uint64_t)h2 * r2 +
+             (uint64_t)h3 * r1 + (uint64_t)h4 * r0;
+
+        c = (uint32_t)(d0 >> 26);
+        h0 = (uint32_t)d0 & 0x3ffffffu;
+        d1 += c;
+        c = (uint32_t)(d1 >> 26);
+        h1 = (uint32_t)d1 & 0x3ffffffu;
+        d2 += c;
+        c = (uint32_t)(d2 >> 26);
+        h2 = (uint32_t)d2 & 0x3ffffffu;
+        d3 += c;
+        c = (uint32_t)(d3 >> 26);
+        h3 = (uint32_t)d3 & 0x3ffffffu;
+        d4 += c;
+        c = (uint32_t)(d4 >> 26);
+        h4 = (uint32_t)d4 & 0x3ffffffu;
+        h0 += c * 5;
+        c = h0 >> 26;
+        h0 &= 0x3ffffffu;
+        h1 += c;
+        m += 16;
+        bytes -= 16;
+    }
+    ctx->h[0] = h0;
+    ctx->h[1] = h1;
+    ctx->h[2] = h2;
+    ctx->h[3] = h3;
+    ctx->h[4] = h4;
+}
+
+static void poly1305_update(rw_poly1305_ctx *ctx, const uint8_t *m,
+                            size_t bytes)
+{
+    if (ctx->leftover) {
+        size_t want = 16 - ctx->leftover;
+        if (want > bytes)
+            want = bytes;
+        memcpy(ctx->buf + ctx->leftover, m, want);
+        bytes -= want;
+        m += want;
+        ctx->leftover += want;
+        if (ctx->leftover < 16)
+            return;
+        poly1305_blocks(ctx, ctx->buf, 16, (uint32_t)1 << 24);
+        ctx->leftover = 0;
+    }
+    if (bytes >= 16) {
+        size_t want = bytes & ~(size_t)15;
+        poly1305_blocks(ctx, m, want, (uint32_t)1 << 24);
+        m += want;
+        bytes -= want;
+    }
+    if (bytes) {
+        memcpy(ctx->buf, m, bytes);
+        ctx->leftover = bytes;
+    }
+}
+
+static void poly1305_finish(rw_poly1305_ctx *ctx, uint8_t mac[16])
+{
+    uint32_t h0, h1, h2, h3, h4, g0, g1, g2, g3, g4, c, mask;
+    uint64_t f;
+
+    if (ctx->leftover) {
+        size_t i = ctx->leftover;
+        ctx->buf[i++] = 1;
+        for (; i < 16; i++)
+            ctx->buf[i] = 0;
+        poly1305_blocks(ctx, ctx->buf, 16, 0);
+    }
+    h0 = ctx->h[0];
+    h1 = ctx->h[1];
+    h2 = ctx->h[2];
+    h3 = ctx->h[3];
+    h4 = ctx->h[4];
+
+    c = h1 >> 26;
+    h1 &= 0x3ffffffu;
+    h2 += c;
+    c = h2 >> 26;
+    h2 &= 0x3ffffffu;
+    h3 += c;
+    c = h3 >> 26;
+    h3 &= 0x3ffffffu;
+    h4 += c;
+    c = h4 >> 26;
+    h4 &= 0x3ffffffu;
+    h0 += c * 5;
+    c = h0 >> 26;
+    h0 &= 0x3ffffffu;
+    h1 += c;
+
+    g0 = h0 + 5;
+    c = g0 >> 26;
+    g0 &= 0x3ffffffu;
+    g1 = h1 + c;
+    c = g1 >> 26;
+    g1 &= 0x3ffffffu;
+    g2 = h2 + c;
+    c = g2 >> 26;
+    g2 &= 0x3ffffffu;
+    g3 = h3 + c;
+    c = g3 >> 26;
+    g3 &= 0x3ffffffu;
+    g4 = h4 + c - (1u << 26);
+
+    mask = (g4 >> 31) - 1;
+    g0 &= mask;
+    g1 &= mask;
+    g2 &= mask;
+    g3 &= mask;
+    g4 &= mask;
+    mask = ~mask;
+    h0 = (h0 & mask) | g0;
+    h1 = (h1 & mask) | g1;
+    h2 = (h2 & mask) | g2;
+    h3 = (h3 & mask) | g3;
+    h4 = (h4 & mask) | g4;
+
+    h0 = (h0 | (h1 << 26));
+    h1 = ((h1 >> 6) | (h2 << 20));
+    h2 = ((h2 >> 12) | (h3 << 14));
+    h3 = ((h3 >> 18) | (h4 << 8));
+
+    f = (uint64_t)h0 + ctx->pad[0];
+    h0 = (uint32_t)f;
+    f = (uint64_t)h1 + ctx->pad[1] + (f >> 32);
+    h1 = (uint32_t)f;
+    f = (uint64_t)h2 + ctx->pad[2] + (f >> 32);
+    h2 = (uint32_t)f;
+    f = (uint64_t)h3 + ctx->pad[3] + (f >> 32);
+    h3 = (uint32_t)f;
+
+    st32le(mac + 0, h0);
+    st32le(mac + 4, h1);
+    st32le(mac + 8, h2);
+    st32le(mac + 12, h3);
+}
+
+void rw_chacha20_poly1305_encrypt(const uint8_t key[32],
+                                  const uint8_t nonce[12],
+                                  const uint8_t *aad, size_t aadlen,
+                                  const uint8_t *pt, size_t ptlen,
+                                  uint8_t *ct, uint8_t tag[16])
+{
+    static const uint8_t zeros[16];
+    uint8_t block0[64], lens[16];
+    rw_poly1305_ctx p;
+
+    chacha20_block(key, nonce, 0, block0);
+    if (ptlen)
+        chacha20_xor(key, nonce, 1, pt, ct, ptlen);
+    poly1305_init(&p, block0);
+    poly1305_update(&p, aad, aadlen);
+    if (aadlen & 15)
+        poly1305_update(&p, zeros, 16 - (aadlen & 15));
+    poly1305_update(&p, ct, ptlen);
+    if (ptlen & 15)
+        poly1305_update(&p, zeros, 16 - (ptlen & 15));
+    st64le(lens, (uint64_t)aadlen);
+    st64le(lens + 8, (uint64_t)ptlen);
+    poly1305_update(&p, lens, 16);
+    poly1305_finish(&p, tag);
+}
+
+int rw_chacha20_poly1305_decrypt(const uint8_t key[32],
+                                 const uint8_t nonce[12],
+                                 const uint8_t *aad, size_t aadlen,
+                                 const uint8_t *ct, size_t ctlen,
+                                 const uint8_t tag[16], uint8_t *pt)
+{
+    static const uint8_t zeros[16];
+    uint8_t block0[64], lens[16], want[16];
+    rw_poly1305_ctx p;
+
+    chacha20_block(key, nonce, 0, block0);
+    poly1305_init(&p, block0);
+    poly1305_update(&p, aad, aadlen);
+    if (aadlen & 15)
+        poly1305_update(&p, zeros, 16 - (aadlen & 15));
+    poly1305_update(&p, ct, ctlen);
+    if (ctlen & 15)
+        poly1305_update(&p, zeros, 16 - (ctlen & 15));
+    st64le(lens, (uint64_t)aadlen);
+    st64le(lens + 8, (uint64_t)ctlen);
+    poly1305_update(&p, lens, 16);
+    poly1305_finish(&p, want);
+    if (!rw_ct_equal(want, tag, 16))
+        return 0;
+    if (ctlen)
+        chacha20_xor(key, nonce, 1, ct, pt, ctlen);
+    return 1;
+}
+
+/* ---- BLAKE2s (RFC 7693) ---- */
+
+static const uint32_t blake2s_iv[8] = {
+    0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+    0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+};
+
+static const uint8_t blake2s_sigma[10][16] = {
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+    {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
+    {11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4},
+    {7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8},
+    {9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13},
+    {2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9},
+    {12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11},
+    {13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10},
+    {6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5},
+    {10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0}
+};
+
+#define B2S_G(v, a, b, c, d, x, y)                                          \
+    do {                                                                    \
+        v[a] = v[a] + v[b] + x;                                             \
+        v[d] = rrot32(v[d] ^ v[a], 16);                                     \
+        v[c] = v[c] + v[d];                                                 \
+        v[b] = rrot32(v[b] ^ v[c], 12);                                     \
+        v[a] = v[a] + v[b] + y;                                             \
+        v[d] = rrot32(v[d] ^ v[a], 8);                                      \
+        v[c] = v[c] + v[d];                                                 \
+        v[b] = rrot32(v[b] ^ v[c], 7);                                      \
+    } while (0)
+
+static void blake2s_compress(rw_blake2s_ctx *ctx, const uint8_t *block,
+                             int last)
+{
+    uint32_t m[16], v[16];
+    int i;
+
+    for (i = 0; i < 16; i++)
+        m[i] = ld32le(block + 4 * i);
+    for (i = 0; i < 8; i++) {
+        v[i] = ctx->h[i];
+        v[i + 8] = blake2s_iv[i];
+    }
+    v[12] ^= ctx->t[0];
+    v[13] ^= ctx->t[1];
+    if (last)
+        v[14] = ~v[14];
+    for (i = 0; i < 10; i++) {
+        const uint8_t *s = blake2s_sigma[i];
+        B2S_G(v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+        B2S_G(v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+        B2S_G(v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+        B2S_G(v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+        B2S_G(v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+        B2S_G(v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+        B2S_G(v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+        B2S_G(v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+    }
+    for (i = 0; i < 8; i++)
+        ctx->h[i] ^= v[i] ^ v[i + 8];
+}
+
+void rw_blake2s_init(rw_blake2s_ctx *ctx, size_t outlen, const uint8_t *key,
+                     size_t keylen)
+{
+    int i;
+
+    if (outlen == 0 || outlen > 32)
+        outlen = 32;
+    for (i = 0; i < 8; i++)
+        ctx->h[i] = blake2s_iv[i];
+    ctx->h[0] ^= 0x01010000u ^ ((uint32_t)keylen << 8) ^ (uint32_t)outlen;
+    ctx->t[0] = 0;
+    ctx->t[1] = 0;
+    ctx->buflen = 0;
+    ctx->outlen = outlen;
+    if (keylen > 0) {
+        uint8_t kb[64];
+        memset(kb, 0, sizeof(kb));
+        memcpy(kb, key, keylen);
+        rw_blake2s_update(ctx, kb, sizeof(kb));
+    }
+}
+
+void rw_blake2s_update(rw_blake2s_ctx *ctx, const void *data, size_t len)
+{
+    const uint8_t *in = data;
+
+    while (len > 0) {
+        size_t take;
+        if (ctx->buflen == 64) {
+            ctx->t[0] += 64;
+            if (ctx->t[0] < 64)
+                ctx->t[1]++;
+            blake2s_compress(ctx, ctx->buf, 0);
+            ctx->buflen = 0;
+        }
+        take = 64 - ctx->buflen;
+        if (take > len)
+            take = len;
+        memcpy(ctx->buf + ctx->buflen, in, take);
+        ctx->buflen += take;
+        in += take;
+        len -= take;
+    }
+}
+
+void rw_blake2s_final(rw_blake2s_ctx *ctx, uint8_t *out)
+{
+    size_t i;
+
+    ctx->t[0] += (uint32_t)ctx->buflen;
+    if (ctx->t[0] < (uint32_t)ctx->buflen)
+        ctx->t[1]++;
+    memset(ctx->buf + ctx->buflen, 0, 64 - ctx->buflen);
+    blake2s_compress(ctx, ctx->buf, 1);
+    for (i = 0; i < ctx->outlen && i < 32; i++)
+        out[i] = (uint8_t)(ctx->h[i / 4] >> (8 * (i % 4)));
+}
+
+void rw_hmac_blake2s(const uint8_t *key, size_t keylen, const uint8_t *data,
+                     size_t len, uint8_t out[32])
+{
+    uint8_t k[64], ipad[64], opad[64], inner[32];
+    rw_blake2s_ctx c;
+    size_t i;
+
+    memset(k, 0, sizeof(k));
+    if (keylen > 64) {
+        rw_blake2s_init(&c, 32, NULL, 0);
+        rw_blake2s_update(&c, key, keylen);
+        rw_blake2s_final(&c, k);
+        keylen = 32;
+    } else {
+        memcpy(k, key, keylen);
+    }
+    for (i = 0; i < 64; i++) {
+        ipad[i] = (uint8_t)(k[i] ^ 0x36);
+        opad[i] = (uint8_t)(k[i] ^ 0x5c);
+    }
+    rw_blake2s_init(&c, 32, NULL, 0);
+    rw_blake2s_update(&c, ipad, 64);
+    rw_blake2s_update(&c, data, len);
+    rw_blake2s_final(&c, inner);
+    rw_blake2s_init(&c, 32, NULL, 0);
+    rw_blake2s_update(&c, opad, 64);
+    rw_blake2s_update(&c, inner, 32);
+    rw_blake2s_final(&c, out);
+}
+
+/* ---- SipHash-2-4 ---- */
+
+#define SIPROUND                                                            \
+    do {                                                                    \
+        v0 += v1; v1 = lrot64_32(v1, 13); v1 ^= v0; v0 = lrot64_32(v0, 32); \
+        v2 += v3; v3 = lrot64_32(v3, 16); v3 ^= v2;                         \
+        v0 += v3; v3 = lrot64_32(v3, 21); v3 ^= v0;                         \
+        v2 += v1; v1 = lrot64_32(v1, 17); v1 ^= v2; v2 = lrot64_32(v2, 32); \
+    } while (0)
+
+void rw_siphash24(const uint8_t key[16], const uint8_t *in, size_t len,
+                  uint8_t out[8])
+{
+    uint64_t k0 = ld64le(key), k1 = ld64le(key + 8);
+    uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
+    uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
+    uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
+    uint64_t v3 = 0x7465646279746573ULL ^ k1;
+    uint64_t b = ((uint64_t)len) << 56;
+    const uint8_t *end = in + (len & ~(size_t)7);
+
+    while (in != end) {
+        uint64_t m = ld64le(in);
+        v3 ^= m;
+        SIPROUND;
+        SIPROUND;
+        v0 ^= m;
+        in += 8;
+    }
+    switch (len & 7) {
+    case 7: b |= (uint64_t)in[6] << 48; /* fall through */
+    case 6: b |= (uint64_t)in[5] << 40; /* fall through */
+    case 5: b |= (uint64_t)in[4] << 32; /* fall through */
+    case 4: b |= (uint64_t)in[3] << 24; /* fall through */
+    case 3: b |= (uint64_t)in[2] << 16; /* fall through */
+    case 2: b |= (uint64_t)in[1] << 8;  /* fall through */
+    case 1: b |= (uint64_t)in[0];       /* fall through */
+    default: break;
+    }
+    v3 ^= b;
+    SIPROUND;
+    SIPROUND;
+    v0 ^= b;
+    v2 ^= 0xff;
+    SIPROUND;
+    SIPROUND;
+    SIPROUND;
+    SIPROUND;
+    st64le(out, v0 ^ v1 ^ v2 ^ v3);
+}
+
 /* END_PART4 */

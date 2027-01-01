@@ -42,6 +42,7 @@ const char *config_if_type_name(rw_if_type type)
     case RW_IF_BRIDGE: return "bridge";
     case RW_IF_VLAN: return "vlan";
     case RW_IF_LOOPBACK: return "loopback";
+    case RW_IF_WIREGUARD: return "wireguard";
     }
     return "ether";
 }
@@ -167,6 +168,15 @@ static void cleanup_iface_refs(const char *name)
             for (j = i; j + 1 < g_cfg.ndhcp_relays; j++)
                 g_cfg.dhcp_relays[j] = g_cfg.dhcp_relays[j + 1];
             g_cfg.ndhcp_relays--;
+        } else {
+            i++;
+        }
+    }
+    for (i = 0; i < g_cfg.nwg_peers; ) {
+        if (!strcmp(g_cfg.wg_peers[i].interface, name)) {
+            for (j = i; j + 1 < g_cfg.nwg_peers; j++)
+                g_cfg.wg_peers[j] = g_cfg.wg_peers[j + 1];
+            g_cfg.nwg_peers--;
         } else {
             i++;
         }
@@ -454,6 +464,8 @@ static void reset_keep_physical(void)
     memset(g_cfg.sched, 0, sizeof(g_cfg.sched));
     g_cfg.nnetwatch = 0;
     memset(g_cfg.netwatch, 0, sizeof(g_cfg.netwatch));
+    memset(g_cfg.wg_peers, 0, sizeof(g_cfg.wg_peers));
+    g_cfg.nwg_peers = 0;
     config_snmp_defaults();
     config_web_defaults();
     config_ssh_defaults();
@@ -468,7 +480,8 @@ static void reset_keep_physical(void)
 
     for (i = 0; i < g_cfg.nifs; i++) {
         rw_iface *ifp = &g_cfg.ifs[i];
-        if (ifp->type == RW_IF_BRIDGE || ifp->type == RW_IF_VLAN) {
+        if (ifp->type == RW_IF_BRIDGE || ifp->type == RW_IF_VLAN ||
+            ifp->type == RW_IF_WIREGUARD) {
             memmove(&g_cfg.ifs[i], &g_cfg.ifs[i + 1],
                     sizeof(g_cfg.ifs[0]) * (size_t)(g_cfg.nifs - i - 1));
             g_cfg.nifs--;
@@ -1145,6 +1158,42 @@ void config_export(FILE *out)
             fprintf(out, "\n");
         }
     }
+    for (i = 0; i < g_cfg.nifs; i++) {
+        rw_iface *ifp = &g_cfg.ifs[i];
+        if (ifp->type == RW_IF_WIREGUARD) {
+            fprintf(out, "/interface wireguard add name=\"%s\"", ifp->name);
+            if (ifp->listen_port > 0 && ifp->listen_port != RW_WG_LISTEN_PORT)
+                fprintf(out, " listen-port=%d", ifp->listen_port);
+            export_kv(out, "private-key", ifp->private_key);
+            if (ifp->mtu > 0 && ifp->mtu != RW_WG_MTU)
+                fprintf(out, " mtu=%d", ifp->mtu);
+            if (ifp->disabled)
+                fprintf(out, " disabled=yes");
+            export_comment(out, ifp->comment);
+            fprintf(out, "\n");
+        }
+    }
+    for (i = 0; i < g_cfg.nwg_peers; i++) {
+        rw_wg_peer *p = &g_cfg.wg_peers[i];
+        fprintf(out, "/interface wireguard peers add interface=\"%s\"",
+                p->interface);
+        export_kv(out, "public-key", p->public_key);
+        if (p->preshared_key[0] != '\0')
+            export_kv(out, "preshared-key", p->preshared_key);
+        if (p->allowed_address[0] != '\0')
+            export_kv(out, "allowed-address", p->allowed_address);
+        if (p->endpoint_address[0] != '\0') {
+            export_kv(out, "endpoint-address", p->endpoint_address);
+            fprintf(out, " endpoint-port=%d", p->endpoint_port);
+        }
+        if (p->persistent_keepalive > 0)
+            fprintf(out, " persistent-keepalive=%ds",
+                    p->persistent_keepalive);
+        if (p->disabled)
+            fprintf(out, " disabled=yes");
+        export_comment(out, p->comment);
+        fprintf(out, "\n");
+    }
     for (i = 0; i < g_cfg.nbports; i++) {
         rw_bport *p = &g_cfg.bports[i];
         fprintf(out, "/interface bridge port add bridge=\"%s\" interface=\"%s\"",
@@ -1814,7 +1863,7 @@ void config_bringup(void)
     net_if_up("lo");
     for (i = 0; i < g_cfg.nifs; i++) {
         rw_iface *ifp = &g_cfg.ifs[i];
-        if (ifp->type == RW_IF_LOOPBACK)
+        if (ifp->type == RW_IF_LOOPBACK || ifp->type == RW_IF_WIREGUARD)
             continue;
         if (!net_if_present(ifp->osname))
             continue;

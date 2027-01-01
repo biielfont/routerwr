@@ -53,7 +53,8 @@ sudo sh scripts/install.sh --uninstall
 
 `--service` activa el acceso a hardware (netlink, iptables, sysctls) sin exigir
 PID 1 — hay que lanzarlo como root — y arranca lo mismo que en PID 1: firewall,
-interfaces, rutas, licencia, DHCP, DNS, NTP, scheduler, netwatch, SNMP, web
+interfaces (también los dispositivos WireGuard sobre `/dev/net/tun`), rutas,
+licencia, DHCP, DNS, NTP, scheduler, netwatch, SNMP, web
 (HTTP + HTTPS) y SSH (si está habilitado). La configuración vive en
 `/etc/routerwr.conf` y el log en `/var/log/routerwr.log`.
 `scripts/routerwr.service` es la unidad systemd de referencia (admite
@@ -68,7 +69,10 @@ habilita con `/system ssh set enabled=yes` (host key ECDSA P-256 en
 dirección del HTTP; HTTPS, SSH, redirect y expiración de sesión se configuran
 en caliente con `/system web set` y `/system ssh set` sin tocar el código. TLS
 y SSH son C puro dentro del binario: no necesitan OpenSSL, libssh ni ningún
-demonio externo en la placa.
+demonio externo en la placa. WireGuard también: su Noise_IKpsk2 se implementa
+en `src/wg.c` con la criptografía de `src/crypto.c` y solo necesita
+`/dev/net/tun` y UDP; no usa el módulo `wireguard` del kernel ni el binario
+`wg`. La sección "Contrato de hardware" lista los requisitos del TUN.
 
 ## Contrato de hardware
 
@@ -87,7 +91,11 @@ RouterWR necesita que Linux ya vea la placa. Como mínimo:
   integrados en el kernel). RouterWR los carga al arrancar; en el kernel Malta
   de validación se compilan con `scripts/build-nat-modules.sh`.
 - Sockets UDP/TCP, broadcast y multicast para DHCP (67/68) y DNS (53).
-- Un reloj monótono (`clock_gettime`) para leases y TTL de caché.
+- Para WireGuard: `/dev/net/tun` (`CONFIG_TUN=y`; el módulo `wireguard` del
+  kernel **no** es necesario, RouterWR hace el protocolo) y UDP en el
+  `listen-port` de cada interfaz (13231 por defecto).
+- Un reloj monótono (`clock_gettime`) para leases, TTL de caché y timers de
+  WireGuard.
 
 DHCP y DNS son userland puro: no necesitan un driver de placa. Solo necesitan
 que Linux exponga la interfaz con su nombre real y que el perfil la traduzca a

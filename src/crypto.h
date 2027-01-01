@@ -78,4 +78,36 @@ int rw_ed25519_verify(const uint8_t pub[32], const uint8_t *msg, size_t msglen,
 
 void rw_random(void *buf, size_t n);
 
+/* BLAKE2s (RFC 7693), keyed or unkeyed, output 1..32 bytes */
+typedef struct {
+    uint32_t h[8];
+    uint32_t t[2];
+    uint8_t buf[64];
+    size_t buflen;
+    size_t outlen;
+} rw_blake2s_ctx;
+
+void rw_blake2s_init(rw_blake2s_ctx *ctx, size_t outlen, const uint8_t *key,
+                     size_t keylen);
+void rw_blake2s_update(rw_blake2s_ctx *ctx, const void *data, size_t len);
+void rw_blake2s_final(rw_blake2s_ctx *ctx, uint8_t *out);
+void rw_hmac_blake2s(const uint8_t *key, size_t keylen, const uint8_t *data,
+                     size_t len, uint8_t out[32]);
+
+/* ChaCha20-Poly1305 AEAD (RFC 8439), key 32 B, nonce 12 B, tag 16 B */
+void rw_chacha20_poly1305_encrypt(const uint8_t key[32],
+                                  const uint8_t nonce[12],
+                                  const uint8_t *aad, size_t aadlen,
+                                  const uint8_t *pt, size_t ptlen,
+                                  uint8_t *ct, uint8_t tag[16]);
+int rw_chacha20_poly1305_decrypt(const uint8_t key[32],
+                                 const uint8_t nonce[12],
+                                 const uint8_t *aad, size_t aadlen,
+                                 const uint8_t *ct, size_t ctlen,
+                                 const uint8_t tag[16], uint8_t *pt);
+
+/* SipHash-2-4 (WireGuard cookie MAC2) */
+void rw_siphash24(const uint8_t key[16], const uint8_t *in, size_t len,
+                  uint8_t out[8]);
+
 #endif

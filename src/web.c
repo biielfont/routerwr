@@ -9,6 +9,7 @@
 #include "tls.h"
 #include "update.h"
 #include "util.h"
+#include "wg.h"
 #include "web_assets.h"
 
 #include <arpa/inet.h>
@@ -1341,6 +1342,78 @@ static void state_ssh(jbuf *b)
     jlit(b, "]},");
 }
 
+static void state_wg(jbuf *b)
+{
+    int i, first;
+
+    jlit(b, "\"wgIfs\":[");
+    first = 1;
+    for (i = 0; i < g_cfg.nifs; i++) {
+        rw_iface *ifp = &g_cfg.ifs[i];
+        char pub[64] = "";
+
+        if (ifp->type != RW_IF_WIREGUARD)
+            continue;
+        if (ifp->wg_public[0] != '\0')
+            rw_strlcpy(pub, ifp->wg_public, sizeof(pub));
+        else
+            wg_key_derive_public(ifp->private_key, pub);
+        if (!first)
+            jbuf_add(b, ",", 1);
+        first = 0;
+        jbuf_add(b, "{", 1);
+        json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+        json_key(b, "name"); json_str(b, ifp->name); jbuf_add(b, ",", 1);
+        json_key(b, "listenPort");
+        jbuf_printf(b, "%d", ifp->listen_port > 0 ? ifp->listen_port
+                                                    : RW_WG_LISTEN_PORT);
+        jbuf_add(b, ",", 1);
+        json_key(b, "mtu");
+        jbuf_printf(b, "%d", ifp->mtu > 0 ? ifp->mtu : RW_WG_MTU);
+        jbuf_add(b, ",", 1);
+        json_key(b, "privateKey"); json_str(b, ifp->private_key); jbuf_add(b, ",", 1);
+        json_key(b, "publicKey"); json_str(b, pub); jbuf_add(b, ",", 1);
+        json_key(b, "comment"); json_str(b, ifp->comment); jbuf_add(b, ",", 1);
+        json_key(b, "disabled");
+        jbuf_add(b, ifp->disabled ? "true" : "false", ifp->disabled ? 4 : 5);
+        jbuf_add(b, ",", 1);
+        json_key(b, "active");
+        jbuf_add(b, ifp->wg_active ? "true" : "false", ifp->wg_active ? 4 : 5);
+        jbuf_add(b, "}", 1);
+    }
+    jlit(b, "],\"wgPeers\":[");
+    for (i = 0; i < g_cfg.nwg_peers; i++) {
+        rw_wg_peer *p = &g_cfg.wg_peers[i];
+
+        if (i)
+            jbuf_add(b, ",", 1);
+        jbuf_add(b, "{", 1);
+        json_key(b, "i"); jbuf_printf(b, "%d", i); jbuf_add(b, ",", 1);
+        json_key(b, "interface"); json_str(b, p->interface); jbuf_add(b, ",", 1);
+        json_key(b, "publicKey"); json_str(b, p->public_key); jbuf_add(b, ",", 1);
+        json_key(b, "presharedKey"); json_str(b, p->preshared_key); jbuf_add(b, ",", 1);
+        json_key(b, "allowedAddress"); json_str(b, p->allowed_address); jbuf_add(b, ",", 1);
+        json_key(b, "endpointAddress"); json_str(b, p->endpoint_address); jbuf_add(b, ",", 1);
+        json_key(b, "endpointPort"); jbuf_printf(b, "%d", p->endpoint_port); jbuf_add(b, ",", 1);
+        json_key(b, "persistentKeepalive"); jbuf_printf(b, "%d", p->persistent_keepalive); jbuf_add(b, ",", 1);
+        json_key(b, "currentEndpoint"); json_str(b, p->current_endpoint); jbuf_add(b, ",", 1);
+        json_key(b, "lastHandshake");
+        jbuf_printf(b, "%llu", (unsigned long long)p->last_handshake);
+        jbuf_add(b, ",", 1);
+        json_key(b, "rxBytes");
+        jbuf_printf(b, "%llu", (unsigned long long)p->rx_bytes);
+        jbuf_add(b, ",", 1);
+        json_key(b, "txBytes");
+        jbuf_printf(b, "%llu", (unsigned long long)p->tx_bytes);
+        jbuf_add(b, ",", 1);
+        json_key(b, "comment"); json_str(b, p->comment); jbuf_add(b, ",", 1);
+        json_key(b, "disabled");
+        jbuf_add(b, p->disabled ? "true" : "false", p->disabled ? 4 : 5);
+        jbuf_add(b, "}", 1);
+    }
+    jlit(b, "],");
+}
+
 static void state_backups(jbuf *b)
 {
     rw_backup_info list[RW_MAX_BACKUPS];
@@ -1659,6 +1732,7 @@ static int state_json(jbuf *b, const char *user)
     state_snmp(b);
     state_web(b);
     state_ssh(b);
+    state_wg(b);
     state_backups(b);
     state_ntp(b);
     state_addr_lists(b);

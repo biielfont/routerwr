@@ -8,6 +8,7 @@
 #include "tls.h"
 #include "update.h"
 #include "util.h"
+#include "wg.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -535,6 +536,496 @@ static void print_vlan_table(void)
                    ifp->parent);
         }
     }
+}
+
+static void fmt_ago(uint64_t then, char *out, size_t n)
+{
+    uint64_t now = (uint64_t)time(NULL);
+    uint64_t d;
+
+    if (then == 0 || then > now) {
+        rw_strlcpy(out, "never", n);
+        return;
+    }
+    d = now - then;
+    if (d < 60)
+        snprintf(out, n, "%llus ago", (unsigned long long)d);
+    else if (d < 3600)
+        snprintf(out, n, "%llum%llus ago", (unsigned long long)(d / 60),
+                 (unsigned long long)(d % 60));
+    else
+        snprintf(out, n, "%lluh%llum ago", (unsigned long long)(d / 3600),
+                 (unsigned long long)((d % 3600) / 60));
+}
+
+static void print_wireguard_table(void)
+{
+    int i;
+
+    if (!g_print_detail) {
+        printf("Flags: X - disabled, I - invalid, R - running\n");
+        printf("Columns: NAME, LISTEN-PORT, MTU, PUBLIC-KEY\n");
+        printf("%-8s %-12s %-11s %-5s %s\n", "#", "NAME", "LISTEN-PORT",
+               "MTU", "PUBLIC-KEY");
+    }
+    for (i = 0; i < g_cfg.nifs; i++) {
+        rw_iface *ifp = &g_cfg.ifs[i];
+        char flags[4] = "   ";
+        char pub[64] = "";
+
+        if (ifp->type != RW_IF_WIREGUARD)
+            continue;
+        if (ifp->disabled)
+            flags[0] = 'X';
+        if (!wg_key_valid(ifp->private_key))
+            flags[1] = 'I';
+        if (ifp->wg_active)
+            flags[2] = 'R';
+        if (pub[0] == '\0' &&
+            (ifp->wg_public[0] != '\0' ||
+             wg_key_derive_public(ifp->private_key, pub) == 0)) {
+            if (ifp->wg_public[0] != '\0')
+                rw_strlcpy(pub, ifp->wg_public, sizeof(pub));
+        }
+        {
+            char det[768];
+            snprintf(det, sizeof(det),
+                     "name=\"%s\" listen-port=%d private-key=\"%s\" "
+                     "public-key=\"%s\" mtu=%d disabled=%s running=%s",
+                     ifp->name,
+                     ifp->listen_port > 0 ? ifp->listen_port
+                                          : RW_WG_LISTEN_PORT,
+                     ifp->private_key, pub,
+                     ifp->mtu > 0 ? ifp->mtu : RW_WG_MTU,
+                     ifp->disabled ? "yes" : "no",
+                     ifp->wg_active ? "yes" : "no");
+            if (!detail_match(det))
+                continue;
+            if (g_print_detail) {
+                printf("%-3d %-3s %s", i, flags, det);
+                if (ifp->comment[0] != '\0')
+                    printf(" comment=\"%s\"", ifp->comment);
+                printf("\n");
+                continue;
+            }
+        }
+        printf("%-3d %-3s %-12s %-11d %-5d %s\n", i, flags, ifp->name,
+               ifp->listen_port > 0 ? ifp->listen_port : RW_WG_LISTEN_PORT,
+               ifp->mtu > 0 ? ifp->mtu : RW_WG_MTU, pub);
+    }
+}
+
+static void print_wireguard_peer_table(void)
+{
+    int i;
+
+    if (!g_print_detail) {
+        printf("Flags: X - disabled\n");
+        printf("Columns: INTERFACE, PUBLIC-KEY, ALLOWED-ADDRESS, ENDPOINT, "
+               "LAST-HANDSHAKE, RX, TX\n");
+        printf("%-8s %-10s %-44s %-20s %-36s %-14s %-10s %s\n", "#",
+               "INTERFACE", "PUBLIC-KEY", "ALLOWED-ADDRESS", "ENDPOINT",
+               "LAST-HANDSHAKE", "RX", "TX");
+    }
+    for (i = 0; i < g_cfg.nwg_peers; i++) {
+        rw_wg_peer *p = &g_cfg.wg_peers[i];
+        char flags[4] = "   ";
+        char ago[32];
+        char ep[80] = "";
+
+        if (p->disabled)
+            flags[0] = 'X';
+        if (p->current_endpoint[0] != '\0')
+            rw_strlcpy(ep, p->current_endpoint, sizeof(ep));
+        else if (p->endpoint_address[0] != '\0')
+            snprintf(ep, sizeof(ep), "%s:%d", p->endpoint_address,
+                     p->endpoint_port);
+        fmt_ago(p->last_handshake, ago, sizeof(ago));
+        {
+            char det[1024];
+            snprintf(det, sizeof(det),
+                     "interface=\"%s\" public-key=\"%s\" "
+                     "preshared-key=\"%s\" allowed-address=\"%s\" "
+                     "endpoint-address=\"%s\" endpoint-port=%d "
+                     "persistent-keepalive=%ds disabled=%s "
+                     "last-handshake=\"%s\" rx=%llu tx=%llu",
+                     p->interface, p->public_key,
+                     p->preshared_key[0] ? p->preshared_key : "",
+                     p->allowed_address,
+                     p->endpoint_address[0] ? p->endpoint_address
+                                            : (p->current_endpoint[0] ? ep : ""),
+                     p->endpoint_port,
+                     p->persistent_keepalive,
+                     p->disabled ? "yes" : "no", ago,
+                     (unsigned long long)p->rx_bytes,
+                     (unsigned long long)p->tx_bytes);
+            if (!detail_match(det))
+                continue;
+            if (g_print_detail) {
+                printf("%-3d %-3s %s", i, flags, det);
+                if (p->comment[0] != '\0')
+                    printf(" comment=\"%s\"", p->comment);
+                printf("\n");
+                continue;
+            }
+        }
+        printf("%-3d %-3s %-10s %-44s %-20s %-36s %-14s %-10llu %llu\n", i,
+               flags, p->interface, p->public_key, p->allowed_address, ep, ago,
+               (unsigned long long)p->rx_bytes,
+               (unsigned long long)p->tx_bytes);
+    }
+}
+
+static int wg_parse_keepalive(const char *s, int *out)
+{
+    int sec;
+
+    *out = 0;
+    if (s == NULL || s[0] == '\0')
+        return 0;
+    if (!strcmp(s, "off") || !strcmp(s, "no") || !strcmp(s, "none")) {
+        *out = 0;
+        return 0;
+    }
+    if (rw_parse_duration(s, &sec) != 0)
+        return -1;
+    if (sec < 0 || sec > 65535)
+        return -1;
+    *out = sec;
+    return 0;
+}
+
+static int wg_peer_validate_common(Args *a, rw_wg_peer *tmp, int have_ep_addr,
+                                   int have_ep_port)
+{
+    const char *allowed = arg_get(a, "allowed-address");
+    const char *ep_addr = arg_get(a, "endpoint-address");
+    const char *ep_port = arg_get(a, "endpoint-port");
+    const char *ka = arg_get(a, "persistent-keepalive");
+    const char *comment = arg_get(a, "comment");
+
+    if (allowed != NULL) {
+        if (!wg_allowed_valid(allowed)) {
+            cli_fail("bad allowed-address: %s", allowed);
+            return -1;
+        }
+        rw_strlcpy(tmp->allowed_address, allowed,
+                   sizeof(tmp->allowed_address));
+    }
+    if (have_ep_addr || have_ep_port) {
+        const char *addr = ep_addr ? ep_addr : "";
+        int port = tmp->endpoint_port;
+        int ok;
+
+        if (ep_port != NULL) {
+            port = int_value(a, "endpoint-port", 0, 0, 65535, &ok);
+            if (!ok)
+                return -1;
+        }
+        if (addr[0] != '\0') {
+            if (!wg_endpoint_valid(addr, port)) {
+                cli_fail("endpoint-address and endpoint-port must be a valid "
+                         "IP address and port (1-65535)");
+                return -1;
+            }
+        } else if (port != 0) {
+            cli_fail("endpoint-port requires endpoint-address");
+            return -1;
+        }
+        rw_strlcpy(tmp->endpoint_address, addr, sizeof(tmp->endpoint_address));
+        tmp->endpoint_port = addr[0] != '\0' ? port : 0;
+    }
+    if (ka != NULL) {
+        int sec;
+        if (wg_parse_keepalive(ka, &sec) != 0) {
+            cli_fail("bad persistent-keepalive: %s", ka);
+            return -1;
+        }
+        tmp->persistent_keepalive = sec;
+    }
+    if (comment != NULL)
+        rw_strlcpy(tmp->comment, comment, sizeof(tmp->comment));
+    return 0;
+}
+
+static int add_wireguard(Args *a)
+{
+    const char *name = arg_get(a, "name");
+    const char *pk = arg_get(a, "private-key");
+    const char *comment = arg_get(a, "comment");
+    char gen[64];
+    rw_iface *ifp;
+    int ok, disabled, port, mtu;
+
+    if (name == NULL || !is_valid_name(name, 15)) {
+        cli_fail("name is required and must have 1-15 characters");
+        return -1;
+    }
+    if (config_find_if(name) != NULL) {
+        cli_fail("interface %s already exists", name);
+        return -1;
+    }
+    port = int_value(a, "listen-port", RW_WG_LISTEN_PORT, 1, 65535, &ok);
+    if (!ok)
+        return -1;
+    mtu = int_value(a, "mtu", RW_WG_MTU, 576, 9000, &ok);
+    if (!ok)
+        return -1;
+    disabled = bool_value(a, "disabled", 0, &ok);
+    if (!ok)
+        return -1;
+    if (pk != NULL && pk[0] != '\0') {
+        if (!wg_key_valid(pk)) {
+            cli_fail("private-key must be a valid 32-byte base64 key");
+            return -1;
+        }
+    } else {
+        if (wg_key_generate(gen) != 0) {
+            cli_fail("cannot generate a private key");
+            return -1;
+        }
+        pk = gen;
+    }
+    ifp = config_add_if(name, RW_IF_WIREGUARD);
+    if (ifp == NULL) {
+        cli_fail("too many interfaces");
+        return -1;
+    }
+    rw_strlcpy(ifp->osname, name, sizeof(ifp->osname));
+    ifp->type = RW_IF_WIREGUARD;
+    ifp->mtu = mtu;
+    ifp->listen_port = port;
+    ifp->disabled = disabled;
+    ifp->present = 0;
+    rw_strlcpy(ifp->private_key, pk, sizeof(ifp->private_key));
+    rw_strlcpy(ifp->comment, comment ? comment : "", sizeof(ifp->comment));
+    wg_key_derive_public(pk, ifp->wg_public);
+    ifp->wg_active = 0;
+    maybe_save();
+    return 0;
+}
+
+static int set_wireguard(Args *a)
+{
+    int nums[RW_MAX_IF];
+    int n = parse_item_numbers(a, nums, RW_MAX_IF);
+    const char *name = arg_get(a, "name");
+    const char *pk = arg_get(a, "private-key");
+    const char *comment = arg_get(a, "comment");
+    const char *port_s = arg_get(a, "listen-port");
+    const char *mtu_s = arg_get(a, "mtu");
+    const char *dis_s = arg_get(a, "disabled");
+    int i;
+
+    if (n <= 0) {
+        cli_fail("no interface specified");
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        rw_iface *ifp;
+
+        if (nums[i] < 0 || nums[i] >= g_cfg.nifs) {
+            cli_fail("no such interface %d", nums[i]);
+            return -1;
+        }
+        ifp = &g_cfg.ifs[nums[i]];
+        if (ifp->type != RW_IF_WIREGUARD) {
+            cli_fail("interface %d is not a WireGuard interface", nums[i]);
+            return -1;
+        }
+        if (name != NULL && strcmp(name, ifp->name) != 0) {
+            cli_fail("cannot rename a WireGuard interface; remove and re-add");
+            return -1;
+        }
+    }
+    /* Validate everything before touching any interface. */
+    if (pk != NULL && pk[0] != '\0' && !wg_key_valid(pk)) {
+        cli_fail("private-key must be a valid 32-byte base64 key");
+        return -1;
+    }
+    if (port_s != NULL) {
+        int ok;
+        int port = int_value(a, "listen-port", 0, 1, 65535, &ok);
+        if (!ok)
+            return -1;
+        (void)port;
+    }
+    if (mtu_s != NULL) {
+        int ok;
+        int mtu = int_value(a, "mtu", 0, 576, 9000, &ok);
+        if (!ok)
+            return -1;
+        (void)mtu;
+    }
+    if (dis_s != NULL) {
+        int ok;
+        (void)bool_value(a, "disabled", 0, &ok);
+        if (!ok)
+            return -1;
+    }
+    for (i = 0; i < n; i++) {
+        rw_iface *ifp = &g_cfg.ifs[nums[i]];
+        int ok;
+
+        if (port_s != NULL)
+            ifp->listen_port = int_value(a, "listen-port", 0, 1, 65535, &ok);
+        if (mtu_s != NULL)
+            ifp->mtu = int_value(a, "mtu", 0, 576, 9000, &ok);
+        if (dis_s != NULL)
+            ifp->disabled = bool_value(a, "disabled", 0, &ok);
+        if (pk != NULL && pk[0] != '\0') {
+            rw_strlcpy(ifp->private_key, pk, sizeof(ifp->private_key));
+            wg_key_derive_public(pk, ifp->wg_public);
+            ifp->wg_active = 0;
+        }
+        if (comment != NULL)
+            rw_strlcpy(ifp->comment, comment, sizeof(ifp->comment));
+    }
+    maybe_save();
+    return 0;
+}
+
+static int add_wireguard_peer(Args *a)
+{
+    const char *iface = arg_get(a, "interface");
+    const char *pub = arg_get(a, "public-key");
+    const char *psk = arg_get(a, "preshared-key");
+    const char *ep_addr = arg_get(a, "endpoint-address");
+    const char *ep_port = arg_get(a, "endpoint-port");
+    rw_wg_peer tmp;
+    rw_iface *ifp;
+    int ok, disabled, i;
+
+    if (iface == NULL || iface[0] == '\0') {
+        cli_fail("interface is required");
+        return -1;
+    }
+    ifp = config_find_if(iface);
+    if (ifp == NULL || ifp->type != RW_IF_WIREGUARD) {
+        cli_fail("wireguard interface %s does not exist", iface);
+        return -1;
+    }
+    if (pub == NULL || !wg_key_valid(pub)) {
+        cli_fail("public-key is required and must be a valid 32-byte base64 "
+                 "key");
+        return -1;
+    }
+    if (g_cfg.nwg_peers >= RW_MAX_WG_PEER) {
+        cli_fail("too many WireGuard peers");
+        return -1;
+    }
+    for (i = 0; i < g_cfg.nwg_peers; i++) {
+        if (!strcmp(g_cfg.wg_peers[i].interface, iface) &&
+            !strcmp(g_cfg.wg_peers[i].public_key, pub)) {
+            cli_fail("peer %s already exists on %s", pub, iface);
+            return -1;
+        }
+    }
+    memset(&tmp, 0, sizeof(tmp));
+    rw_strlcpy(tmp.interface, iface, sizeof(tmp.interface));
+    rw_strlcpy(tmp.public_key, pub, sizeof(tmp.public_key));
+    if (psk != NULL && psk[0] != '\0') {
+        if (!wg_key_valid(psk)) {
+            cli_fail("preshared-key must be a valid 32-byte base64 key");
+            return -1;
+        }
+        rw_strlcpy(tmp.preshared_key, psk, sizeof(tmp.preshared_key));
+    }
+    disabled = bool_value(a, "disabled", 0, &ok);
+    if (!ok)
+        return -1;
+    tmp.disabled = disabled;
+    if (wg_peer_validate_common(a, &tmp, ep_addr != NULL, ep_port != NULL) != 0)
+        return -1;
+    g_cfg.wg_peers[g_cfg.nwg_peers++] = tmp;
+    maybe_save();
+    return 0;
+}
+
+static int set_wireguard_peer(Args *a)
+{
+    int nums[RW_MAX_WG_PEER];
+    int n = parse_item_numbers(a, nums, RW_MAX_WG_PEER);
+    const char *iface = arg_get(a, "interface");
+    const char *pub = arg_get(a, "public-key");
+    const char *psk = arg_get(a, "preshared-key");
+    const char *ep_addr = arg_get(a, "endpoint-address");
+    const char *ep_port = arg_get(a, "endpoint-port");
+    const char *comment = arg_get(a, "comment");
+    const char *dis_s = arg_get(a, "disabled");
+    int i, j;
+
+    if (n <= 0) {
+        cli_fail("no peer specified");
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        if (nums[i] < 0 || nums[i] >= g_cfg.nwg_peers) {
+            cli_fail("no such WireGuard peer %d", nums[i]);
+            return -1;
+        }
+    }
+    if (iface != NULL) {
+        rw_iface *ifp = config_find_if(iface);
+        if (ifp == NULL || ifp->type != RW_IF_WIREGUARD) {
+            cli_fail("wireguard interface %s does not exist", iface);
+            return -1;
+        }
+    }
+    if (pub != NULL && !wg_key_valid(pub)) {
+        cli_fail("public-key must be a valid 32-byte base64 key");
+        return -1;
+    }
+    if (psk != NULL && psk[0] != '\0' && !wg_key_valid(psk)) {
+        cli_fail("preshared-key must be a valid 32-byte base64 key");
+        return -1;
+    }
+    if (dis_s != NULL) {
+        int ok;
+        (void)bool_value(a, "disabled", 0, &ok);
+        if (!ok)
+            return -1;
+    }
+    for (i = 0; i < n; i++) {
+        rw_wg_peer *p = &g_cfg.wg_peers[nums[i]];
+        rw_wg_peer tmp = *p;
+        int ok;
+
+        if (iface != NULL)
+            rw_strlcpy(tmp.interface, iface, sizeof(tmp.interface));
+        if (pub != NULL)
+            rw_strlcpy(tmp.public_key, pub, sizeof(tmp.public_key));
+        if (psk != NULL) {
+            if (psk[0] == '\0')
+                tmp.preshared_key[0] = '\0';
+            else
+                rw_strlcpy(tmp.preshared_key, psk, sizeof(tmp.preshared_key));
+        }
+        if (dis_s != NULL)
+            tmp.disabled = bool_value(a, "disabled", 0, &ok);
+        if (wg_peer_validate_common(a, &tmp, ep_addr != NULL,
+                                   ep_port != NULL) != 0)
+            return -1;
+        if (comment != NULL)
+            rw_strlcpy(tmp.comment, comment, sizeof(tmp.comment));
+        for (j = 0; j < g_cfg.nwg_peers; j++) {
+            if (j == nums[i])
+                continue;
+            if (!strcmp(g_cfg.wg_peers[j].interface, tmp.interface) &&
+                !strcmp(g_cfg.wg_peers[j].public_key, tmp.public_key)) {
+                cli_fail("peer %s already exists on %s", tmp.public_key,
+                         tmp.interface);
+                return -1;
+            }
+        }
+        *p = tmp;
+        p->last_handshake = 0;
+        p->rx_bytes = 0;
+        p->tx_bytes = 0;
+        p->current_endpoint[0] = '\0';
+    }
+    maybe_save();
+    return 0;
 }
 
 static void print_addr_table(void)
@@ -2514,6 +3005,12 @@ int cmd_print(Menu *m, Args *a)
         return 0;
     case M_IF_VLAN:
         print_vlan_table();
+        return 0;
+    case M_IF_WIREGUARD:
+        print_wireguard_table();
+        return 0;
+    case M_IF_WIREGUARD_PEER:
+        print_wireguard_peer_table();
         return 0;
     case M_IP:
         print_addr_table();
@@ -5691,6 +6188,8 @@ int cmd_add(Menu *m, Args *a)
     case M_IP_DNS_STATIC: return add_dns_static(a);    case M_IF_BRIDGE: return add_bridge(a);
     case M_IF_BRIDGE_PORT: return add_bridge_port(a);
     case M_IF_VLAN: return add_vlan(a);
+    case M_IF_WIREGUARD: return add_wireguard(a);
+    case M_IF_WIREGUARD_PEER: return add_wireguard_peer(a);
     case M_IP_ADDRESS: return add_address(a);
     case M_IP_ROUTE: return add_route(a);
     case M_IPV6_ADDRESS: return add_ipv6_address(a);
@@ -7295,6 +7794,10 @@ int cmd_set(Menu *m, Args *a)
     case M_IF_BRIDGE:
     case M_IF_VLAN:
         return set_interfaces(m, a);
+    case M_IF_WIREGUARD:
+        return set_wireguard(a);
+    case M_IF_WIREGUARD_PEER:
+        return set_wireguard_peer(a);
     case M_IF_BRIDGE_PORT:
         return set_bridge_ports(a);
     case M_IP_ADDRESS:
@@ -7535,7 +8038,8 @@ int cmd_remove(Menu *m, Args *a)
         return -1;
     }
     if (m->id == M_INTERFACE || m->id == M_IF_ETHERNET ||
-        m->id == M_IF_BRIDGE || m->id == M_IF_VLAN) {
+        m->id == M_IF_BRIDGE || m->id == M_IF_VLAN ||
+        m->id == M_IF_WIREGUARD) {
         for (i = n - 1; i >= 0; i--) {
             rw_iface *ifp;
             if (nums[i] < 0 || nums[i] >= g_cfg.nifs) {
@@ -7558,6 +8062,20 @@ int cmd_remove(Menu *m, Args *a)
             config_del_if(ifp);
         }
         config_apply_firewall();
+        maybe_save();
+        return 0;
+    }
+    if (m->id == M_IF_WIREGUARD_PEER) {
+        for (i = n - 1; i >= 0; i--) {
+            if (nums[i] < 0 || nums[i] >= g_cfg.nwg_peers) {
+                cli_fail("no such WireGuard peer %d", nums[i]);
+                return -1;
+            }
+            memmove(&g_cfg.wg_peers[nums[i]], &g_cfg.wg_peers[nums[i] + 1],
+                    sizeof(g_cfg.wg_peers[0]) *
+                        (size_t)(g_cfg.nwg_peers - nums[i] - 1));
+            g_cfg.nwg_peers--;
+        }
         maybe_save();
         return 0;
     }
@@ -8082,7 +8600,8 @@ int cmd_toggle(Menu *m, Args *a, int enable)
         return 0;
     }
     if (m->id == M_INTERFACE || m->id == M_IF_ETHERNET ||
-        m->id == M_IF_BRIDGE || m->id == M_IF_VLAN) {
+        m->id == M_IF_BRIDGE || m->id == M_IF_VLAN ||
+        m->id == M_IF_WIREGUARD) {
         for (i = 0; i < n; i++) {
             rw_iface *ifp;
             if (nums[i] < 0 || nums[i] >= g_cfg.nifs) {
@@ -8097,6 +8616,17 @@ int cmd_toggle(Menu *m, Args *a, int enable)
                 else
                     net_if_down(ifp->osname);
             }
+        }
+        maybe_save();
+        return 0;
+    }
+    if (m->id == M_IF_WIREGUARD_PEER) {
+        for (i = 0; i < n; i++) {
+            if (nums[i] < 0 || nums[i] >= g_cfg.nwg_peers) {
+                cli_fail("no such WireGuard peer %d", nums[i]);
+                return -1;
+            }
+            g_cfg.wg_peers[nums[i]].disabled = !enable;
         }
         maybe_save();
         return 0;

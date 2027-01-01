@@ -9,6 +9,8 @@ propio, siempre que el kernel Linux exponga las interfaces de red.
 La regla de portabilidad es simple: RouterWR solo usa APIs estándar de Linux
 (`ioctl`, netlink, `/proc`, `/sys`). No llama a `ip`, `brctl` ni `vconfig`.
 El único programa externo opcional es `iptables`, para el backend de firewall.
+WireGuard es implementación propia sobre `/dev/net/tun` y UDP (no usa el
+WireGuard del kernel ni `wg`).
 
 ## Capas
 
@@ -19,7 +21,7 @@ El único programa externo opcional es `iptables`, para el backend de firewall.
 | Config: modelo, replay, export, guardado          |
 +---------------------------------------------------+
 | Servicios: IP, rutas, bridge, VLAN, firewall,      |
-| DHCP servidor/cliente, DNS (hilos POSIX)           |
+| WireGuard, DHCP servidor/cliente, DNS (hilos)      |
 +---------------------------------------------------+
 | net.c: netlink + ioctl + sysfs + socket            |
 +---------------------------------------------------+
@@ -313,6 +315,41 @@ Todo es C puro y estático, sin OpenSSL ni librerías externas:
   `permission denied: read-only user`. `ssh_thread` sigue en caliente
   `config.ssh.enabled`/`port` (por defecto deshabilitado, puerto 22) y
   `services_start()` lanza `ssh_start()`.
+
+### WireGuard (`src/wg.c`)
+
+WireGuard vive en un módulo propio que usa las primitivas de `crypto.c`
+(X25519, ChaCha20-Poly1305, BLAKE2s) y no depende de ninguna librería ni
+binario externo:
+
+- **Protocolo**: Noise_IKpsk2 (`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`,
+  `WireGuard v1 zx2c4 Jason@zx2c4.com`), mensajes de iniciación (148 B),
+  respuesta (92 B), cookie (64 B, MAC2 con ceros) y transporte (cabecera de
+  16 B con tipo, receiver y contador LE64; nonce = 4 ceros + contador). MAC1
+  se verifica siempre con nuestra clave pública; TAI64N rechaza timestamps
+  repetidos; un contador anti-replay de 64 bits protege el transporte;
+  `WG_INIT_RATE` limita las iniciaciones aceptadas.
+- **Dispositivo**: `wg_dev_open()` abre `/dev/net/tun` (`IFF_TUN|IFF_NO_PI`,
+  nombre de hasta 15 caracteres), lo sube con MTU 1420 y aplica las
+  direcciones configuradas en la interfaz; si no aplica (sin TUN o sin
+  permisos) el dispositivo queda inactivo sin romper el arranque.
+  `wg_bind_udp()` liga UDP en IPv4 e IPv6 (`IPV6_V6ONLY`) al `listen-port`
+  (13231 por defecto).
+- **Hilo**: `wg_thread()` hace `poll()` sobre el TUN y ambos sockets UDP con
+  20 ms de espera; `wg_tun_in()` enruta cada paquete saliente por el peer cuyo
+  `allowed-address` casa (cryptokey routing) y, si no hay clave, inicia el
+  handshake; `wg_timers()` gestiona rekey (120 s), expiración (180 s),
+  reintentos (5 s) y keepalive pasivo (10 s); los keepalives persistentes y el
+  roaming de endpoint se resuelven por peer.
+- **Rutas y sincronización**: `wg_sync()` reconcilia la configuración con los
+  dispositivos y peers vivos (reutiliza la sesión si la clave pública y la PSK
+  no cambian), instala las rutas `allowed-address` IPv4/IPv6 en la tabla
+  principal con métrica 0 y las retira al desaparecer el peer o la interfaz.
+  `wg_publish()` refleja claves públicas, `wg_active` y contadores en la
+  configuración para `print`, `/api/state` y la web.
+- **Integración**: `config.c` define `RW_IF_WIREGUARD` y `rw_wg_peer`
+  (export/import), `commands.c` los comandos CLI, `services.c` lanza el hilo
+  y `web.c` emite `wgIfs`/`wgPeers`.
 
 ## Arranque como PID 1
 

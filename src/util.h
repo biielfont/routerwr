@@ -4,9 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define RW_VERSION "0.31.0"
+#define RW_VERSION "0.32.0"
 #define RW_NAME "RouterWR"
-#define RW_BUILD_DATE "2026-12-31"
+#define RW_BUILD_DATE "2027-01-01"
 
 void rw_strlcpy(char *dst, const char *src, size_t n);
 char *rw_strdup(const char *s);

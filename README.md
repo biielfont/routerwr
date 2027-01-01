@@ -7,7 +7,7 @@ RouterWR es un sistema de router **propio**, con una consola y un modelo de
 configuración inspirados en RouterOS. No contiene código de MikroTik y no
 necesita licencia de MikroTik.
 
-> **Estado real:** es una **base funcional v0.31**, no un clon completo de
+> **Estado real:** es una **base funcional v0.32**, no un clon completo de
 > RouterOS. La consola, la configuración, las interfaces, las direcciones IPv4
 > e **IPv6 dual-stack real** (fase 1: direcciones y rutas IPv6 en el kernel por
 > netlink, vecinos NDP y firewall IPv6; fase 2: `ping` IPv6,
@@ -26,7 +26,10 @@ necesita licencia de MikroTik.
 > **actualizaciones .rw desde los releases de GitHub con verificación SHA-256**,
 > **HTTPS con TLS 1.3** (certificado autofirmado ECDSA P-256 propio, sin
 > dependencias externas), un **servidor SSH** (contraseña y clave pública
-> ed25519/ecdsa/rsa, shell del CLI, `exec`, rekey) y una **interfaz web de
+> ed25519/ecdsa/rsa, shell del CLI, `exec`, rekey), **WireGuard** (interfaces
+> TUN reales, peers con clave pública, preshared key, allowed-address,
+> endpoint y keepalive, handshake Noise_IKpsk2 propio en C, keepalive y
+> roaming) y una **interfaz web de
 > gestión (HTTP 80 + HTTPS 443) que es una copia visual exacta de WebFig 7.17**
 > ya funcionan. El **mismo código se compila para siete
 > arquitecturas** (x86_64, MIPS BE, ARM64, ARMhf, i686, RISC-V y PowerPC) y
@@ -35,8 +38,9 @@ necesita licencia de MikroTik.
 > UEFI que instala RouterWR en disco con configuración persistente entre
 > reinicios (pensada para virtualizar o instalar en PCs/routers x64). Los
 > leases DHCPv4/DHCPv6 y la caché DNS también sobreviven a un reinicio (ficheros
-> de estado junto a la configuración). Winbox, VPN (WireGuard), firewall/colas
-> propias por netlink y una API REST completa son los siguientes bloques. La
+> de estado junto a la configuración). Winbox, el resto de VPN
+> (IPsec/OpenVPN/L2TP), firewall/colas propias por netlink y una API REST
+> completa son los siguientes bloques. La
 > tabla exacta está en
 > [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
@@ -60,8 +64,9 @@ sh scripts/mkimage-x86.sh             # out/routerwr-x86_64.iso (instalador BIOS
 python3 tests/image_selftest.py       # instala en disco virtual y valida persistencia (BIOS + UEFI)
 ```
 
-- `--service` arranca firewall, interfaces, rutas, licencia, DHCP, DNS, NTP,
-  scheduler, netwatch, SNMP, web (HTTP + HTTPS) y SSH (si está habilitado) sin
+- `--service` arranca firewall, interfaces (incluidos los dispositivos
+  WireGuard), rutas, licencia, DHCP, DNS, NTP, scheduler, netwatch, SNMP, web
+  (HTTP + HTTPS) y SSH (si está habilitado) sin
   ser PID 1 (systemd, OpenRC, contenedor, VM). Requiere root para tocar la red.
 - `--web-port` / `--web-bind` cambian el puerto (80 por defecto) y la dirección
   de escucha de la web. HTTPS escucha en 443 por defecto y SSH en 22 si se
@@ -221,6 +226,22 @@ ellos) y la firma RSA-2048 `SHA256SUMS.sig`.
   `enabled`, `print` (enabled/status/port/stratum/requests); responde a
   peticiones modo 3 con 48 bytes en modo 4, stratum del cliente sincronizado o
   3 con reloj local (`LOCL`) y originate ecoado.
+- **WireGuard**: `/interface wireguard add/set/remove/enable/disable/print`
+  (`listen-port`, `mtu` 576..9000, `private-key` generada si se omite,
+  `comment`; la clave pública se deriva siempre de la privada) y
+  `/interface wireguard peers add/set/remove/enable/disable/print` con
+  `interface`, `public-key`, `preshared-key`, `allowed-address` (lista CSV de
+  CIDR IPv4/IPv6), `endpoint-address`, `endpoint-port`, `persistent-keepalive`,
+  `comment` y `disabled`. Implementación propia en C puro (`src/wg.c`):
+  Noise_IKpsk2 con X25519, ChaCha20-Poly1305 y BLAKE2s, MAC1/MAC2, timestamps
+  TAI64N, anti-replay de 64 bits, rekey a los 120 s, dispositivo TUN real
+  (`/dev/net/tun`, MTU 1420), UDP en IPv4 e IPv6 (13231 por defecto),
+  keepalive persistente, roaming de endpoint y rutas `allowed-address` en la
+  tabla principal (IPv4/IPv6, métrica 0) que se retiran al borrar el peer o la
+  interfaz. Hasta 16 interfaces y 32 peers por interfaz. Página web WireGuard
+  (pestañas WireGuard/Peers, alta, Enable/Disable/Remove). Handshake y ping
+  reales probados contra el WireGuard del kernel Linux y con un peer Python
+  independiente.
 - **Interfaz web réplica visual de WebFig 7.17** en TCP 80, con login por
   usuarios de RouterWR y sesión por cookie `rw_sid`. Reproduce el shell real de
   WebFig: header de 41 px con `#MenuSwitch`, identidad, tráfico, botones Quick
@@ -246,7 +267,7 @@ ellos) y la firma RSA-2048 `SHA256SUMS.sig`.
   y 2000 rondas SHA-256 (los hashes antiguos siguen verificando). La interfaz
   muestra **solo lo que RouterWR tiene y usa**, sin menús ni pestañas inventadas:
   Quick Set, Search, Interfaces (Interface/Ethernet/VLAN), Bridge
-  (Bridge/Ports), IP (ARP, Addresses, DHCP Client, DHCP Server con
+  (Bridge/Ports), WireGuard (WireGuard/Peers), IP (ARP, Addresses, DHCP Client, DHCP Server con
   DHCP/Networks/Option/Option Sets/Relay/Leases, DNS con Settings/Static/Cache, Firewall con Filter
   Rules/NAT/Address Lists, Pool, Routes), System (Backup, Export, Identity,
   License, Logging con Rules/Actions, NTP Client, NTP Server, Password, Resources,
@@ -255,7 +276,8 @@ ellos) y la firma RSA-2048 `SHA256SUMS.sig`.
 - **API HTTP mínima**: `/api/state`, `/api/exec`, `/api/export`, `/login` y
   `/logout`. La misma sesión web protege la API. `/api/state` incluye user,
   resources, logs, arp, users, nat, addrLists, bridgePorts, dnsCache, pools,
-  dnsStatic, dhcpNetworks, dhcpOptions, dhcpOptionSets, dhcpRelays, ntp, logging, scheduler, backups, snmp y netwatch, además de
+  dnsStatic, dhcpNetworks, dhcpOptions, dhcpOptionSets, dhcpRelays, ntp, logging, scheduler, backups, snmp,
+  netwatch, wgIfs y wgPeers, además de
   interfaces con tráfico, velocidad, dúplex y
   estado. `/api/exec`
   devuelve `ok` y `output` con lo que imprime la consola.
@@ -412,7 +434,7 @@ python3 scripts/qemu-demo.py
 El registro de la consola queda en `out/qemu-demo.log`; las pruebas de red
 escriben `out/qemu-net-demo-tap.log`, `out/qemu-net-demo-socket.log` y
 `out/qemu-multiwan-demo.log`. Resultado actual: **309 PASS, 0 FAIL**
-(v0.31.0, 2026-12-31), incluyendo actualizaciones `.rw` firmadas y rechazo de
+(v0.32.0, 2027-01-01), incluyendo actualizaciones `.rw` firmadas y rechazo de
 paquetes manipulados o con identidad incorrecta, login web/consola con usuario
 vacío rechazado (sin prefill `admin`), `connection-state` en
 filtros, reserva DHCP estática entregada a un cliente real fuera del pool,
@@ -444,7 +466,14 @@ HTTPS, redirect 308, TTL de sesión, regeneración de certificado y HTTPS
 on/off en caliente; SSH con host key persistente, `ssh-keyscan`, login OpenSSH
 con claves ed25519/ecdsa/rsa, public-key-auth on/off, clave deshabilitada,
 rekey `RekeyLimit=512` en exec y shell, SSH on/off en caliente, paramiko
-password y grupo `read`, logs).
+password y grupo `read`, logs), `tests/wg_selftest.py` (**56 PASS** en
+`unshare -n`: CLI/export/import, KATs de cripto, TUN y UDP reales, handshake
+iniciado por RouterWR con PSK contra el WireGuard del kernel y ping 0 % loss,
+handshake iniciado por el kernel con roaming y ping, peer Python con PSK y
+keepalive 1 s con eco ICMP cifrado por el TUN, contadores, negativos MAC1/clave
+desconocida/timestamp repetido, `print detail`/peers/export en vivo, borrado de
+peer retira la ruta, disable/enable/remove de la interfaz) y la UI WireGuard con
+Chrome headless (**14 PASS**, sin errores de consola).
 
 La prueba de red crea un puente temporal en el host con dos TAP y conecta dos
 QEMU Malta: RouterWR y un cliente BusyBox real (`udhcpc`, `ping`, `nslookup`,
@@ -556,6 +585,7 @@ Validada en Chromium real a 1440x900 contra RouterWR en QEMU:
 - [IP → Routes](docs/screenshots/11-ip-routes.png)
 - [System → Web](docs/screenshots/12-system-web.png)
 - [System → SSH](docs/screenshots/13-system-ssh.png)
+- [WireGuard: interfaces](docs/screenshots/14-wireguard.png)
 
 En QEMU se accede con `hostfwd` a TCP 80:
 
@@ -744,6 +774,7 @@ Detalle: [docs/PORTING.md](docs/PORTING.md).
 | `src/net.c` | Interfaces, bridge, VLAN, IP, rutas, vecinos, ping y módulos. |
 | `src/config.c` | Modelo, replay, guardado, export y backend de firewall. |
 | `src/services.c` | Hilos DHCP servidor, DHCP cliente, DNS UDP/TCP y caché. |
+| `src/wg.c` | WireGuard: Noise_IKpsk2, TUN, UDP, peers, rutas y timers. |
 | `src/web.c` | Servidor HTTP, sesiones, login, API y recursos embebidos. |
 | `web/` | HTML/JS propios sobre la capa visual real de WebFig 7.17 (CSS, fuentes e iconos de referencia; logo y título RouterWR). |
 | `src/cli.c` | Menús, parser, consola, login e historial. |
@@ -757,6 +788,7 @@ Detalle: [docs/PORTING.md](docs/PORTING.md).
 | `tests/ipv6_selftest.py` | IPv6 dual-stack real en `unshare -n`: netlink, NDP, `--service`, API web e `ip6tables` si existe. |
 | `tests/ipv6_phase2_selftest.py` | IPv6 fases 2 y 3 en `unshare -n`: ping IPv6, RA real (AF_PACKET) con RDNSS/DNSSL, DHCPv6 cliente y servidor (stateful/stateless, leases), `check-gateway=ping` IPv6, NAT66 y API web. |
 | `tests/dns_selftest.py` | DNS real en `unshare -n` sobre UDP/TCP 53 IPv4/IPv6: PTR/SRV, upstream IPv6, `allow-remote-requests` con cliente en otro netns y servidor NTPv4. |
+| `tests/wg_selftest.py` | WireGuard real en `unshare -n`: CLI, TUN/UDP, handshake con el kernel Linux y peer Python, rutas, negativos y web. |
 | `scripts/build-nat-modules.sh` | Compila los módulos NAT del kernel Malta en `out/nat-modules/`. |
 | `scripts/qemu-demo.py` | Suite QEMU; al final ejecuta la prueba de red. |
 | `scripts/qemu-net-demo.py` | DHCP/DNS/NAT de extremo a extremo con dos QEMU. |
